@@ -1,0 +1,38 @@
+name: Muse config scan
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch: {}
+concurrency:
+  group: muse-config-scan
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download sing-box
+        env:
+          SING_BOX_VERSION: "1.14.11"
+          SING_BOX_SHA256: "4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec"
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o sing-box.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz"
+          echo "${SING_BOX_SHA256}  sing-box.tar.gz" | sha256sum --check --strict -
+          mkdir -p core sing-box-extract
+          tar -xzf sing-box.tar.gz -C sing-box-extract
+          cp "$(find sing-box-extract -type f -name sing-box | head -n 1)" core/sing-box
+          chmod +x core/sing-box
+          lib="$(find sing-box-extract -type f -name 'libcronet.so' | head -n 1 || true)"
+          if [ -n "${lib:-}" ]; then cp "$lib" core/libcronet.so; fi
+      - name: Run scan and send to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 run_scan.py --send-telegram --output-dir output

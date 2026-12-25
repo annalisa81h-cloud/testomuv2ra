@@ -30,6 +30,16 @@ reserves tunnel-test slots for Iran sources so big lists cannot
 crowd them out. This improves the odds from Iran but cannot
 guarantee connectivity, because the scan still runs on GitHub.
 
+Iran reachability stage (approved by Van): after stage 3, the top
+~30 candidates are TCP-tested from Iranian check-host.net nodes
+(discovered via /nodes/hosts, known ir* nodes as fallback).
+Configs reachable from Iran are marked 🇮🇷✅ and sorted first
+within their tier; configs failing every Iranian node sink below
+untested/unknown ones. Those nodes sit in Iranian datacenters,
+not on a home connection, so 🇮🇷✅ raises the odds, it does not
+guarantee a connection from Van's ISP. Hysteria2/UDP configs
+cannot be TCP-tested and stay unknown, never demoted for it.
+
 Telegram channels ConfigX2ray, SOSkeyNET and IranProxyPlus are
 also sources: the latest 50 messages of each are read from the
 public web preview (https://t.me/s/<channel>, paginated with
@@ -59,6 +69,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -99,6 +110,22 @@ IRAN_STAGE1_RESERVE = 2000
 TOP_MAX_PER_ASN = 2     # diversity cap in the Telegram top list
 SLOW_MS = 800           # >800ms = slow: sinks below fast risky
 TELEGRAM_LIMIT = 4096
+# Iran reachability via check-host.net Iranian nodes. Kept small
+# and polite: at most 30 host:port checks per run, <=5 at a time,
+# spaced creations, hard 90s stage deadline, stop on HTTP 429.
+IRAN_CHECK_MAX = 30
+IRAN_CHECK_WORKERS = 5
+IRAN_CHECK_DEADLINE_SECONDS = 90
+IRAN_CHECK_POLL_TIMEOUT = 20    # per check, create + polling
+IRAN_CHECK_POLL_INTERVAL = 2
+IRAN_CHECK_CREATE_DELAY = 0.4   # seconds between check creations
+IRAN_CHECK_MAX_NODES = 6
+IRAN_CHECK_FALLBACK_NODES = (
+    "ir1.node.check-host.net", "ir3.node.check-host.net",
+    "ir4.node.check-host.net", "ir5.node.check-host.net",
+    "ir6.node.check-host.net",
+)
+UDP_PROTOCOLS = ("hysteria2", "tuic", "wireguard")
 
 
 def log(msg):
@@ -750,6 +777,395 @@ def order_stage3(candidates):
 
 
 # ---------------------------------------------------------------------------
+# Iran reachability via check-host.net Iranian nodes
+# ---------------------------------------------------------------------------
+# After stage 3, the top candidates' server host:port is TCP-tested
+# from check-host nodes inside Iran:
+#   GET /nodes/hosts                      -> discover Iranian nodes
+#   GET /check-tcp?host=<host:port>&node=<ir node>&node=...
+#       -> {"ok": 1, "request_id": ..., "nodes": {...}}
+#   GET /check-result/<request_id>
+#       -> {node: [[seconds, address]]}      reachable
+#          {node: [[null, "error text"]]}    unreachable
+#          {node: null}                      still pending
+# Parsing is defensive about every shape; any failure leaves the
+# config "unknown" (no mark, no demotion) instead of killing it.
+# The Iranian nodes are in datacenters, not on home connections,
+# so this is a strong signal, not a guarantee for Van's ISP.
+
+class IranRateLimited(Exception):
+    """check-host answered 429: stop the whole Iran stage."""
+
+
+def _is_iran_node_name(name):
+    return bool(re.match(r"ir\d+\.node\.check-host\.net$",
+                         (name or "").strip().lower()))
+
+
+def _info_mentions_iran(info):
+    """True when a node-info blob says Iran/IR anywhere inside
+    (country_code fields, location lists like ["Iran", "Tehran"],
+    nested dicts)."""
+    if isinstance(info, dict):
+        for key, value in info.items():
+            key_l = str(key).lower()
+            if key_l in ("country_code", "countrycode", "cc") \
+                    and str(value).strip().upper() == "IR":
+                return True
+            if key_l == "country" \
+                    and str(value).strip().lower() in ("ir", "iran"):
+                return True
+            if _info_mentions_iran(value):
+                return True
+        return False
+    if isinstance(info, (list, tuple)):
+        return any(_info_mentions_iran(v) for v in info)
+    if isinstance(info, str):
+        return info.strip().lower() in ("ir", "iran")
+    return False
+
+
+def parse_check_host_nodes(data):
+    """Iranian node hostnames from a /nodes/hosts response.
+
+    Accepts the documented {"nodes": {name: info}} shape plus
+    list-shaped variants, filters to Iranian nodes (ir* name or
+    Iran/IR in the info), sorts and caps the list."""
+    raw = data.get("nodes", data) if isinstance(data, dict) else data
+    found = []
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    elif isinstance(raw, (list, tuple)):
+        items = []
+        for entry in raw:
+            if isinstance(entry, dict):
+                name = (entry.get("host") or entry.get("name")
+                        or entry.get("node") or "")
+                items.append((name, entry))
+            elif isinstance(entry, str):
+                items.append((entry, {}))
+    else:
+        items = []
+    for name, info in items:
+        name = str(name or "").strip().lower()
+        if not re.match(r"^[a-z0-9][a-z0-9.-]*$", name):
+            continue
+        if _is_iran_node_name(name) or _info_mentions_iran(info):
+            if name not in found:
+                found.append(name)
+    return sorted(found)[:IRAN_CHECK_MAX_NODES]
+
+
+def _check_host_get_json(path, opener, timeout):
+    req = urllib.request.Request(
+        "https://check-host.net" + path,
+        headers={"Accept": "application/json",
+                 "User-Agent": "muse-config-scan/1.0"})
+    try:
+        with opener(req, timeout=max(1, timeout)) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            raise IranRateLimited("check-host rate-limited (429)")
+        raise
+
+
+def discover_iran_nodes(opener=None, log_fn=None, timeout=10):
+    """Current Iranian check-host nodes; known ir* fallback when
+    discovery fails or returns nothing Iranian. A 429 propagates
+    as IranRateLimited so the stage stops instead of hammering."""
+    log_fn = log_fn or log
+    opener = opener or urllib.request.urlopen
+    try:
+        data = _check_host_get_json("/nodes/hosts", opener, timeout)
+        nodes = parse_check_host_nodes(data)
+    except IranRateLimited:
+        raise
+    except Exception as exc:
+        log_fn("Iran check: node discovery failed (%s), using "
+               "known Iranian nodes" % type(exc).__name__)
+        nodes = []
+    if not nodes:
+        nodes = list(IRAN_CHECK_FALLBACK_NODES)
+    log_fn("Iran check: using %d Iranian check-host node(s): %s"
+           % (len(nodes), ", ".join(nodes)))
+    return nodes
+
+
+def _node_result_state(value):
+    """One node's check-result value -> True (reachable), False
+    (unreachable) or None (pending/unknown). Handles the
+    documented [[seconds, address]] / [[null, error]] / null
+    shapes plus flat/dict/bool variants."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, dict):
+        if value.get("error"):
+            return False
+        for key in ("time", "seconds", "duration", "address", "ip"):
+            if value.get(key) not in (None, ""):
+                return True
+        return None
+    if isinstance(value, (int, float)):
+        return True
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return None
+        # Flat [seconds, address] / [null, error].
+        if not isinstance(value[0], (list, tuple, dict)):
+            return value[0] is not None
+        states = [_node_result_state(entry) for entry in value]
+        if any(s is True for s in states):
+            return True
+        if any(s is False for s in states):
+            return False
+        return None
+    return None
+
+
+def parse_check_result(data, nodes=None):
+    """{node: True/False/None} from a /check-result response."""
+    if not isinstance(data, dict):
+        return {}
+    wanted = list(nodes) if nodes else list(data.keys())
+    return {node: _node_result_state(data.get(node))
+            for node in wanted}
+
+
+class _CreateLimiter:
+    """Spaces check creations at least `interval` seconds apart
+    across worker threads (polite rate-limit behaviour)."""
+
+    def __init__(self, interval, clock, sleep_fn):
+        self.interval = max(0.0, interval)
+        self.clock = clock
+        self.sleep_fn = sleep_fn
+        self.lock = threading.Lock()
+        self.next_allowed = 0.0
+
+    def wait(self, deadline):
+        if not self.interval:
+            return True
+        with self.lock:
+            now = self.clock()
+            start = max(now, self.next_allowed)
+            if start > deadline:
+                return False
+            self.next_allowed = start + self.interval
+            delay = start - now
+        if delay > 0:
+            self.sleep_fn(delay)
+        return self.clock() <= deadline
+
+
+def check_host_tcp(host, port, nodes, opener=None, deadline=None,
+                   clock=None, sleep_fn=None, limiter=None,
+                   poll_timeout=IRAN_CHECK_POLL_TIMEOUT,
+                   poll_interval=IRAN_CHECK_POLL_INTERVAL):
+    """TCP-test host:port from Iranian nodes.
+
+    Returns {"ok": n, "tested": n, "nodes": n} where tested counts
+    only nodes that gave a definite answer, or None when the check
+    could not run at all (unknown). Raises IranRateLimited on 429."""
+    opener = opener or urllib.request.urlopen
+    clock = clock or time.time
+    sleep_fn = sleep_fn or time.sleep
+    started = clock()
+    poll_deadline = started + poll_timeout
+    if deadline is not None:
+        poll_deadline = min(poll_deadline, deadline)
+    if limiter is not None and not limiter.wait(poll_deadline):
+        return None
+    target = "[%s]:%d" % (host, port) if ":" in host \
+        else "%s:%d" % (host, port)
+    query = [("host", target)] + [("node", n) for n in nodes]
+    path = "/check-tcp?" + urllib.parse.urlencode(query)
+    try:
+        created = _check_host_get_json(
+            path, opener, min(10, max(1, poll_deadline - clock())))
+    except IranRateLimited:
+        raise
+    except Exception:
+        return None
+    if not isinstance(created, dict) or not created.get("request_id"):
+        return None
+    request_id = str(created["request_id"])
+    # The create response lists the nodes actually assigned.
+    assigned = created.get("nodes")
+    if isinstance(assigned, dict) and assigned:
+        check_nodes = [n for n in nodes if n in assigned] \
+            or list(assigned.keys())
+    elif isinstance(assigned, (list, tuple)) and assigned:
+        check_nodes = [str(n) for n in assigned]
+    else:
+        check_nodes = list(nodes)
+    states = {n: None for n in check_nodes}
+    while True:
+        remaining = poll_deadline - clock()
+        if remaining <= 0:
+            break
+        sleep_fn(min(poll_interval, remaining))
+        if clock() > poll_deadline:
+            break
+        try:
+            data = _check_host_get_json(
+                "/check-result/" + urllib.parse.quote(request_id),
+                opener, min(10, max(1, poll_deadline - clock())))
+        except IranRateLimited:
+            raise
+        except Exception:
+            break
+        states = parse_check_result(data, check_nodes)
+        if states and all(s is not None for s in states.values()):
+            break
+    tested = sum(1 for s in states.values() if s is not None)
+    if not tested:
+        return None
+    return {"ok": sum(1 for s in states.values() if s is True),
+            "tested": tested, "nodes": len(check_nodes)}
+
+
+def iran_status(res):
+    """'ok' reachable from Iran, 'fail' unreachable from every
+    Iranian node that answered, else 'unknown' (untested, UDP,
+    pending or check-host failure — never demoted)."""
+    tested = getattr(res, "iran_tested", 0) or 0
+    ok = getattr(res, "iran_ok", 0) or 0
+    if tested and ok:
+        return "ok"
+    if tested and not ok:
+        return "fail"
+    return "unknown"
+
+
+def iran_rank(res):
+    return {"ok": 0, "unknown": 1, "fail": 2}[iran_status(res)]
+
+
+def select_iran_check_candidates(clean, risky, limit=IRAN_CHECK_MAX):
+    """Top candidates to Iran-test, mirroring what the Telegram
+    message will show: Iran-section picks, clean picks, risky
+    picks, then the best remaining usable. Deduped by host:port;
+    UDP configs (Hysteria2) are skipped — TCP cannot test them."""
+    usable = sort_usable(list(clean) + list(risky))
+    iran_items = [r for r in usable if is_iran_source(r)]
+    pools = []
+    for items, cap in ((iran_items, IRAN_TOP_N),
+                       (list(clean), TOP_N), (list(risky), TOP_N)):
+        shown, _hidden = select_top(items, limit=cap)
+        pools.extend(shown)
+    pools.extend(usable)
+    candidates, seen = [], set()
+    for res in pools:
+        if len(candidates) >= limit:
+            break
+        if res.config.protocol in UDP_PROTOCOLS:
+            continue
+        key = (res.config.host.lower(), res.config.port)
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(res)
+    return candidates
+
+
+def annotate_iran_reachability(clean, risky, opener=None,
+                               log_fn=None, clock=None, sleep_fn=None,
+                               nodes=None,
+                               deadline_seconds=IRAN_CHECK_DEADLINE_SECONDS,
+                               max_checks=IRAN_CHECK_MAX,
+                               workers=IRAN_CHECK_WORKERS,
+                               create_delay=IRAN_CHECK_CREATE_DELAY,
+                               poll_timeout=IRAN_CHECK_POLL_TIMEOUT,
+                               poll_interval=IRAN_CHECK_POLL_INTERVAL):
+    """Run the Iran stage over the top candidates and stamp
+    iran_ok/iran_tested on every usable result sharing the tested
+    host:port. Failures stay unknown. Returns a stats dict."""
+    log_fn = log_fn or log
+    clock = clock or time.time
+    sleep_fn = sleep_fn or time.sleep
+    usable = list(clean) + list(risky)
+    for res in usable:
+        res.iran_ok = 0
+        res.iran_tested = 0
+    stats = {"checked": 0, "reachable": 0, "unreachable": 0,
+             "unknown": 0, "nodes": 0, "rate_limited": False}
+    candidates = select_iran_check_candidates(clean, risky,
+                                              limit=max_checks)
+    if not candidates:
+        return stats
+    deadline = clock() + deadline_seconds
+    if nodes is None:
+        try:
+            nodes = discover_iran_nodes(opener=opener, log_fn=log_fn)
+        except IranRateLimited:
+            stats["rate_limited"] = True
+            stats["unknown"] = len(candidates)
+            log_fn("Iran check: check-host rate-limited (429) at "
+                   "node discovery; skipping Iran stage.")
+            return stats
+    stats["nodes"] = len(nodes)
+    limiter = _CreateLimiter(create_delay, clock, sleep_fn)
+    stop = threading.Event()
+
+    def run_one(res):
+        if stop.is_set() or clock() > deadline:
+            return res, None
+        try:
+            outcome = check_host_tcp(
+                res.config.host, res.config.port, nodes,
+                opener=opener, deadline=deadline, clock=clock,
+                sleep_fn=sleep_fn, limiter=limiter,
+                poll_timeout=poll_timeout, poll_interval=poll_interval)
+        except IranRateLimited:
+            stop.set()
+            raise
+        return res, outcome
+
+    outcomes = {}
+    pool = ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
+        futures = {pool.submit(run_one, r): r for r in candidates}
+        for fut in as_completed(futures):
+            try:
+                res, outcome = fut.result()
+            except IranRateLimited:
+                stats["rate_limited"] = True
+                continue
+            except Exception:
+                continue
+            outcomes[(res.config.host.lower(), res.config.port)] = outcome
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    for res in usable:
+        outcome = outcomes.get((res.config.host.lower(),
+                                res.config.port))
+        if outcome:
+            res.iran_ok = outcome["ok"]
+            res.iran_tested = outcome["tested"]
+    for res in candidates:
+        outcome = outcomes.get((res.config.host.lower(),
+                                res.config.port))
+        if outcome:
+            stats["checked"] += 1
+            if outcome["ok"]:
+                stats["reachable"] += 1
+            else:
+                stats["unreachable"] += 1
+        else:
+            stats["unknown"] += 1
+    log_fn("Iran check: %d host:port tested from %d Iranian "
+           "node(s): %d reachable, %d unreachable, %d unknown%s"
+           % (stats["checked"], stats["nodes"], stats["reachable"],
+              stats["unreachable"], stats["unknown"],
+              " (stopped: 429 rate-limit)" if stats["rate_limited"]
+              else ""))
+    return stats
+
+
+# ---------------------------------------------------------------------------
 # Telegram top-list quality: sorting + ASN diversity + slow filter
 # ---------------------------------------------------------------------------
 
@@ -765,12 +1181,16 @@ def usable_tier(res):
 
 
 def sort_usable(results):
-    """Clean first, slow always last; inside a tier the Iran
-    candidate score (source + freshness + transport - latency)
-    decides, so an Iran-source Trojan can outrank a faster
-    big-list config and Cloudflare-fronted WS sinks."""
+    """Clean first, slow always last; inside a tier, configs
+    proven reachable from Iranian check-host nodes come first and
+    configs that failed every Iranian node sink below unknown/
+    untested ones (UDP configs stay unknown, never demoted).
+    Then the Iran candidate score (source + freshness + transport
+    - latency) decides, so an Iran-source Trojan can outrank a
+    faster big-list config and Cloudflare-fronted WS sinks."""
     return sorted(results, key=lambda r: (
         usable_tier(r),
+        iran_rank(r),
         -candidate_score(r),
         r.latency_ms if r.latency_ms >= 0 else 1e9,
         min(source_priority(r), 5)))
@@ -793,10 +1213,12 @@ def asn_key(res):
 
 def is_top_penalised(res):
     """Kept out of the Telegram top list when alternatives exist:
-    slow (>800ms) or Cloudflare-fronted WS. Still exported to the
-    output files."""
+    slow (>800ms), Cloudflare-fronted WS, or proven unreachable
+    from every Iranian check-host node that answered. Still
+    exported to the output files."""
     return (usable_tier(res) == 2
-            or is_cloudflare_fronted(res.config))
+            or is_cloudflare_fronted(res.config)
+            or iran_status(res) == "fail")
 
 
 def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
@@ -865,6 +1287,12 @@ def format_section(title, items, empty_text, limit=TOP_N,
         label = source_label(res)
         tag = " [%s]" % label if label else ""
         marks = ""
+        status = iran_status(res)
+        if status == "ok":
+            marks += " 🇮🇷✅ (%d/%d نود ایران)" % (
+                res.iran_ok, res.iran_tested)
+        elif status == "fail":
+            marks += " 🇮🇷❌ (0/%d نود ایران)" % res.iran_tested
         if usable_tier(res) == 2:
             marks += " 🐌"
         if is_cloudflare_fronted(res.config):
@@ -875,9 +1303,9 @@ def format_section(title, items, empty_text, limit=TOP_N,
         lines.append(res.config.raw)
     if hidden:
         lines.append(hidden_text or (
-            "… و %d تای دیگه (کندها، کلادفلر/WSها و تکراری‌های "
-            "هم‌ارائه‌دهنده از لیست برتر حذف شدن؛ همه توی فایل "
-            "خروجی هستن)" % hidden))
+            "… و %d تای دیگه (کندها، کلادفلر/WSها، اونایی که از "
+            "ایران وصل نشدن و تکراری‌های هم‌ارائه‌دهنده از لیست "
+            "برتر حذف شدن؛ همه توی فایل خروجی هستن)" % hidden))
     return lines
 
 
@@ -949,10 +1377,12 @@ def build_telegram_message(funnel, clean, risky, when, warp=None):
         "نکته: اسکن از سرورهای GitHub انجام شده، نه از اینترنت ایران؛ "
         "وصل شدن از ایران تضمینی نیست، ولی بخش 🇮🇷 منابع ایران "
         "بیشترین شانس اتصال از ایران رو داره؛ به ترتیب از بالا "
-        "امتحانشون کن. توی v2rayN حالت TUN و Routing روی Global "
-        "باشه. برچسب داخل [] منبع کانفیگه؛ CNT-Cafe از ایران تست "
-        "شده و TG یعنی کانال تلگرام. 🐌 یعنی کند و ☁️WS یعنی "
-        "پشت کلادفلر/WS.")
+        "امتحانشون کن. 🇮🇷✅ یعنی از سرورهای داخل ایران وصل شد "
+        "(دیتاسنتر، نه اینترنت خونگی، ولی شانسش بالاست) و 🇮🇷❌ "
+        "یعنی از هیچ‌کدوم از نودهای ایران وصل نشد. توی v2rayN "
+        "حالت TUN و Routing روی Global باشه. برچسب داخل [] منبع "
+        "کانفیگه؛ CNT-Cafe از ایران تست شده و TG یعنی کانال "
+        "تلگرام. 🐌 یعنی کند و ☁️WS یعنی پشت کلادفلر/WS.")
     return "\n".join(lines) + "\n"
 
 
@@ -1144,7 +1574,9 @@ def main(argv=None):
               "per_protocol": stats["per_protocol"],
               "total": len(configs), "tcp_alive": 0, "working": 0,
               "deduped": 0, "muse_country": 0, "usable": 0,
-              "clean": 0, "risky": 0}
+              "clean": 0, "risky": 0, "iran_checked": 0,
+              "iran_reachable": 0, "iran_unreachable": 0,
+              "iran_unknown": 0, "iran_nodes": 0}
 
     # Stage 1a: TCP pre-check of ALL deduped configs. Hysteria2 is
     # UDP, so a TCP probe would wrongly kill it — pass it through.
@@ -1258,6 +1690,28 @@ def main(argv=None):
     funnel["usable"] = len(usable)
     funnel["clean"] = len(clean)
     funnel["risky"] = len(risky)
+
+    # Iran reachability: TCP-test the top candidates from Iranian
+    # check-host nodes, then re-sort so 🇮🇷✅ configs lead their
+    # tier and 🇮🇷❌ configs sink below unknowns. Bounded by the
+    # stage deadline and the overall run deadline; any failure
+    # just leaves configs unknown.
+    iran_stats = {"checked": 0, "reachable": 0, "unreachable": 0,
+                  "unknown": 0, "nodes": 0, "rate_limited": False}
+    remaining = deadline - time.time()
+    if usable and remaining > 5:
+        iran_stats = annotate_iran_reachability(
+            clean, risky,
+            deadline_seconds=min(IRAN_CHECK_DEADLINE_SECONDS,
+                                 remaining))
+        usable = sort_usable(usable)
+        clean = [r for r in usable if core.is_clean_result(r)]
+        risky = [r for r in usable if not core.is_clean_result(r)]
+    funnel["iran_checked"] = iran_stats["checked"]
+    funnel["iran_reachable"] = iran_stats["reachable"]
+    funnel["iran_unreachable"] = iran_stats["unreachable"]
+    funnel["iran_unknown"] = iran_stats["unknown"]
+    funnel["iran_nodes"] = iran_stats["nodes"]
     export = core.export_results(all_results, output_dir, funnel=funnel)
 
     try:
@@ -1287,6 +1741,7 @@ def main(argv=None):
     summary = {"ok": True, "duration_s": duration, "funnel": funnel,
                "export": export, "telegram_sent": sent,
                "telegram_error": send_error,
+               "iran_check": iran_stats,
                "warp": warp, "output_dir": output_dir,
                "message_file": msg_path}
     print(json.dumps(summary, ensure_ascii=False))

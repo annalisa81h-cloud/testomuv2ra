@@ -234,6 +234,10 @@ class Result:
     endpoint_note: str = ""  # e.g. "endpoint reachable, login not proven"
     muse_risk: str = ""  # clean / risky-hosting-IP / endpoint-blocked / ...
     country_mismatch: bool = False  # ip-api vs ipwho.is disagree on country
+    speed_mbps: float = -1  # measured download throughput through tunnel
+    speed_bytes: int = 0
+    speed_seconds: float = 0
+    speed_status: str = "unknown"  # ok / failed / unknown
     reason: str = ""
     stage: int = 0  # furthest funnel stage reached / rejected at (1-3)
 
@@ -1363,6 +1367,107 @@ def http_get_via_socks_full(socks_port, host, path="/", use_tls=False,
             pass
 
 
+def http_download_via_socks(socks_port, host, path="/", use_tls=True,
+                            timeout=12, max_bytes=1024 * 1024,
+                            _connect=None, _ssl_context=None, _clock=None):
+    """Download a bounded payload through SOCKS and measure throughput.
+
+    Returns dict(status, bytes, seconds, mbps). The timer starts just
+    before sending the HTTP request (after SOCKS/TLS setup) and stops
+    when the bounded body is received or the connection closes. This
+    is a real measured download from the machine running the scan,
+    through the tunnel; it is not the end user's ISP speed.
+    """
+    clock = _clock or time.time
+    connect = _connect or socks5_connect
+    raw = connect("127.0.0.1", socks_port, host,
+                  443 if use_tls else 80, timeout=timeout)
+    try:
+        sock = raw
+        if use_tls:
+            ctx = _ssl_context or ssl.create_default_context()
+            sock = ctx.wrap_socket(raw, server_hostname=host)
+        sock.settimeout(timeout)
+        request = ("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
+                   "Accept: */*\r\nAccept-Encoding: identity\r\n"
+                   "Connection: close\r\n\r\n"
+                   % (path, host, "IranConfigScanner/1.0"))
+        started = clock()
+        sock.sendall(request.encode())
+        buffer = b""
+        while b"\r\n\r\n" not in buffer:
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("connection closed before headers")
+            buffer += chunk
+            if len(buffer) > 262144:
+                raise ConnectionError("HTTP headers too large")
+        head, body = buffer.split(b"\r\n\r\n", 1)
+        status_line = head.split(b"\r\n", 1)[0].decode("latin1", "replace")
+        match = re.match(r"HTTP/\d\.\d\s+(\d+)", status_line)
+        status = int(match.group(1)) if match else 0
+        headers = {}
+        for line in head.split(b"\r\n")[1:]:
+            if b":" in line:
+                key, _, value = line.partition(b":")
+                headers[key.decode("latin1").strip().lower()] = \
+                    value.decode("latin1").strip()
+        chunked = "chunked" in headers.get("transfer-encoding", "").lower()
+        try:
+            content_length = int(headers.get("content-length") or 0)
+        except ValueError:
+            content_length = 0
+        target = min(max_bytes, content_length) if content_length else max_bytes
+        received = 0
+        pending = body
+        if chunked:
+            # Decode chunk framing incrementally. Stop as soon as the
+            # bounded payload target is reached; no need to drain a
+            # potentially huge response.
+            while received < target:
+                while b"\r\n" not in pending:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        pending = b""
+                        break
+                    pending += chunk
+                if b"\r\n" not in pending:
+                    break
+                size_line, pending = pending.split(b"\r\n", 1)
+                try:
+                    size = int(size_line.split(b";")[0].strip() or b"0", 16)
+                except ValueError:
+                    raise ConnectionError("bad chunked response")
+                if size == 0:
+                    break
+                while len(pending) < size + 2 and received + len(pending) < target:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    pending += chunk
+                take = min(size, target - received, len(pending))
+                received += take
+                pending = pending[size + 2:] if len(pending) >= size + 2 else b""
+                if take < size:
+                    break
+        else:
+            received = min(len(pending), target)
+            while received < target:
+                chunk = sock.recv(min(65536, target - received))
+                if not chunk:
+                    break
+                received += len(chunk)
+        seconds = max(clock() - started, 0.001)
+        mbps = (received * 8.0 / seconds / 1_000_000.0) if received else 0.0
+        return {"status": status, "bytes": received,
+                "seconds": seconds, "mbps": mbps}
+    finally:
+        try:
+            raw.close()
+        except Exception:
+            pass
+
+
 def _dechunk(body):
     out, pos = b"", 0
     while pos < len(body):
@@ -1663,7 +1768,38 @@ class TunnelTester:
         finally:
             self._stop_core(proc, tmp_path)
 
-    # -- funnel stage 3: does it work for Muse? -------------------------
+    def measure_speed(self, result, host="speed.cloudflare.com",
+                      path="/__down?bytes=1048576",
+                      max_bytes=1024 * 1024, timeout=12):
+        """Measure bounded download throughput through this tunnel.
+
+        Mutates result.speed_* and returns result. Failure is recorded
+        as speed_status='failed' with speed_mbps=-1; it never invents
+        a number and does not erase the earlier tunnel/Iran evidence.
+        """
+        proc = tmp_path = None
+        result.speed_mbps = -1
+        result.speed_bytes = 0
+        result.speed_seconds = 0
+        result.speed_status = "failed"
+        try:
+            proc, port, tmp_path = self._start_core(result.config)
+            measured = http_download_via_socks(
+                port, host, path, use_tls=True, timeout=timeout,
+                max_bytes=max_bytes)
+            if measured["status"] != 200 or measured["bytes"] <= 0:
+                return result
+            result.speed_bytes = int(measured["bytes"])
+            result.speed_seconds = float(measured["seconds"])
+            result.speed_mbps = float(measured["mbps"])
+            result.speed_status = "ok"
+            return result
+        except Exception:
+            return result
+        finally:
+            self._stop_core(proc, tmp_path)
+
+    # -- legacy funnel stage 3: does it work for Muse? ------------------
     def test_stage3(self, result, excluded_countries=None,
                     allowed_countries=None, exclude_hosting=False):
         """Endpoint + cross-check tests for ONE stage-2 survivor.
@@ -2762,10 +2898,14 @@ def build_report(results, funnel=None):
     """
     funnel = dict(funnel or {})
     verified = dedup_by_exit_ip(results)
-    muse = sorted([r for r in verified if r.muse_usable],
-                  key=usable_sort_key)
-    clean = [r for r in muse if is_clean_result(r)]
-    risky = [r for r in muse if not is_clean_result(r)]
+    # Iran/speed scanner: working tunnel is the gate. Muse endpoint
+    # and launch-country fields are legacy metadata only and do not
+    # decide inclusion or ordering here.
+    muse = sorted(verified, key=lambda r: (
+        -(r.speed_mbps if r.speed_mbps >= 0 else -1),
+        r.latency_ms if r.latency_ms >= 0 else 1e9))
+    clean = [r for r in muse if getattr(r, "speed_status", "") == "ok"]
+    risky = [r for r in muse if getattr(r, "speed_status", "") != "ok"]
     working = funnel.get("working",
                          len([r for r in results if r.tunnel_ok]))
     lines = []
@@ -2865,12 +3005,15 @@ def export_results(results, output_dir, funnel=None):
     By_Country/<CC>.txt / results.csv / REPORT.txt. Importable links
     untouched and comment-free; usable sorted cleanest-first."""
     verified = dedup_by_exit_ip(results)
-    verified.sort(key=lambda r: r.latency_ms)
-    muse = sorted([r for r in verified if r.muse_usable],
-                  key=usable_sort_key)
-    muse_clean = [r for r in muse
-                  if (r.muse_risk or muse_risk_rating(r)) == "clean"]
+    verified.sort(key=lambda r: (
+        -(r.speed_mbps if r.speed_mbps >= 0 else -1),
+        r.latency_ms if r.latency_ms >= 0 else 1e9))
+    muse = list(verified)
+    muse_clean = [r for r in muse if getattr(r, "speed_status", "") == "ok"]
 
+    _atomic_write(os.path.join(output_dir, "Iran_Working_By_Speed.txt"),
+                  "".join(r.config.raw + "\n" for r in muse
+                          if r.config.raw))
     _atomic_write(os.path.join(output_dir, "Muse_Usable.txt"),
                   "".join(r.config.raw + "\n" for r in muse
                           if r.config.raw))
@@ -2901,7 +3044,8 @@ def export_results(results, output_dir, funnel=None):
                          "ip_org", "ip_asn", "ip_relation", "muse_server",
                          "auth_server", "endpoint_note",
                          "muse_risk", "country_mismatch", "stage",
-                         "reason", "config"])
+                         "speed_mbps", "speed_bytes", "speed_seconds",
+                         "speed_status", "reason", "config"])
         for res in sorted(results, key=lambda r: (r.latency_ms < 0,
                                                   r.latency_ms)):
             cfg = res.config
@@ -2916,7 +3060,12 @@ def export_results(results, output_dir, funnel=None):
                              res.endpoint_note,
                              res.muse_risk or muse_risk_rating(res),
                              res.country_mismatch, res.stage,
-                             res.reason, cfg.raw])
+                             ("%.3f" % res.speed_mbps)
+                             if res.speed_mbps >= 0 else "",
+                             res.speed_bytes,
+                             ("%.3f" % res.speed_seconds)
+                             if res.speed_seconds else "",
+                             res.speed_status, res.reason, cfg.raw])
     os.replace(tmp, csv_path)
     report = build_report(results, funnel=funnel)
     warp_results = [r for r in results if r.config.protocol == "warp"]

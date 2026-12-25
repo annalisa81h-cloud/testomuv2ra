@@ -1,61 +1,26 @@
 #!/usr/bin/env python3
-"""Headless config scan for GitHub Actions (every 30 minutes).
+"""Hourly Iran-focused config scan for GitHub Actions.
 
-Runs the MuseWarpHunter v9 logic (scanner_core.py) on a GitHub
-ubuntu runner with direct egress — NOT on Van's system and NOT on
-Muse's server. Fetches all preset free sources, dedup-first,
-3-stage funnel (works -> Muse country -> works for Muse), hunts
-until 5 clean configs, writes outputs and sends the result to
-Telegram: clean configs in order with name+country, usable (risky)
-separately in the same format.
+The scan runs on a GitHub runner, not on the user's system and not
+on Muse's server. It fetches preset free sources, checks which
+configs actually open a tunnel, probes the finalists for
+reachability from Iranian networks (check-host datacenter nodes and
+Globalping eyeball/home probes), measures bounded download speed
+through each finalist tunnel, and publishes latest_top10.json/txt.
 
-2026-12-25 tuning after the first real GitHub run (32756 fetched ->
-16919 deduped -> only 50 working -> 27 usable, 0 clean, top list
-dominated by ~1020ms same-provider Shadowsocks that did not ping
-from Iran): TCP-check ALL deduped configs, tunnel-test up to 3000
-survivors prioritising curated/Iran-tested sources and
-Reality/TLS:443 configs, stage-3 hunt up to 600 likeliest-clean
-candidates, slow (>800ms) configs sink to the bottom of the
-Telegram list, and the top list is diversified by exit ASN/org.
+Selection deliberately does NOT test Muse endpoints and does NOT
+apply a Muse launch-country gate. Ranking is: Iran reachability
+evidence first, then measured speed, then tunnel latency and the
+existing Iran-friendly source/transport score.
 
-Iran-reachability tuning after Van reported that none of the sent
-configs worked from Iran: the Telegram message now starts with a
-separate Iran-source section (CNT-Cafe, the Telegram channels and
-Alirewa-top100), transport scoring strongly prefers Reality and
-Trojan/TLS on 443 and heavily penalises Cloudflare-fronted
-WS configs and plain Shadowsocks on random high ports, fresh
-Telegram configs are boosted, slow/Cloudflare-fronted configs are
-kept out of the top list when alternatives exist, and stage 1
-reserves tunnel-test slots for Iran sources so big lists cannot
-crowd them out. This improves the odds from Iran but cannot
-guarantee connectivity, because the scan still runs on GitHub.
+The hourly Telegram message is a short notification with an inline
+button. GitHub Actions cannot answer Telegram callback queries by
+itself; telegram_webhook/worker.js is the small deployable handler
+that reads latest_top10.json from the private repo and sends the
+10 configs when the button is pressed.
 
-Iran reachability stage (approved by Van): after stage 3, the top
-~30 candidates are TCP-tested from Iranian check-host.net nodes
-(discovered via /nodes/hosts, known ir* nodes as fallback).
-Configs reachable from Iran are marked 🇮🇷✅ and sorted first
-within their tier; configs failing every Iranian node sink below
-untested/unknown ones. Those nodes sit in Iranian datacenters,
-not on a home connection, so 🇮🇷✅ raises the odds, it does not
-guarantee a connection from Van's ISP. Hysteria2/UDP configs
-cannot be TCP-tested and stay unknown, never demoted for it.
-
-Telegram channels ConfigX2ray, SOSkeyNET and IranProxyPlus are
-also sources: the latest 50 messages of each are read from the
-public web preview (https://t.me/s/<channel>, paginated with
-?before=<msg_id>) and config links are extracted from the text.
-The @FreeAliensBot bot is deliberately NOT a source: a bot has no
-public channel/web preview to scrape, and GitHub Actions has no
-Telegram user account to chat with it. Automating a user account
-(session login) would risk that account being banned, so configs
-from the bot must reach the scan another way (e.g. Van forwards
-them to a public channel of his own, or pastes the links).
-
-Secrets come ONLY from environment variables (GitHub Actions
-secrets): TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID and the optional
-WARP_WIREGUARD_CONF (a warp.conf generated ONCE by Van; a fresh
-WARP account is never registered per run). Secrets are never
-printed; error messages are redacted.
+Secrets come only from environment variables / GitHub Secrets:
+TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID. They are never printed.
 
 Usage: python3 run_scan.py [--send-telegram] [--output-dir output]
 Stdlib only.
@@ -63,6 +28,7 @@ Stdlib only.
 import argparse
 import base64
 import datetime
+import hashlib
 import html
 import ipaddress
 import json
@@ -96,9 +62,11 @@ STAGE1_TUNNEL_TIMEOUT = 8
 STAGE3_TUNNEL_TIMEOUT = 10
 STAGE1_CAP = 3000       # prioritised TCP survivors tunnel-tested
 STAGE1_DEADLINE_SECONDS = 9 * 60
-STAGE3_CAP = 600        # likeliest-clean Muse-country candidates
-STAGE3_BATCH = 60       # hunt: stop early once HUNT_CLEAN_TARGET hit
-HUNT_CLEAN_TARGET = 5
+FINALIST_CAP = 30       # Iran-probed + speed-tested finalists
+SPEED_WORKERS = 10
+SPEED_TIMEOUT = 12
+SPEED_MAX_BYTES = 1024 * 1024
+SPEED_DEADLINE_SECONDS = 150
 DEADLINE_SECONDS = 14 * 60
 TOP_N = 10
 IRAN_TOP_N = 5          # Iran-source section shown first in Telegram
@@ -126,6 +94,27 @@ IRAN_CHECK_FALLBACK_NODES = (
     "ir6.node.check-host.net",
 )
 UDP_PROTOCOLS = ("hysteria2", "tuic", "wireguard")
+# Iran eyeball/home-network probes via Globalping (no auth needed;
+# 250 tests/hour/IP unauthenticated, one test = one probe). Budget:
+# top 15 candidates x 3 probes = 45 tests/run, 1 run/hour.
+GLOBALPING_MAX = 15
+GLOBALPING_PROBES = 3
+GLOBALPING_WORKERS = 5
+GLOBALPING_DEADLINE_SECONDS = 75
+GLOBALPING_POLL_TIMEOUT = 25    # per measurement, create + polling
+GLOBALPING_POLL_INTERVAL = 1.5  # API allows 2 GET/s per measurement
+GLOBALPING_MAGIC = "Iran+eyeball-network"
+# Memory between scans: state.json in the repo root, committed back
+# by the workflow (contents: write). Without the updated workflow
+# the file simply does not persist and every run sends the full
+# list again — backward compatible, never fatal.
+STATE_FILENAME = "state.json"
+STATE_MAX_AGE_DAYS = 7
+STATE_TOP_ALWAYS = 3   # legacy state helper compatibility
+LATEST_TOP10_JSON = "latest_top10.json"
+LATEST_TOP10_TXT = "latest_top10.txt"
+TOP10_CALLBACK_DATA = "top10"
+TOP10_BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر"
 
 
 def log(msg):
@@ -164,6 +153,19 @@ def _extra_source(name_prefix):
 # public channel of his own or paste the links instead.
 
 TELEGRAM_CHANNELS = ("ConfigX2ray", "SOSkeyNET", "IranProxyPlus")
+# Extra channels (improvement 4), priority below Van's three.
+# Chosen from active Telegram-V2Ray collector projects that scrape
+# t.me/s/<channel> previews (MhdiTaheri/V2rayCollector_Py and
+# TelegramV2rayCollector channel lists, checked 2026-12-25):
+# v2ray_outlineir, free4allVPN, VlessConfig, configV2rayForFree,
+# proxystore11, DailyV2RY and foxrayiran all appear there as
+# config channels. Live activity was NOT verified from Muse's
+# server; a channel whose preview is disabled or dead is skipped
+# gracefully by fetch_telegram_channel.
+EXTRA_TELEGRAM_CHANNELS = (
+    "v2ray_outlineir", "free4allVPN", "VlessConfig",
+    "configV2rayForFree", "proxystore11", "DailyV2RY", "foxrayiran",
+)
 TELEGRAM_MESSAGES_PER_CHANNEL = 50
 TELEGRAM_MAX_PAGES = 4        # ~20 messages/page -> 50 within 3 pages
 TELEGRAM_FETCH_TIMEOUT = 20
@@ -393,6 +395,10 @@ def ordered_preset_sources():
     for channel in TELEGRAM_CHANNELS:
         out.append((1, "TG:" + channel, "https://t.me/s/" + channel))
     add(1, "Alirewa-top100", _extra_source("Alirewa/V2ray-Configs (top"))
+    # Extra Telegram channels: below Van's three (priority 1),
+    # still Iran-audience/fresh, so ahead of the big lists.
+    for channel in EXTRA_TELEGRAM_CHANNELS:
+        out.append((2, "TG:" + channel, "https://t.me/s/" + channel))
     add(2, "morpheus-lite", _extra_source("morpheusadam"))
     for url in core.PRESET_SOURCES:
         out.append((3, "Van-sub", url))
@@ -454,7 +460,8 @@ IRAN_SOURCE_BONUSES = {
     "CNT-Cafe": 50,        # tested from Iranian residential IP
     "Alirewa-top100": 40,  # curated Iran-audience top list
 }
-TELEGRAM_SOURCE_BONUS = 45  # fresh, Iran-audience channels
+TELEGRAM_SOURCE_BONUS = 45  # Van's fresh, Iran-audience channels
+EXTRA_TELEGRAM_SOURCE_BONUS = 35  # extra channels, below Van's
 OTHER_SOURCE_BONUSES = {
     "morpheus-lite": 20,
     "Van-sub": 15,
@@ -494,6 +501,8 @@ def is_iran_source(res):
 def source_bonus(cfg):
     label = config_source_label(cfg)
     if label.startswith("TG:"):
+        if label[3:] in EXTRA_TELEGRAM_CHANNELS:
+            return EXTRA_TELEGRAM_SOURCE_BONUS
         return TELEGRAM_SOURCE_BONUS
     if label in IRAN_SOURCE_BONUSES:
         return IRAN_SOURCE_BONUSES[label]
@@ -763,18 +772,25 @@ def select_stage1(alive, cap=STAGE1_CAP,
     return [r for r in ordered if id(r) in chosen]
 
 
-def stage3_order_key(res):
-    """Clean-hunt order: non-hosting/proxy first (stage-1 ip-api
-    flags), slow last, then Iran source/transport/freshness score,
-    then latency."""
+def finalist_order_key(res):
+    """Pre-Iran-probe finalist order: Iran-friendly source/transport
+    and freshness first, then tunnel latency. Exit country, hosting
+    flags and Muse fields intentionally play no part."""
     latency = res.latency_ms if res.latency_ms >= 0 else 1e9
-    return (bool(res.ip_risky), latency > SLOW_MS,
-            -candidate_score(res), latency)
+    return (-candidate_score(res), latency,
+            min(source_priority(res), 5))
+
+
+# Backward-compatible names for older imports/tests.
+def stage3_order_key(res):
+    return finalist_order_key(res)
+
+def order_finalists(candidates):
+    return sorted(candidates, key=finalist_order_key)
 
 
 def order_stage3(candidates):
-    return sorted(candidates, key=stage3_order_key)
-
+    return order_finalists(candidates)
 
 # ---------------------------------------------------------------------------
 # Iran reachability via check-host.net Iranian nodes
@@ -1044,16 +1060,19 @@ def iran_rank(res):
     return {"ok": 0, "unknown": 1, "fail": 2}[iran_status(res)]
 
 
-def select_iran_check_candidates(clean, risky, limit=IRAN_CHECK_MAX):
-    """Top candidates to Iran-test, mirroring what the Telegram
-    message will show: Iran-section picks, clean picks, risky
-    picks, then the best remaining usable. Deduped by host:port;
-    UDP configs (Hysteria2) are skipped — TCP cannot test them."""
-    usable = sort_usable(list(clean) + list(risky))
+def select_iran_check_candidates(clean, risky=None, limit=IRAN_CHECK_MAX):
+    """Top working candidates to Iran-test.
+
+    New callers pass one usable/working list as `clean` and omit
+    `risky`. The two-list form remains accepted for compatibility,
+    but clean/risky/Muse status does not affect selection.
+    Deduped by host:port; UDP configs are skipped because the Iran
+    probes are TCP-only.
+    """
+    usable = sort_usable(list(clean) + list(risky or []))
     iran_items = [r for r in usable if is_iran_source(r)]
     pools = []
-    for items, cap in ((iran_items, IRAN_TOP_N),
-                       (list(clean), TOP_N), (list(risky), TOP_N)):
+    for items, cap in ((iran_items, IRAN_TOP_N), (usable, TOP_N)):
         shown, _hidden = select_top(items, limit=cap)
         pools.extend(shown)
     pools.extend(usable)
@@ -1070,8 +1089,7 @@ def select_iran_check_candidates(clean, risky, limit=IRAN_CHECK_MAX):
         candidates.append(res)
     return candidates
 
-
-def annotate_iran_reachability(clean, risky, opener=None,
+def annotate_iran_reachability(clean, risky=None, opener=None,
                                log_fn=None, clock=None, sleep_fn=None,
                                nodes=None,
                                deadline_seconds=IRAN_CHECK_DEADLINE_SECONDS,
@@ -1086,7 +1104,7 @@ def annotate_iran_reachability(clean, risky, opener=None,
     log_fn = log_fn or log
     clock = clock or time.time
     sleep_fn = sleep_fn or time.sleep
-    usable = list(clean) + list(risky)
+    usable = list(clean) + list(risky or [])
     for res in usable:
         res.iran_ok = 0
         res.iran_tested = 0
@@ -1166,35 +1184,299 @@ def annotate_iran_reachability(clean, risky, opener=None,
 
 
 # ---------------------------------------------------------------------------
+# Iran eyeball/home-network reachability via Globalping probes
+# ---------------------------------------------------------------------------
+# check-host's Iranian nodes sit in datacenters; Globalping probes
+# with the eyeball-network tag sit on home/office ISP connections,
+# much closer to Van's own internet (filtering often applies to
+# consumer connections only). No auth needed (250 tests/hour/IP
+# unauthenticated; one test = one probe). Budget: top 15 candidates
+# x 3 probes = 45 tests/run, 2 runs/hour = 90/hour, well under 250.
+#   POST /v1/measurements {"type":"ping","target":host,
+#     "locations":[{"magic":"Iran+eyeball-network","limit":3}],
+#     "limit":3,"measurementOptions":{"protocol":"TCP",
+#     "port":port,"packets":2}}        -> {"id":..., "probesCount":3}
+#   GET  /v1/measurements/<id>  poll until status != "in-progress";
+#     results[].result = {"status":"finished","stats":{"rcv":..,
+#     "loss":..},"timings":[{"rtt":..}]} or a failed status.
+# 429 / no probes / timeout / any error = unknown (no mark, no
+# demotion), except a 429 stops the whole stage politely.
+
+class GlobalpingRateLimited(Exception):
+    """Globalping answered 429: stop the whole eyeball stage."""
+
+
+def _globalping_request(method, path, body, opener, timeout):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        "https://api.globalping.io" + path, data=data, method=method,
+        headers={"Content-Type": "application/json",
+                 "Accept": "application/json",
+                 "User-Agent": "muse-config-scan/1.0"})
+    try:
+        with opener(req, timeout=max(1, timeout)) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            raise GlobalpingRateLimited("Globalping rate-limited (429)")
+        raise
+
+
+def _globalping_probe_state(entry):
+    """One results[] entry -> True/False/None (pending/unknown)."""
+    if not isinstance(entry, dict):
+        return None
+    result = entry.get("result")
+    if not isinstance(result, dict):
+        return None
+    status = str(result.get("status") or "").lower()
+    if status in ("in-progress", "in_progress", "pending", ""):
+        # A finished-looking stats block still counts.
+        if not isinstance(result.get("stats"), dict):
+            return None
+    stats = result.get("stats") if isinstance(
+        result.get("stats"), dict) else {}
+    timings = result.get("timings")
+    if isinstance(timings, list) and any(
+            isinstance(t, dict) and t.get("rtt") is not None
+            for t in timings):
+        return True
+    rcv = stats.get("rcv")
+    if isinstance(rcv, (int, float)):
+        return rcv > 0
+    loss = stats.get("loss")
+    if isinstance(loss, (int, float)) and stats.get("total"):
+        return loss < 100
+    if status == "finished":
+        return False  # finished with no replies = unreachable
+    return None
+
+
+def parse_globalping_result(data):
+    """{"ok","tested"} from a measurement response, or None while
+    still in progress / no probe gave a definite answer."""
+    if not isinstance(data, dict):
+        return None
+    results = data.get("results")
+    if not isinstance(results, list) or not results:
+        return None
+    states = [_globalping_probe_state(e) for e in results]
+    status = str(data.get("status") or "").lower()
+    if status in ("in-progress", "in_progress") \
+            and any(s is None for s in states):
+        return None
+    tested = sum(1 for s in states if s is not None)
+    if not tested:
+        return None
+    return {"ok": sum(1 for s in states if s is True),
+            "tested": tested}
+
+
+def globalping_tcp(host, port, opener=None, deadline=None,
+                   clock=None, sleep_fn=None,
+                   probes=GLOBALPING_PROBES,
+                   poll_timeout=GLOBALPING_POLL_TIMEOUT,
+                   poll_interval=GLOBALPING_POLL_INTERVAL):
+    """TCP-test host:port from Iranian eyeball probes.
+
+    Returns {"ok","tested"} or None when unknown (no probes,
+    timeout, API error). Raises GlobalpingRateLimited on 429."""
+    opener = opener or urllib.request.urlopen
+    clock = clock or time.time
+    sleep_fn = sleep_fn or time.sleep
+    poll_deadline = clock() + poll_timeout
+    if deadline is not None:
+        poll_deadline = min(poll_deadline, deadline)
+    body = {"type": "ping", "target": host,
+            "locations": [{"magic": GLOBALPING_MAGIC,
+                           "limit": probes}],
+            "limit": probes,
+            "measurementOptions": {"protocol": "TCP", "port": port,
+                                   "packets": 2}}
+    try:
+        created = _globalping_request(
+            "POST", "/v1/measurements", body, opener,
+            min(15, max(1, poll_deadline - clock())))
+    except GlobalpingRateLimited:
+        raise
+    except Exception:
+        return None  # includes 422 no-probes-found
+    if not isinstance(created, dict) or not created.get("id"):
+        return None
+    if created.get("probesCount") == 0:
+        return None
+    measurement_id = str(created["id"])
+    while True:
+        remaining = poll_deadline - clock()
+        if remaining <= 0:
+            return None
+        sleep_fn(min(poll_interval, remaining))
+        if clock() > poll_deadline:
+            return None
+        try:
+            data = _globalping_request(
+                "GET", "/v1/measurements/"
+                + urllib.parse.quote(measurement_id), None, opener,
+                min(15, max(1, poll_deadline - clock())))
+        except GlobalpingRateLimited:
+            raise
+        except Exception:
+            return None
+        outcome = parse_globalping_result(data)
+        if outcome is not None:
+            return outcome
+        if isinstance(data, dict) and str(
+                data.get("status") or "").lower() not in (
+                "in-progress", "in_progress", ""):
+            return None  # finished/failed but nothing definite
+
+
+def globalping_status(res):
+    """'ok' reachable from Iranian home networks, 'fail' from none
+    that answered, else 'unknown' (untested/UDP/no probes)."""
+    tested = getattr(res, "gp_tested", 0) or 0
+    ok = getattr(res, "gp_ok", 0) or 0
+    if tested and ok:
+        return "ok"
+    if tested and not ok:
+        return "fail"
+    return "unknown"
+
+
+def combined_iran_rank(res):
+    """Combined Iran score rank (lower = better):
+    0 eyeball/home ok, 1 datacenter ok + eyeball unknown,
+    2 both unknown, 3 one signal failed (eyeball-all-fail is
+    demoted even if datacenter ok; datacenter fail likewise),
+    4 both failed."""
+    gp = globalping_status(res)
+    dc = iran_status(res)
+    if gp == "ok":
+        return 0
+    if gp == "unknown" and dc == "ok":
+        return 1
+    if gp == "unknown" and dc == "unknown":
+        return 2
+    if gp == "fail" and dc == "fail":
+        return 4
+    return 3
+
+
+def annotate_globalping_reachability(
+        clean, risky=None, opener=None, log_fn=None, clock=None,
+        sleep_fn=None, deadline_seconds=GLOBALPING_DEADLINE_SECONDS,
+        max_checks=GLOBALPING_MAX, workers=GLOBALPING_WORKERS,
+        probes=GLOBALPING_PROBES,
+        poll_timeout=GLOBALPING_POLL_TIMEOUT,
+        poll_interval=GLOBALPING_POLL_INTERVAL):
+    """Eyeball stage over the top candidates; stamps gp_ok/
+    gp_tested on every usable result sharing the tested host:port.
+    Failures stay unknown. Returns a stats dict."""
+    log_fn = log_fn or log
+    clock = clock or time.time
+    sleep_fn = sleep_fn or time.sleep
+    usable = list(clean) + list(risky or [])
+    for res in usable:
+        res.gp_ok = 0
+        res.gp_tested = 0
+    stats = {"checked": 0, "reachable": 0, "unreachable": 0,
+             "unknown": 0, "rate_limited": False}
+    candidates = select_iran_check_candidates(clean, risky,
+                                              limit=max_checks)
+    if not candidates:
+        return stats
+    deadline = clock() + deadline_seconds
+    stop = threading.Event()
+
+    def run_one(res):
+        if stop.is_set() or clock() > deadline:
+            return res, None
+        try:
+            outcome = globalping_tcp(
+                res.config.host, res.config.port, opener=opener,
+                deadline=deadline, clock=clock, sleep_fn=sleep_fn,
+                probes=probes, poll_timeout=poll_timeout,
+                poll_interval=poll_interval)
+        except GlobalpingRateLimited:
+            stop.set()
+            raise
+        return res, outcome
+
+    outcomes = {}
+    pool = ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
+        futures = {pool.submit(run_one, r): r for r in candidates}
+        for fut in as_completed(futures):
+            try:
+                res, outcome = fut.result()
+            except GlobalpingRateLimited:
+                stats["rate_limited"] = True
+                continue
+            except Exception:
+                continue
+            outcomes[(res.config.host.lower(),
+                      res.config.port)] = outcome
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    for res in usable:
+        outcome = outcomes.get((res.config.host.lower(),
+                                res.config.port))
+        if outcome:
+            res.gp_ok = outcome["ok"]
+            res.gp_tested = outcome["tested"]
+    for res in candidates:
+        outcome = outcomes.get((res.config.host.lower(),
+                                res.config.port))
+        if outcome:
+            stats["checked"] += 1
+            if outcome["ok"]:
+                stats["reachable"] += 1
+            else:
+                stats["unreachable"] += 1
+        else:
+            stats["unknown"] += 1
+    log_fn("Globalping Iran eyeball: %d host:port tested from "
+           "Iranian home-network probes: %d reachable, %d "
+           "unreachable, %d unknown%s"
+           % (stats["checked"], stats["reachable"],
+              stats["unreachable"], stats["unknown"],
+              " (stopped: 429 rate-limit)" if stats["rate_limited"]
+              else ""))
+    return stats
+
+
+# ---------------------------------------------------------------------------
 # Telegram top-list quality: sorting + ASN diversity + slow filter
 # ---------------------------------------------------------------------------
 
 def usable_tier(res):
-    """0 clean, 1 fast risky, 2 slow risky (always last, even if
-    its IP is not flagged hosting — a 1020ms config must never
-    outrank a 202ms one)."""
-    if core.is_clean_result(res):
+    """Legacy helper: 0 speed measured, 1 speed unknown/failed,
+    2 very slow tunnel latency. Final ordering does not put this
+    before Iran evidence."""
+    if getattr(res, "speed_status", "") == "ok":
         return 0
     if res.latency_ms and res.latency_ms > SLOW_MS:
         return 2
     return 1
 
-
 def sort_usable(results):
-    """Clean first, slow always last; inside a tier, configs
-    proven reachable from Iranian check-host nodes come first and
-    configs that failed every Iranian node sink below unknown/
-    untested ones (UDP configs stay unknown, never demoted).
-    Then the Iran candidate score (source + freshness + transport
-    - latency) decides, so an Iran-source Trojan can outrank a
-    faster big-list config and Cloudflare-fronted WS sinks."""
-    return sorted(results, key=lambda r: (
-        usable_tier(r),
-        iran_rank(r),
-        -candidate_score(r),
-        r.latency_ms if r.latency_ms >= 0 else 1e9,
-        min(source_priority(r), 5)))
+    """Final ranking.
 
+    1) Iran reachability evidence (home-network ok, then datacenter
+       ok, then unknown, then failed signals)
+    2) measured download speed through the tunnel, descending
+    3) tunnel latency, ascending
+    4) Iran-friendly source/transport/freshness score
+
+    Muse endpoint status, Muse launch country, clean/risky and
+    hosting flags are deliberately ignored.
+    """
+    return sorted(results, key=lambda r: (
+        combined_iran_rank(r),
+        -(r.speed_mbps if getattr(r, "speed_mbps", -1) >= 0 else -1),
+        r.latency_ms if r.latency_ms >= 0 else 1e9,
+        -candidate_score(r),
+        min(source_priority(r), 5)))
 
 def asn_key(res):
     """Diversity key: AS number if known, else org, else exit /24,
@@ -1212,28 +1494,26 @@ def asn_key(res):
 
 
 def is_top_penalised(res):
-    """Kept out of the Telegram top list when alternatives exist:
-    slow (>800ms), Cloudflare-fronted WS, or proven unreachable
-    from every Iranian check-host node that answered. Still
-    exported to the output files."""
-    return (usable_tier(res) == 2
-            or is_cloudflare_fronted(res.config)
-            or iran_status(res) == "fail")
-
+    """Kept behind alternatives in the top 10: proven unreachable
+    from Iranian probes or Cloudflare-fronted WS. A failed speed
+    measurement is also penalised once finalists have been tested.
+    Muse/country/hosting status is not a penalty."""
+    return (is_cloudflare_fronted(res.config)
+            or iran_status(res) == "fail"
+            or globalping_status(res) == "fail"
+            or getattr(res, "speed_status", "unknown") == "failed")
 
 def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
     """Diversified top list from usable results.
 
     Dedups by exit IP, caps each exit ASN/org+country at
-    max_per_asn, and keeps penalised configs (slow >800ms or
-    Cloudflare-fronted WS) out of the top when at least 3 good
-    alternatives exist. With fewer alternatives they only fill
-    the tail up to 3 shown, after every good config. Returns
-    (shown, hidden_count)."""
+    max_per_asn, and keeps penalised configs behind good
+    alternatives. Penalised configs fill the tail only when needed
+    to reach the requested limit. Returns (shown, hidden_count)."""
     ordered = sort_usable(items)
     seen_ips = set()
     per_asn = {}
-    good, penalised = [], []
+    good, penalised, overflow_good, overflow_penalised = [], [], [], []
     for res in ordered:
         if res.exit_ip:
             if res.exit_ip in seen_ips:
@@ -1241,6 +1521,8 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
             seen_ips.add(res.exit_ip)
         key = asn_key(res)
         if per_asn.get(key, 0) >= max_per_asn:
+            (overflow_penalised if is_top_penalised(res)
+             else overflow_good).append(res)
             continue
         per_asn[key] = per_asn.get(key, 0) + 1
         if is_top_penalised(res):
@@ -1248,8 +1530,17 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
         else:
             good.append(res)
     shown = good[:limit]
-    if len(shown) < 3:
-        shown += penalised[:min(limit, 3) - len(shown)]
+    # Diversity is a preference, not a reason to return fewer than
+    # the requested 10 when enough distinct exit IPs exist.
+    for pool in (overflow_good, penalised, overflow_penalised):
+        if len(shown) >= limit:
+            break
+        for res in pool:
+            if len(shown) >= limit:
+                break
+            if res not in shown:
+                shown.append(res)
+    shown = sort_usable(shown)
     return shown, max(0, len(items) - len(shown))
 
 
@@ -1287,19 +1578,32 @@ def format_section(title, items, empty_text, limit=TOP_N,
         label = source_label(res)
         tag = " [%s]" % label if label else ""
         marks = ""
+        if getattr(res, "is_new", False):
+            marks += " 🆕 جدید"
+        elif getattr(res, "state_improved", False):
+            marks += " 🔼 بهتر شده"
+        gp_status = globalping_status(res)
+        if gp_status == "ok":
+            marks += " 🏠🇮🇷✅ (%d/%d اینترنت خونگی)" % (
+                res.gp_ok, res.gp_tested)
+        elif gp_status == "fail":
+            marks += " 🏠🇮🇷❌ (0/%d اینترنت خونگی)" % res.gp_tested
         status = iran_status(res)
         if status == "ok":
             marks += " 🇮🇷✅ (%d/%d نود ایران)" % (
                 res.iran_ok, res.iran_tested)
         elif status == "fail":
             marks += " 🇮🇷❌ (0/%d نود ایران)" % res.iran_tested
-        if usable_tier(res) == 2:
+        if res.latency_ms and res.latency_ms > SLOW_MS:
             marks += " 🐌"
         if is_cloudflare_fronted(res.config):
             marks += " ☁️WS"
-        lines.append("%d. %s — %s %s — %.0fms%s%s" % (
+        speed = (" — %.2f Mbps" % res.speed_mbps
+                 if getattr(res, "speed_mbps", -1) >= 0 else
+                 " — سرعت نامشخص")
+        lines.append("%d. %s — %s %s — %.0fms%s%s%s" % (
             i, config_name(res), flag(res.country), res.country or "?",
-            res.latency_ms if res.latency_ms >= 0 else -1, tag, marks))
+            res.latency_ms if res.latency_ms >= 0 else -1, speed, tag, marks))
         lines.append(res.config.raw)
     if hidden:
         lines.append(hidden_text or (
@@ -1309,81 +1613,279 @@ def format_section(title, items, empty_text, limit=TOP_N,
     return lines
 
 
-def warp_section(warp):
-    """warp: None (not configured) or dict with ok/country/latency/
-    usable/risk/error. Never contains keys or the conf text."""
-    if warp is None:
-        return []
-    lines = ["", "☁️ وارپ (WARP):"]
-    if warp.get("error"):
-        lines.append("تست وارپ نشد: %s" % warp["error"])
-        return lines
-    lines.append(
-        "خروجی %s %s — %.0fms — %s" % (
-            flag(warp.get("country")), warp.get("country") or "?",
-            warp.get("latency_ms", -1),
-            "یوزبل ✅" if warp.get("usable") else "برای Muse مناسب نیست ❌"))
-    if warp.get("risk"):
-        lines.append("ریسک: %s (آی‌پی کلادفلر ممکنه سر لاگین گیر بده؛ "
-                     "لاگین تضمینی نیست)" % warp["risk"])
-    return lines
+# ---------------------------------------------------------------------------
+# Memory between scans (state.json committed back by the workflow)
+# ---------------------------------------------------------------------------
+# state.json maps sha256(raw config link) -> {first_seen, last_seen,
+# best_latency_ms, speed_ok, iran_ok, gp_ok, sent_count} for configs
+# in the latest top 10. It is diagnostic scan memory only; it never
+# hides a current top-10 config from the Telegram button. Entries
+# older than 7 days are pruned. Corrupt state is treated as empty.
+
+def config_hash(res_or_raw):
+    raw = getattr(getattr(res_or_raw, "config", None), "raw",
+                  res_or_raw)
+    return hashlib.sha256(
+        str(raw or "").strip().encode("utf-8")).hexdigest()
 
 
-def build_telegram_message(funnel, clean, risky, when, warp=None):
-    """Iran-source section first (likeliest to connect from Iran),
-    then remaining clean, then remaining usable/risky — each in
-    Van's format: ordered name + country + latency + raw link.
-    Configs shown in the Iran section are not repeated below."""
+def load_state(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return {"version": 1, "configs": {}}
+    if not isinstance(data, dict) \
+            or not isinstance(data.get("configs"), dict):
+        return {"version": 1, "configs": {}}
+    return {"version": 1, "configs": data["configs"]}
+
+
+def save_state(path, state):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, ensure_ascii=False, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def prune_state(state, now_ts, max_age_days=STATE_MAX_AGE_DAYS):
+    cutoff = now_ts - max_age_days * 86400
+    configs = state.get("configs", {})
+    kept = {h: e for h, e in configs.items()
+            if isinstance(e, dict)
+            and float(e.get("last_seen") or 0) >= cutoff}
+    removed = len(configs) - len(kept)
+    state["configs"] = kept
+    return removed
+
+
+def _status_flags(res):
+    return {"clean": getattr(res, "speed_status", "") == "ok",
+            "speed_ok": getattr(res, "speed_status", "") == "ok",
+            "iran_ok": iran_status(res) == "ok",
+            "gp_ok": globalping_status(res) == "ok"}
+
+
+def annotate_state(clean, risky=None, state=None, now_ts=None):
+    """Stamp is_new / state_improved on usable results and return
+    stats. A config is new when its hash was never sent before;
+    improved when it was sent before but is now clean or Iran/
+    home-reachable and was not before. Prunes stale entries."""
+    now_ts = time.time() if now_ts is None else now_ts
+    pruned = prune_state(state, now_ts)
+    known = state.get("configs", {})
+    stats = {"known": len(known), "new": 0, "improved": 0,
+             "pruned": pruned}
+    if state is None:
+        raise TypeError("annotate_state requires state")
+    for res in list(clean) + list(risky or []):
+        entry = known.get(config_hash(res))
+        res.is_new = entry is None
+        res.state_improved = False
+        if entry is None:
+            stats["new"] += 1
+        else:
+            flags = _status_flags(res)
+            res.state_improved = any(
+                flags[k] and not entry.get(k)
+                for k in ("speed_ok", "iran_ok", "gp_ok"))
+            if res.state_improved:
+                stats["improved"] += 1
+    return stats
+
+
+def update_state(state, shown, now_ts=None):
+    """Record configs actually shown in the sent message."""
+    now_ts = time.time() if now_ts is None else now_ts
+    configs = state.setdefault("configs", {})
+    for res in shown:
+        h = config_hash(res)
+        entry = configs.get(h) or {}
+        latency = res.latency_ms if res.latency_ms >= 0 else None
+        best = entry.get("best_latency_ms")
+        if latency is not None:
+            best = latency if best is None else min(best, latency)
+        entry.update(_status_flags(res))
+        entry["first_seen"] = entry.get("first_seen") or now_ts
+        entry["last_seen"] = now_ts
+        entry["best_latency_ms"] = best
+        entry["sent_count"] = int(entry.get("sent_count") or 0) + 1
+        configs[h] = entry
+    prune_state(state, now_ts)
+    return state
+
+
+def select_message_configs(clean, risky=None, use_state=False):
+    """Select the durable top 10.
+
+    `use_state` is accepted for compatibility but no longer hides
+    configs: the button must always be able to return the current
+    best 10, even if some were present in the previous hour.
+    """
+    usable = sort_usable(list(clean) + list(risky or []))
+    top10, hidden = select_top(usable, limit=TOP_N)
+    return {"iran_items": usable, "iran_shown": top10,
+            "iran_hidden": hidden,
+            "clean_rest": [], "clean_shown": [],
+            "clean_hidden": 0,
+            "risky_rest": [], "risky_shown": [],
+            "risky_hidden": 0,
+            "top_overall": top10, "top10": top10,
+            "shown": top10, "nothing_new": False}
+
+def build_telegram_message(funnel, clean, risky=None, when="",
+                           warp=None, use_state=False):
+    """Hourly notification. Raw configs are delivered by the inline
+    button/webhook from latest_top10.json, not dumped hourly."""
+    usable = list(clean) + list(risky or [])
+    sel = select_message_configs(usable, use_state=False)
+    top10 = sel["top10"]
+    iran_ok = sum(1 for r in top10 if combined_iran_rank(r) <= 1)
+    speed_ok = sum(1 for r in top10
+                   if getattr(r, "speed_status", "") == "ok")
     lines = [
-        "🔎 نتیجه اسکن کانفیگ — %s (تهران)" % when,
+        "🔎 اسکن ساعتی کانفیگ آماده شد — %s (تهران)" % when,
         "قیف: %d گرفته شد ← %d بعد از حذف تکراری ← %d سالم ← "
-        "%d کشور Muse ← %d یوزبل (%d کلین، %d ریسکی)" % (
-            funnel["fetched"], funnel["after_dedup"], funnel["working"],
-            funnel["muse_country"], funnel["usable"], funnel["clean"],
-            funnel["risky"]),
+        "%d فینالیست تست ایران/سرعت ← %d کانفیگ برتر" % (
+            funnel.get("fetched", 0), funnel.get("after_dedup", 0),
+            funnel.get("working", 0), funnel.get("finalists", 0),
+            len(top10)),
+        "از ۱۰ تای برتر: %d تا نشانه وصل‌شدن از ایران دارن و "
+        "سرعت %d تا اندازه‌گیری شده." % (iran_ok, speed_ok),
+        "",
+        "برای گرفتن کانفیگ‌ها دکمه زیر رو بزن:",
+        "«%s»" % TOP10_BUTTON_TEXT,
+        "",
+        _message_note(),
+    ]
+    if not top10:
+        lines.insert(2, "این ساعت کانفیگ سالمی پیدا نشد؛ اسکن بعدی "
+                        "دوباره تلاش می‌کند.")
+    return chr(10).join(lines) + chr(10)
+
+def _message_note():
+    return (
+        "نکته: معیار انتخاب، وصل‌شدن از ایران و سرعت اندازه‌گیری‌شده "
+        "است؛ تست Muse و کشور مجاز Muse حذف شده. 🏠🇮🇷✅ یعنی از "
+        "اینترنت خونگی ایران وصل شد، 🇮🇷✅ یعنی از سرور دیتاسنتری "
+        "داخل ایران وصل شد و ❌ یعنی از پروب‌های ایران وصل نشد. "
+        "سرعت از سرور GitHub و از داخل تونل اندازه‌گیری شده، نه از "
+        "اینترنت خونه تو؛ برای همین سرعت واقعی‌ات ممکنه فرق کنه و "
+        "وصل‌شدن از ISP تو تضمینی نیست.")
+
+def iran_status_label(res):
+    """Human/machine label combining home and datacenter probes."""
+    gp = globalping_status(res)
+    dc = iran_status(res)
+    if gp == "ok":
+        return "iran_home_ok"
+    if dc == "ok" and gp == "unknown":
+        return "iran_datacenter_ok"
+    if gp == "fail" and dc == "fail":
+        return "iran_fail"
+    if gp == "fail" or dc == "fail":
+        return "iran_partial_fail"
+    return "unknown"
+
+
+def build_latest_top10_payload(top10, generated_at=None, funnel=None):
+    """Durable data consumed by the Telegram webhook button."""
+    if generated_at is None:
+        generated_at = datetime.datetime.now(
+            datetime.timezone.utc).isoformat(timespec="seconds")
+    items = []
+    for rank, res in enumerate(list(top10)[:TOP_N], 1):
+        items.append({
+            "rank": rank,
+            "name": config_name(res),
+            "config": res.config.raw,
+            "protocol": res.config.protocol,
+            "host": res.config.host,
+            "port": res.config.port,
+            "exit_country": res.country or "",
+            "iran_status": iran_status_label(res),
+            "iran_home_ok": int(getattr(res, "gp_ok", 0) or 0),
+            "iran_home_tested": int(getattr(res, "gp_tested", 0) or 0),
+            "iran_datacenter_ok": int(getattr(res, "iran_ok", 0) or 0),
+            "iran_datacenter_tested": int(
+                getattr(res, "iran_tested", 0) or 0),
+            "latency_ms": (round(float(res.latency_ms), 1)
+                           if res.latency_ms >= 0 else None),
+            "speed_mbps": (round(float(res.speed_mbps), 3)
+                           if getattr(res, "speed_mbps", -1) >= 0
+                           else None),
+            "speed_bytes": int(getattr(res, "speed_bytes", 0) or 0),
+            "speed_seconds": (round(float(res.speed_seconds), 3)
+                              if getattr(res, "speed_seconds", 0)
+                              else None),
+            "speed_status": getattr(res, "speed_status", "unknown"),
+            "source": source_label(res),
+        })
+    return {
+        "version": 1,
+        "generated_at": generated_at,
+        "criteria": "iran_reachability_then_measured_speed",
+        "count": len(items),
+        "items": items,
+        "funnel": dict(funnel or {}),
+    }
+
+
+def format_latest_top10_text(payload):
+    lines = [
+        "۱۰ کانفیگ برتر — %s" % payload.get("generated_at", ""),
+        "معیار: وصل‌شدن از ایران، بعد سرعت اندازه‌گیری‌شده",
         "",
     ]
-    usable = sort_usable(list(clean) + list(risky))
-    iran_items = [r for r in usable if is_iran_source(r)]
-    iran_shown, iran_hidden = select_top(iran_items, limit=IRAN_TOP_N)
-    shown_ids = {id(r) for r in iran_shown}
-    clean_rest = [r for r in clean if id(r) not in shown_ids]
-    risky_rest = [r for r in risky if id(r) not in shown_ids]
-    lines += format_section(
-        "🇮🇷 اول اینا رو امتحان کن (منابع ایران — CNT-Cafe، "
-        "کانال‌های تلگرام، Alirewa):",
-        iran_items,
-        "از منابع ایران یوزبلی پیدا نشد؛ بخش‌های بعدی رو امتحان کن.",
-        preselected=iran_shown, hidden_count=iran_hidden,
-        hidden_text=("… و %d تای دیگه از منابع ایران هستن "
-                     "(بعضی‌هاشون پایین‌تر یا توی فایل خروجی‌ان)"
-                     % iran_hidden) if iran_hidden else None)
-    lines.append("")
-    lines += format_section(
-        "✅ کلین‌ها (به ترتیب بهترین):", clean_rest,
-        "کلین دیگه‌ای بیرون بخش ایران نیست." if clean else
-        "کلینی پیدا نشد ❌ این اسکن هیچ کانفیگ تمیزی نداشت. "
-        "اسکن بعدی گسترده‌تر می‌گرده؛ وارپ رو هم امتحان کن "
-        "(راهنما توی README ریپو).")
-    lines.append("")
-    lines += format_section(
-        "⚠️ یوزبل‌ها (ریسکی — آی‌پی دیتاسنتری، ممکنه something went wrong بدن):",
-        risky_rest,
-        "یوزبل ریسکی دیگه‌ای بیرون بخش ایران نیست." if risky else
-        "یوزبل ریسکی هم پیدا نشد.")
-    lines += warp_section(warp)
-    lines.append("")
-    lines.append(
-        "نکته: اسکن از سرورهای GitHub انجام شده، نه از اینترنت ایران؛ "
-        "وصل شدن از ایران تضمینی نیست، ولی بخش 🇮🇷 منابع ایران "
-        "بیشترین شانس اتصال از ایران رو داره؛ به ترتیب از بالا "
-        "امتحانشون کن. 🇮🇷✅ یعنی از سرورهای داخل ایران وصل شد "
-        "(دیتاسنتر، نه اینترنت خونگی، ولی شانسش بالاست) و 🇮🇷❌ "
-        "یعنی از هیچ‌کدوم از نودهای ایران وصل نشد. توی v2rayN "
-        "حالت TUN و Routing روی Global باشه. برچسب داخل [] منبع "
-        "کانفیگه؛ CNT-Cafe از ایران تست شده و TG یعنی کانال "
-        "تلگرام. 🐌 یعنی کند و ☁️WS یعنی پشت کلادفلر/WS.")
-    return "\n".join(lines) + "\n"
+    for item in payload.get("items", []):
+        speed = ("%.2f Mbps" % item["speed_mbps"]
+                 if item.get("speed_mbps") is not None
+                 else "سرعت نامشخص")
+        latency = ("%.0fms" % item["latency_ms"]
+                   if item.get("latency_ms") is not None else "?ms")
+        lines.append("%d. %s — %s — %s — %s" % (
+            item["rank"], item["name"], item["iran_status"],
+            latency, speed))
+        lines.append(item["config"])
+    if not payload.get("items"):
+        lines.append("کانفیگی پیدا نشد.")
+    return chr(10).join(lines) + chr(10)
+
+
+def write_latest_top10(top10, paths, generated_at=None, funnel=None):
+    """Write latest_top10.json/.txt to every path in `paths`.
+
+    `paths` may contain directories or explicit .json paths. JSON
+    and txt are written side by side. Returns the payload.
+    """
+    payload = build_latest_top10_payload(
+        top10, generated_at=generated_at, funnel=funnel)
+    json_text = json.dumps(payload, ensure_ascii=False, indent=2) + chr(10)
+    txt_text = format_latest_top10_text(payload)
+    for path in paths:
+        if path.endswith(".json"):
+            json_path = path
+            txt_path = path[:-5] + ".txt"
+        else:
+            json_path = os.path.join(path, LATEST_TOP10_JSON)
+            txt_path = os.path.join(path, LATEST_TOP10_TXT)
+        directory = os.path.dirname(os.path.abspath(json_path))
+        os.makedirs(directory, exist_ok=True)
+        for target, text in ((json_path, json_text),
+                             (txt_path, txt_text)):
+            tmp = target + ".tmp"
+            with open(tmp, "w", encoding="utf-8", newline="") as fh:
+                fh.write(text)
+            os.replace(tmp, target)
+    return payload
+
+
+def top10_inline_keyboard():
+    return {"inline_keyboard": [[{
+        "text": TOP10_BUTTON_TEXT,
+        "callback_data": TOP10_CALLBACK_DATA,
+    }]]}
 
 
 def split_message(text, limit=TELEGRAM_LIMIT):
@@ -1414,19 +1916,30 @@ def redact(text, secret):
     return text
 
 
-def send_telegram(message, token, chat_id, opener=None):
-    """Send message (split if needed) via Bot API. Returns count sent.
-    Raises RuntimeError with a redacted message on failure."""
+def send_telegram(message, token, chat_id, opener=None,
+                  reply_markup=None):
+    """Send message (split if needed) via Bot API.
+
+    The inline keyboard is attached to the last chunk. Returns the
+    number of messages sent. Raises RuntimeError with a redacted
+    message on failure.
+    """
     if not token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not set")
     if not chat_id:
         raise RuntimeError("TELEGRAM_CHAT_ID is not set")
+    if reply_markup is None:
+        reply_markup = top10_inline_keyboard()
     url = "https://api.telegram.org/bot%s/sendMessage" % token
     open_fn = opener or urllib.request.urlopen
+    chunks = split_message(message)
     sent = 0
-    for chunk in split_message(message):
-        body = json.dumps({"chat_id": chat_id, "text": chunk,
-                           "disable_web_page_preview": True}).encode()
+    for index, chunk in enumerate(chunks):
+        payload = {"chat_id": chat_id, "text": chunk,
+                   "disable_web_page_preview": True}
+        if index == len(chunks) - 1 and reply_markup:
+            payload["reply_markup"] = reply_markup
+        body = json.dumps(payload).encode()
         req = urllib.request.Request(
             url, data=body,
             headers={"Content-Type": "application/json"})
@@ -1442,92 +1955,6 @@ def send_telegram(message, token, chat_id, opener=None):
                 token))
         sent += 1
     return sent
-
-
-# ---------------------------------------------------------------------------
-# Optional WARP from a one-time-generated conf secret
-# ---------------------------------------------------------------------------
-# Registering a fresh WARP account every 30 minutes would spam
-# Cloudflare and hit rate limits, so this NEVER registers. Van
-# generates warp.conf ONCE (v9 app ☁ button or wgcf) and stores its
-# text as the WARP_WIREGUARD_CONF GitHub secret; each run only
-# tests that same account and reports exit country/latency.
-
-def parse_warp_conf(text):
-    """Parse warp.conf text into a core.test_warp account dict.
-    Raises ValueError with a secret-free message on bad input."""
-    fields = {}
-    reserved = []
-    for raw_line in (text or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith("#"):
-            m = re.search(r"reserved[^0-9]*\[?([0-9,\s]+)\]?",
-                          line, re.IGNORECASE)
-            if m:
-                reserved = [int(x) for x in
-                            re.findall(r"\d+", m.group(1))][:3]
-            continue
-        if line.startswith("[") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        fields[key.strip().lower()] = value.strip()
-    private_key = fields.get("privatekey", "")
-    peer_key = fields.get("publickey", "")
-    address = fields.get("address", "")
-    endpoint = fields.get("endpoint", "")
-    if not private_key or not peer_key or not address or not endpoint:
-        raise ValueError("WARP_WIREGUARD_CONF is missing PrivateKey/"
-                         "PublicKey/Address/Endpoint")
-    v4 = v6 = ""
-    for part in address.split(","):
-        part = part.strip().split("/")[0]
-        if ":" in part:
-            v6 = part
-        elif part:
-            v4 = part
-    if not v4:
-        raise ValueError("WARP_WIREGUARD_CONF has no IPv4 address")
-    if endpoint.startswith("["):
-        m = re.match(r"\[([^\]]+)\]:(\d+)$", endpoint)
-        if not m:
-            raise ValueError("WARP_WIREGUARD_CONF endpoint is invalid")
-        host, port = m.group(1), int(m.group(2))
-    else:
-        host, sep, port_s = endpoint.rpartition(":")
-        if not sep or not port_s.isdigit():
-            raise ValueError("WARP_WIREGUARD_CONF endpoint is invalid")
-        port = int(port_s)
-    if fields.get("reserved"):
-        reserved = [int(x) for x in
-                    re.findall(r"\d+", fields["reserved"])][:3]
-    return {"private_key": private_key, "peer_public_key": peer_key,
-            "address_v4": v4, "address_v6": v6,
-            "endpoint_host": host, "endpoint_port": port,
-            "reserved": reserved}
-
-
-def test_warp_secret(conf_text, tester, allowed, excluded):
-    """Test the secret WARP conf; return a message-ready dict.
-    Returns None when the secret is absent/empty (skip silently)."""
-    if not (conf_text or "").strip():
-        return None
-    try:
-        account = parse_warp_conf(conf_text)
-    except ValueError as exc:
-        return {"error": str(exc)}
-    try:
-        res = core.test_warp(tester, account, allowed_countries=allowed,
-                             excluded_countries=excluded, log=log)
-    except Exception as exc:  # never leak conf contents
-        return {"error": "WARP test error (%s)" % type(exc).__name__}
-    if res is None or not res.tunnel_ok:
-        return {"error": "تونل وارپ بالا نیومد (UDP شاید بسته‌ست)"}
-    return {"country": res.country, "latency_ms": res.latency_ms,
-            "usable": bool(res.muse_usable),
-            "risk": res.muse_risk or core.muse_risk_rating(res)}
-
 
 def parallel(items, fn, workers, deadline):
     out = []
@@ -1555,6 +1982,8 @@ def main(argv=None):
     ap.add_argument("--output-dir", default=os.path.join(BASE, "output"))
     ap.add_argument("--core", default=os.environ.get(
         "SING_BOX_PATH", DEFAULT_CORE_PATH))
+    ap.add_argument("--state-file", default=os.path.join(
+        BASE, STATE_FILENAME))
     args = ap.parse_args(argv)
     started = time.time()
     deadline = started + DEADLINE_SECONDS
@@ -1573,10 +2002,14 @@ def main(argv=None):
               "duplicates_removed": stats["removed"],
               "per_protocol": stats["per_protocol"],
               "total": len(configs), "tcp_alive": 0, "working": 0,
-              "deduped": 0, "muse_country": 0, "usable": 0,
-              "clean": 0, "risky": 0, "iran_checked": 0,
+              "deduped": 0, "finalists": 0, "usable": 0,
+              "speed_ok": 0, "speed_failed": 0, "top10": 0,
+              "iran_checked": 0,
               "iran_reachable": 0, "iran_unreachable": 0,
-              "iran_unknown": 0, "iran_nodes": 0}
+              "iran_unknown": 0, "iran_nodes": 0,
+              "gp_checked": 0, "gp_reachable": 0,
+              "gp_unreachable": 0, "gp_unknown": 0,
+              "state_new": 0, "state_improved": 0}
 
     # Stage 1a: TCP pre-check of ALL deduped configs. Hysteria2 is
     # UDP, so a TCP probe would wrongly kill it — pass it through.
@@ -1623,96 +2056,127 @@ def main(argv=None):
     log("Stage 1: %d working, %d unique exit IPs"
         % (len(working), len(deduped)))
 
-    # Stage 2: Muse country (local filter), likeliest-clean first.
-    allowed = core.default_allowed_countries()
-    excluded = core.parse_excluded_countries(core.DEFAULT_EXCLUDED_COUNTRIES)
-    candidates = []
-    for res in order_stage3(deduped):
-        gate_ok, gate_reason = core.country_gate(
-            res.country, allowed=allowed, excluded=excluded)
-        res.stage = 2
-        if gate_ok:
-            res.reason = ("working, %s in Muse launch list (stage 2)"
-                          % (res.country or "?"))
-            candidates.append(res)
-        else:
-            res.muse_usable = False
-            res.reason = "%s (stage 2)" % gate_reason
-            res.muse_risk = core.muse_risk_rating(res)
-    funnel["muse_country"] = len(candidates)
-    log("Stage 2: %d in Muse countries, stage-3 hunting up to %d "
-        "(non-hosting first, slow last)"
-        % (len(candidates), min(len(candidates), STAGE3_CAP)))
-
-    # Stage 3 in batches, hunting until HUNT_CLEAN_TARGET clean.
-    # exclude_hosting=False so risky-but-usable configs are still
-    # listed separately; clean criteria are unchanged.
-    tester3 = core.TunnelTester(args.core, timeout=STAGE3_TUNNEL_TIMEOUT)
-    tested = 0
-    for start in range(0, min(len(candidates), STAGE3_CAP), STAGE3_BATCH):
-        if time.time() > deadline:
-            log("Deadline guard hit before stage-3 batch.")
-            break
-        batch = candidates[start:start + STAGE3_BATCH]
-        parallel(batch,
-                 lambda r: tester3.test_stage3(r, excluded, allowed, False),
-                 TUNNEL_WORKERS, deadline)
-        tested += len(batch)
-        clean_so_far = sum(
-            1 for r in candidates[:tested]
-            if r.muse_usable and core.is_clean_result(r))
-        log("Stage 3: tested %d, clean so far %d" % (tested, clean_so_far))
-        if clean_so_far >= HUNT_CLEAN_TARGET:
-            log("Clean hunt target reached (%d clean); stopping stage 3."
-                % clean_so_far)
-            break
-
-    # Optional WARP test from the one-time conf secret (never
-    # registers a new account).
-    warp = None
-    if time.time() < deadline:
-        warp = test_warp_secret(
-            os.environ.get("WARP_WIREGUARD_CONF", ""),
-            tester3, allowed, excluded)
-        if warp is not None:
-            log("WARP secret test: %s" % (
-                warp.get("error") or
-                "%s %.0fms usable=%s" % (warp.get("country"),
-                                         warp.get("latency_ms", -1),
-                                         warp.get("usable"))))
-    tester3.kill_all()
-
-    all_results = list(results.values())
-    verified = core.dedup_by_exit_ip(all_results)
-    usable = sort_usable([r for r in verified if r.muse_usable])
-    clean = [r for r in usable if core.is_clean_result(r)]
-    risky = [r for r in usable if not core.is_clean_result(r)]
+    # Finalists: working tunnels only. No Muse endpoint test and
+    # no Muse launch-country gate. Exit country/hosting metadata is
+    # retained for display/debugging but does not select or rank.
+    usable = sort_usable(deduped)
+    finalists = select_iran_check_candidates(
+        usable, limit=FINALIST_CAP)
+    # select_iran_check_candidates skips UDP for TCP probes; add
+    # best UDP finalists back so they can still be speed-tested and
+    # ranked as Iran-unknown rather than silently discarded.
+    if len(finalists) < FINALIST_CAP:
+        chosen = {id(r) for r in finalists}
+        for res in usable:
+            if len(finalists) >= FINALIST_CAP:
+                break
+            if id(res) not in chosen:
+                finalists.append(res)
+                chosen.add(id(res))
     funnel["usable"] = len(usable)
-    funnel["clean"] = len(clean)
-    funnel["risky"] = len(risky)
+    funnel["finalists"] = len(finalists)
+    log("Finalists: %d working configs selected for Iran probes + "
+        "speed test (no Muse test, no country gate)" % len(finalists))
 
-    # Iran reachability: TCP-test the top candidates from Iranian
-    # check-host nodes, then re-sort so 🇮🇷✅ configs lead their
-    # tier and 🇮🇷❌ configs sink below unknowns. Bounded by the
-    # stage deadline and the overall run deadline; any failure
-    # just leaves configs unknown.
+    # Iran reachability from datacenter nodes, then home-network
+    # probes. Both are bounded and failure means unknown, not a
+    # fabricated pass/fail.
     iran_stats = {"checked": 0, "reachable": 0, "unreachable": 0,
                   "unknown": 0, "nodes": 0, "rate_limited": False}
     remaining = deadline - time.time()
-    if usable and remaining > 5:
+    if finalists and remaining > 5:
         iran_stats = annotate_iran_reachability(
-            clean, risky,
+            finalists,
             deadline_seconds=min(IRAN_CHECK_DEADLINE_SECONDS,
                                  remaining))
-        usable = sort_usable(usable)
-        clean = [r for r in usable if core.is_clean_result(r)]
-        risky = [r for r in usable if not core.is_clean_result(r)]
     funnel["iran_checked"] = iran_stats["checked"]
     funnel["iran_reachable"] = iran_stats["reachable"]
     funnel["iran_unreachable"] = iran_stats["unreachable"]
     funnel["iran_unknown"] = iran_stats["unknown"]
     funnel["iran_nodes"] = iran_stats["nodes"]
+
+    gp_stats = {"checked": 0, "reachable": 0, "unreachable": 0,
+                "unknown": 0, "rate_limited": False}
+    remaining = deadline - time.time()
+    if finalists and remaining > 5:
+        gp_stats = annotate_globalping_reachability(
+            finalists,
+            deadline_seconds=min(GLOBALPING_DEADLINE_SECONDS,
+                                 remaining))
+    funnel["gp_checked"] = gp_stats["checked"]
+    funnel["gp_reachable"] = gp_stats["reachable"]
+    funnel["gp_unreachable"] = gp_stats["unreachable"]
+    funnel["gp_unknown"] = gp_stats["unknown"]
+
+    # Copy Iran evidence from finalists to any same host:port result
+    # in the full working list, then measure speed for finalists.
+    evidence = {}
+    for res in finalists:
+        evidence[(res.config.host.lower(), res.config.port)] = (
+            getattr(res, "iran_ok", 0), getattr(res, "iran_tested", 0),
+            getattr(res, "gp_ok", 0), getattr(res, "gp_tested", 0))
+    for res in usable:
+        values = evidence.get((res.config.host.lower(), res.config.port))
+        if values:
+            (res.iran_ok, res.iran_tested,
+             res.gp_ok, res.gp_tested) = values
+        else:
+            res.iran_ok = getattr(res, "iran_ok", 0)
+            res.iran_tested = getattr(res, "iran_tested", 0)
+            res.gp_ok = getattr(res, "gp_ok", 0)
+            res.gp_tested = getattr(res, "gp_tested", 0)
+
+    speed_stats = {"tested": 0, "ok": 0, "failed": 0}
+    remaining = deadline - time.time()
+    if finalists and remaining > 5:
+        speed_tester = core.TunnelTester(
+            args.core, timeout=SPEED_TIMEOUT)
+        speed_deadline = min(
+            deadline, time.time() + SPEED_DEADLINE_SECONDS)
+        parallel(
+            finalists,
+            lambda r: speed_tester.measure_speed(
+                r, max_bytes=SPEED_MAX_BYTES, timeout=SPEED_TIMEOUT),
+            SPEED_WORKERS, speed_deadline)
+        speed_tester.kill_all()
+    for res in finalists:
+        if getattr(res, "speed_status", "unknown") == "unknown":
+            res.speed_status = "failed"
+        speed_stats["tested"] += 1
+        if res.speed_status == "ok":
+            speed_stats["ok"] += 1
+        else:
+            speed_stats["failed"] += 1
+    funnel["speed_ok"] = speed_stats["ok"]
+    funnel["speed_failed"] = speed_stats["failed"]
+    log("Speed: %d/%d finalists measured successfully"
+        % (speed_stats["ok"], speed_stats["tested"]))
+
+    # Top 10 comes from speed-tested finalists when available. If
+    # the deadline prevented finalist testing, fall back to working
+    # configs with Iran/speed fields honestly marked unknown.
+    ranked_pool = finalists if finalists else usable
+    top10, _hidden = select_top(ranked_pool, limit=TOP_N)
+    funnel["top10"] = len(top10)
+
+    # State is retained as scan memory/diagnostics. It no longer
+    # hides configs from the button.
+    state = load_state(args.state_file)
+    state_stats = annotate_state(usable, state=state)
+    funnel["state_new"] = state_stats["new"]
+    funnel["state_improved"] = state_stats["improved"]
+    log("State: %d known, %d new, %d improved, %d pruned"
+        % (state_stats["known"], state_stats["new"],
+           state_stats["improved"], state_stats["pruned"]))
+
+    all_results = list(results.values())
     export = core.export_results(all_results, output_dir, funnel=funnel)
+    generated_at = datetime.datetime.now(
+        datetime.timezone.utc).isoformat(timespec="seconds")
+    latest_payload = write_latest_top10(
+        top10,
+        [BASE, output_dir],
+        generated_at=generated_at, funnel=funnel)
 
     try:
         from zoneinfo import ZoneInfo
@@ -1720,7 +2184,8 @@ def main(argv=None):
             "%Y-%m-%d %H:%M")
     except Exception:
         when = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    message = build_telegram_message(funnel, clean, risky, when, warp=warp)
+    message = build_telegram_message(funnel, top10, when=when)
+    shown = top10
     msg_path = os.path.join(output_dir, "telegram_message.txt")
     with open(msg_path, "w", encoding="utf-8") as fh:
         fh.write(message)
@@ -1731,18 +2196,37 @@ def main(argv=None):
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
         try:
-            sent = send_telegram(message, token, chat_id)
-            log("Telegram: sent %d message(s)" % sent)
+            sent = send_telegram(
+                message, token, chat_id,
+                reply_markup=top10_inline_keyboard())
+            log("Telegram: sent %d message(s) with top10 button" % sent)
         except Exception as exc:
             send_error = redact(str(exc), token)
             log("Telegram: " + send_error)
+
+    state_saved = False
+    if sent or not args.send_telegram:
+        try:
+            update_state(state, shown)
+            save_state(args.state_file, state)
+            state_saved = True
+        except Exception as exc:
+            log("State save failed (%s)" % type(exc).__name__)
 
     duration = round(time.time() - started, 1)
     summary = {"ok": True, "duration_s": duration, "funnel": funnel,
                "export": export, "telegram_sent": sent,
                "telegram_error": send_error,
-               "iran_check": iran_stats,
-               "warp": warp, "output_dir": output_dir,
+               "iran_check": iran_stats, "globalping": gp_stats,
+               "speed": speed_stats,
+               "latest_top10": {
+                   "count": latest_payload["count"],
+                   "generated_at": latest_payload["generated_at"],
+                   "json": os.path.join(BASE, LATEST_TOP10_JSON),
+                   "txt": os.path.join(BASE, LATEST_TOP10_TXT)},
+               "state": dict(state_stats, saved=state_saved,
+                             shown=len(shown)),
+               "output_dir": output_dir,
                "message_file": msg_path}
     print(json.dumps(summary, ensure_ascii=False))
     return 0 if (sent or not args.send_telegram) else 2

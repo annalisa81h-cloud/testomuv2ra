@@ -1,0 +1,20 @@
+# Copy to wrangler.toml, fill the non-secret vars, then deploy:
+#   npx wrangler deploy
+# Secrets are NOT written here. Set them with:
+#   npx wrangler secret put TELEGRAM_BOT_TOKEN
+#   npx wrangler secret put GITHUB_TOKEN
+#   npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+
+name = "iran-config-scanner-bot"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[vars]
+GITHUB_OWNER = "YOUR_GITHUB_USERNAME"
+GITHUB_REPO = "YOUR_PRIVATE_REPO"
+GITHUB_BRANCH = "main"
+TOP10_PATH = "latest_top10.json"
+# Strongly recommended: only your chat/user may use the button.
+ALLOWED_CHAT_IDS = "YOUR_TELEGRAM_CHAT_ID"
+ALLOWED_USER_IDS = "YOUR_TELEGRAM_USER_ID"

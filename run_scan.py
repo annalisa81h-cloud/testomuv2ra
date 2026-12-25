@@ -64,11 +64,12 @@ STAGE1_TUNNEL_TIMEOUT = 8
 STAGE3_TUNNEL_TIMEOUT = 10
 STAGE1_CAP = 3000       # prioritised TCP survivors tunnel-tested
 STAGE1_DEADLINE_SECONDS = 9 * 60
-FINALIST_CAP = 30       # Iran-probed + speed-tested finalists
+FINALIST_CAP = 60       # speed-tested finalists (Iran probes stay capped)
+SOURCE_STAGE1_MIN = 40  # reserved tunnel slots per source, if alive
 SPEED_WORKERS = 10
 SPEED_TIMEOUT = 12
 SPEED_MAX_BYTES = 1024 * 1024
-SPEED_DEADLINE_SECONDS = 150
+SPEED_DEADLINE_SECONDS = 180
 DEADLINE_SECONDS = 14 * 60
 TOP_N = 10
 IRAN_TOP_N = 5          # Iran-source section shown first in Telegram
@@ -383,48 +384,67 @@ def fetch_telegram_channel(channel,
     return links
 
 
+def _source_id(label, url):
+    """Stable unique ID for one configured source entry.
+
+    Labels alone are not unique (all 15 preset subscriptions share
+    "Van-sub"), so quotas/statistics key on this ID instead.
+    """
+    if url is None:
+        return label + ":direct"
+    parsed = urllib.parse.urlsplit(url)
+    path = urllib.parse.unquote(parsed.path).strip("/")
+    return "%s:%s/%s" % (label, parsed.netloc, path)
+
+
 def ordered_preset_sources():
-    """[(priority, short_label, url_or_None_for_direct_configs)]"""
+    """[(priority, short_label, url_or_None, unique_source_id)].
+
+    Every configured source is returned exactly once: CNT-Cafe,
+    3 primary + 7 extra Telegram channels, Alirewa top/full,
+    morpheus-lite, all 15 PRESET_SOURCES, the 20 PRESET_CONFIGS as
+    one direct source, and every remaining EXTRA_FREE_SOURCES entry.
+    """
     out = []
 
     def add(priority, label, entry):
         if entry:
-            out.append((priority, label, entry[1]))
+            out.append((priority, label, entry[1],
+                        _source_id(entry[0], entry[1])))
 
     add(0, "CNT-Cafe", _extra_source("CNT-Cafe"))
-    # Fresh Telegram channel configs (latest 50 messages each),
-    # same priority tier as Alirewa's curated top-100.
     for channel in TELEGRAM_CHANNELS:
-        out.append((1, "TG:" + channel, "https://t.me/s/" + channel))
+        url = "https://t.me/s/" + channel
+        out.append((1, "TG:" + channel, url, _source_id("TG", url)))
     add(1, "Alirewa-top100", _extra_source("Alirewa/V2ray-Configs (top"))
-    # Extra Telegram channels: below Van's three (priority 1),
-    # still Iran-audience/fresh, so ahead of the big lists.
     for channel in EXTRA_TELEGRAM_CHANNELS:
-        out.append((2, "TG:" + channel, "https://t.me/s/" + channel))
+        url = "https://t.me/s/" + channel
+        out.append((2, "TG:" + channel, url, _source_id("TG", url)))
     add(2, "morpheus-lite", _extra_source("morpheusadam"))
     for url in core.PRESET_SOURCES:
-        out.append((3, "Van-sub", url))
-    out.append((3, "Van-direct", None))  # PRESET_CONFIGS, no fetch
+        out.append((3, "Van-sub", url, _source_id("Van-sub", url)))
+    out.append((3, "Van-direct", None, "Van-direct:direct"))
     add(4, "Alirewa-full", _extra_source("Alirewa/V2ray-Configs (full"))
-    used = {url for _p, _l, url in out if url}
+    used = {url for _p, _l, url, _sid in out if url}
     for name, url in core.EXTRA_FREE_SOURCES:
         if url not in used:
             short = name.split("/")[0].split(" (")[0]
-            out.append((5, short, url))
+            out.append((5, short, url, _source_id(name, url)))
     return out
 
 
 def fetch_prioritized_links(collect_fn=None, log_fn=None,
                             telegram_fn=None):
-    """Fetch every preset source; return [(link, label, priority)]
-    in priority order. Sources fetch in parallel, order preserved."""
+    """Fetch every preset source; return
+    [(link, label, priority, source_id)] in priority order.
+    Sources fetch in parallel, order preserved."""
     collect_fn = collect_fn or core.collect_links
     telegram_fn = telegram_fn or fetch_telegram_channel
     log_fn = log_fn or log
     sources = ordered_preset_sources()
 
     def fetch_one(entry):
-        priority, label, url = entry
+        priority, label, url, _source_id_value = entry
         if url is None:
             return list(core.PRESET_CONFIGS)
         if url.startswith("https://t.me/s/"):
@@ -440,9 +460,9 @@ def fetch_prioritized_links(collect_fn=None, log_fn=None,
     with ThreadPoolExecutor(max_workers=16) as pool:
         fetched = list(pool.map(fetch_one, sources))
     tagged = []
-    for (priority, label, _url), links in zip(sources, fetched):
+    for (priority, label, _url, source_id), links in zip(sources, fetched):
         for link in links or []:
-            tagged.append((link, label, priority))
+            tagged.append((link, label, priority, source_id))
     return tagged
 
 
@@ -697,16 +717,19 @@ def prepare_prioritized(tagged, max_per_host_port=3, log_fn=None):
     parsed = []
     unparsed = 0
     per_source_count = {}
-    for idx, (link, label, priority) in enumerate(tagged):
+    for idx, entry in enumerate(tagged):
+        link, label, priority = entry[:3]
+        source_id = entry[3] if len(entry) > 3 else label
         # Position within its own source. Telegram links arrive
         # newest-message-first, so position drives freshness_score.
-        position = per_source_count.get(label, 0)
-        per_source_count[label] = position + 1
+        position = per_source_count.get(source_id, 0)
+        per_source_count[source_id] = position + 1
         cfg = core.parse_config(link)
         if cfg is None:
             unparsed += 1
             continue
         cfg.source_label = label
+        cfg.source_id = source_id
         cfg.source_priority = priority
         cfg.source_index = idx
         cfg.source_position = position
@@ -733,6 +756,11 @@ def source_label(res):
     return getattr(res.config, "source_label", "") or ""
 
 
+def source_id(res):
+    return (getattr(res.config, "source_id", "")
+            or source_label(res) or "unknown")
+
+
 def source_priority(res):
     return getattr(res.config, "source_priority", 5)
 
@@ -751,26 +779,59 @@ def stage1_order_key(res):
 
 
 def select_stage1(alive, cap=STAGE1_CAP,
-                  iran_reserve=IRAN_STAGE1_RESERVE):
-    """Pick stage-1 tunnel-test survivors with reserved Iran slots.
+                  iran_reserve=IRAN_STAGE1_RESERVE,
+                  per_source_min=SOURCE_STAGE1_MIN):
+    """Pick tunnel-test survivors with per-source reserved slots.
 
-    Iran-source configs (CNT-Cafe, Telegram channels,
-    Alirewa-top100) are guaranteed up to `iran_reserve` of the cap
-    no matter how many big-list configs are TCP-alive, so every
-    Iran config gets tunnel-tested unless Iran sources alone
-    overflow the reserve. Leftover slots go to the best remaining
-    configs, then to any Iran overflow."""
+    Every distinct source with TCP-alive configs first receives a
+    reserved quota (scaled down when the cap is small, but at
+    least one slot per source whenever the cap allows), so a huge
+    aggregator cannot crowd out a small subscription/channel.
+    Remaining slots preserve Iran-source priority, then overall
+    stage-1 order.
+    """
     if cap <= 0:
         return []
     ordered = sorted(alive, key=stage1_order_key)
+    groups = {}
+    for res in ordered:
+        groups.setdefault(source_id(res), []).append(res)
+    selected, chosen = [], set()
+
+    def take(res):
+        if len(selected) < cap and id(res) not in chosen:
+            selected.append(res)
+            chosen.add(id(res))
+
+    if groups:
+        # Reserve at most half the cap for quotas; with 41 sources
+        # and cap=3000 this is 36/source, close to per_source_min.
+        quota = min(per_source_min,
+                    max(1, cap // max(1, len(groups) * 2)))
+        # Round-robin by quota depth. Groups are visited in the
+        # order their best config appears in stage-1 order, which
+        # keeps Iran/curated sources first within each round.
+        for depth in range(quota):
+            for group in groups.values():
+                if depth < len(group):
+                    take(group[depth])
+                if len(selected) >= cap:
+                    break
+            if len(selected) >= cap:
+                break
+    # Fill with Iran sources up to the reserve, then best others,
+    # then any remaining Iran overflow / overall order.
     iran = [r for r in ordered if is_iran_source(r)]
     others = [r for r in ordered if not is_iran_source(r)]
     reserve = max(0, min(iran_reserve, cap))
-    selected = iran[:reserve]
-    selected += others[:cap - len(selected)]
-    if len(selected) < cap:
-        selected += iran[reserve:reserve + cap - len(selected)]
-    chosen = {id(r) for r in selected}
+    for res in iran:
+        if sum(1 for r in selected if is_iran_source(r)) >= reserve:
+            break
+        take(res)
+    for res in others:
+        take(res)
+    for res in ordered:
+        take(res)
     return [r for r in ordered if id(r) in chosen]
 
 
@@ -793,6 +854,50 @@ def order_finalists(candidates):
 
 def order_stage3(candidates):
     return order_finalists(candidates)
+
+
+def _round_robin_by_source(ordered, cap, max_per_source=None):
+    groups = {}
+    for res in ordered:
+        groups.setdefault(source_id(res), []).append(res)
+    selected, chosen = [], set()
+    depth = 0
+    while len(selected) < cap:
+        progressed = False
+        for group in groups.values():
+            if max_per_source is not None and depth >= max_per_source:
+                continue
+            if depth < len(group):
+                res = group[depth]
+                if id(res) not in chosen:
+                    selected.append(res)
+                    chosen.add(id(res))
+                    progressed = True
+                    if len(selected) >= cap:
+                        break
+        if not progressed:
+            break
+        depth += 1
+    return selected
+
+
+def select_finalists(candidates, cap=FINALIST_CAP):
+    """Speed-test finalists with one-per-source representation first.
+
+    Working configs are ordered by Iran-friendly quality, then
+    round-robined by unique source so finalist slots are not all
+    consumed by one large list. Remaining slots follow quality.
+    """
+    ordered = order_finalists(candidates)
+    selected = _round_robin_by_source(ordered, cap)
+    chosen = {id(r) for r in selected}
+    for res in ordered:
+        if len(selected) >= cap:
+            break
+        if id(res) not in chosen:
+            selected.append(res)
+            chosen.add(id(res))
+    return selected
 
 # ---------------------------------------------------------------------------
 # Iran reachability via check-host.net Iranian nodes
@@ -1063,33 +1168,35 @@ def iran_rank(res):
 
 
 def select_iran_check_candidates(clean, risky=None, limit=IRAN_CHECK_MAX):
-    """Top working candidates to Iran-test.
+    """TCP candidates for polite Iran probing.
 
-    New callers pass one usable/working list as `clean` and omit
-    `risky`. The two-list form remains accepted for compatibility,
-    but clean/risky/Muse status does not affect selection.
-    Deduped by host:port; UDP configs are skipped because the Iran
-    probes are TCP-only.
+    Quality-ordered, deduped by host:port, UDP skipped (TCP-only
+    probes), and round-robined by source with a small per-source
+    cap before filling by quality. This spreads the limited Iran
+    probe budget across sources instead of spending it on one list.
     """
-    usable = sort_usable(list(clean) + list(risky or []))
-    iran_items = [r for r in usable if is_iran_source(r)]
-    pools = []
-    for items, cap in ((iran_items, IRAN_TOP_N), (usable, TOP_N)):
-        shown, _hidden = select_top(items, limit=cap)
-        pools.extend(shown)
-    pools.extend(usable)
-    candidates, seen = [], set()
-    for res in pools:
-        if len(candidates) >= limit:
-            break
+    usable = order_finalists(list(clean) + list(risky or []))
+    tcp = []
+    seen = set()
+    for res in usable:
         if res.config.protocol in UDP_PROTOCOLS:
             continue
         key = (res.config.host.lower(), res.config.port)
         if key in seen:
             continue
         seen.add(key)
-        candidates.append(res)
-    return candidates
+        tcp.append(res)
+    per_source_cap = max(2, (limit + 9) // 10) if limit else 0
+    selected = _round_robin_by_source(
+        tcp, limit, max_per_source=per_source_cap)
+    chosen = {id(r) for r in selected}
+    for res in tcp:
+        if len(selected) >= limit:
+            break
+        if id(res) not in chosen:
+            selected.append(res)
+            chosen.add(id(res))
+    return selected
 
 def annotate_iran_reachability(clean, risky=None, opener=None,
                                log_fn=None, clock=None, sleep_fn=None,
@@ -1546,6 +1653,49 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
     return shown, max(0, len(items) - len(shown))
 
 
+def has_positive_iran_evidence(res):
+    return ((getattr(res, "gp_ok", 0) or 0) > 0
+            or (getattr(res, "iran_ok", 0) or 0) > 0)
+
+
+def is_strictly_qualified(res):
+    """Qualified for the stored top list: working tunnel, positive
+    Iran-probe evidence, and a successful measured speed test.
+    UDP configs cannot qualify on TCP Iran probes, so they never
+    outrank confirmed TCP configs in the strict list."""
+    return bool(
+        getattr(res, "tunnel_ok", False)
+        and has_positive_iran_evidence(res)
+        and getattr(res, "speed_status", "") == "ok"
+        and getattr(res, "speed_mbps", -1) > 0)
+
+
+def select_strict_top(items, limit=TOP_N):
+    """Return (shown, hidden, mode, qualified_count).
+
+    If any strictly qualified configs exist, return only those
+    (fewer than `limit` rather than padding with Iran-unreachable,
+    Iran-unknown, or speed-failed configs). Only when zero qualify
+    fall back to the best available working configs, explicitly
+    marked by mode='fallback_unknown'.
+    """
+    items = list(items)
+    qualified = [r for r in items if is_strictly_qualified(r)]
+    if qualified:
+        shown, _hidden = select_top(qualified, limit=limit)
+        return shown, max(0, len(items) - len(shown)), "qualified", len(qualified)
+    working = [r for r in items if getattr(r, "tunnel_ok", False)]
+    pool = working or items
+    # In fallback, still exclude proven Iran-fail/speed-fail when
+    # any less-bad alternative exists.
+    less_bad = [r for r in pool
+                if iran_status(r) != "fail"
+                and globalping_status(r) != "fail"
+                and getattr(r, "speed_status", "unknown") != "failed"]
+    shown, _hidden = select_top(less_bad or pool, limit=limit)
+    return shown, max(0, len(items) - len(shown)), "fallback_unknown", 0
+
+
 def flag(cc):
     cc = (cc or "").strip().upper()
     if len(cc) != 2 or not cc.isalpha():
@@ -1786,8 +1936,11 @@ def select_message_configs(clean, risky=None, use_state=False):
     best 10, even if some were present in the previous hour.
     """
     usable = sort_usable(list(clean) + list(risky or []))
-    top10, hidden = select_top(usable, limit=TOP_N)
-    return {"iran_items": usable, "iran_shown": top10,
+    top10, hidden, mode, qualified_count = select_strict_top(
+        usable, limit=TOP_N)
+    return {"selection_mode": mode,
+            "qualified_count": qualified_count,
+            "iran_items": usable, "iran_shown": top10,
             "iran_hidden": hidden,
             "clean_rest": [], "clean_shown": [],
             "clean_hidden": 0,
@@ -1824,7 +1977,8 @@ def iran_status_label(res):
     return "unknown"
 
 
-def build_latest_top10_payload(top10, generated_at=None, funnel=None):
+def build_latest_top10_payload(top10, generated_at=None, funnel=None,
+                               selection_mode=None):
     """Durable data consumed by the Telegram webhook button."""
     if generated_at is None:
         generated_at = datetime.datetime.now(
@@ -1868,12 +2022,20 @@ def build_latest_top10_payload(top10, generated_at=None, funnel=None):
                               if getattr(res, "speed_seconds", 0)
                               else None),
             "speed_status": getattr(res, "speed_status", "unknown"),
+            "qualified": is_strictly_qualified(res),
+            "fallback": not is_strictly_qualified(res),
             "source": source_label(res),
+            "source_id": source_id(res),
         })
+    if selection_mode is None:
+        selection_mode = (
+            "qualified" if items and all(i["qualified"] for i in items)
+            else "fallback_unknown" if items else "empty")
     return {
-        "version": 1,
+        "version": 2,
         "generated_at": generated_at,
-        "criteria": "iran_reachability_then_measured_speed",
+        "criteria": "iran_positive_and_speed_ok_then_speed",
+        "selection_mode": selection_mode,
         "count": len(items),
         "items": items,
         "funnel": dict(funnel or {}),
@@ -1884,6 +2046,9 @@ def format_latest_top10_text(payload):
     lines = [
         "۱۰ کانفیگ برتر — %s" % payload.get("generated_at", ""),
         "معیار: وصل‌شدن از ایران، بعد سرعت اندازه‌گیری‌شده",
+        ("⚠️ هیچ کانفیگ کاملاً تأییدشده‌ای پیدا نشد؛ این‌ها "
+         "گزینه‌های جایگزین با وضعیت نامشخص‌اند."
+         if payload.get("selection_mode") == "fallback_unknown" else ""),
         "",
     ]
     for item in payload.get("items", []):
@@ -1901,14 +2066,16 @@ def format_latest_top10_text(payload):
     return chr(10).join(lines) + chr(10)
 
 
-def write_latest_top10(top10, paths, generated_at=None, funnel=None):
+def write_latest_top10(top10, paths, generated_at=None, funnel=None,
+                       selection_mode=None):
     """Write latest_top10.json/.txt to every path in `paths`.
 
     `paths` may contain directories or explicit .json paths. JSON
     and txt are written side by side. Returns the payload.
     """
     payload = build_latest_top10_payload(
-        top10, generated_at=generated_at, funnel=funnel)
+        top10, generated_at=generated_at, funnel=funnel,
+        selection_mode=selection_mode)
     json_text = json.dumps(payload, ensure_ascii=False, indent=2) + chr(10)
     txt_text = format_latest_top10_text(payload)
     for path in paths:
@@ -2039,6 +2206,53 @@ def parallel(items, fn, workers, deadline):
     return out
 
 
+def build_source_stats(tagged, configs, alive, selected, working,
+                       finalists, top10):
+    """Per-source funnel counts for logs/summary (not Telegram)."""
+    stats = {}
+    labels = {}
+
+    def entry(sid, label=""):
+        if sid not in stats:
+            stats[sid] = {"source": label or sid, "fetched": 0,
+                          "after_dedup": 0, "tcp_alive": 0,
+                          "tunnel_selected": 0, "working": 0,
+                          "finalist": 0, "top10": 0}
+        if label:
+            stats[sid]["source"] = label
+        return stats[sid]
+
+    for item in tagged or []:
+        label = item[1] if len(item) > 1 else ""
+        sid = item[3] if len(item) > 3 else label
+        labels[sid] = label
+        entry(sid, label)["fetched"] += 1
+    for cfg in configs or []:
+        sid = getattr(cfg, "source_id", "") or getattr(
+            cfg, "source_label", "") or "unknown"
+        entry(sid, getattr(cfg, "source_label", ""))["after_dedup"] += 1
+    for field, rows in (("tcp_alive", alive),
+                        ("tunnel_selected", selected),
+                        ("working", working),
+                        ("finalist", finalists),
+                        ("top10", top10)):
+        for res in rows or []:
+            entry(source_id(res), source_label(res))[field] += 1
+    return stats
+
+
+def log_source_stats(stats, log_fn=None):
+    log_fn = log_fn or log
+    for sid in sorted(stats):
+        row = stats[sid]
+        log_fn(
+            "Source %s [%s]: fetched=%d dedup=%d tcp_alive=%d "
+            "tunnel_selected=%d working=%d finalist=%d top10=%d"
+            % (row["source"], sid, row["fetched"], row["after_dedup"],
+               row["tcp_alive"], row["tunnel_selected"], row["working"],
+               row["finalist"], row["top10"]))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--send-telegram", action="store_true")
@@ -2123,19 +2337,11 @@ def main(argv=None):
     # no Muse launch-country gate. Exit country/hosting metadata is
     # retained for display/debugging but does not select or rank.
     usable = sort_usable(deduped)
-    finalists = select_iran_check_candidates(
-        usable, limit=FINALIST_CAP)
-    # select_iran_check_candidates skips UDP for TCP probes; add
-    # best UDP finalists back so they can still be speed-tested and
-    # ranked as Iran-unknown rather than silently discarded.
-    if len(finalists) < FINALIST_CAP:
-        chosen = {id(r) for r in finalists}
-        for res in usable:
-            if len(finalists) >= FINALIST_CAP:
-                break
-            if id(res) not in chosen:
-                finalists.append(res)
-                chosen.add(id(res))
+    # 60 speed-tested finalists, round-robined by source. Iran
+    # probing remains separately capped (30 datacenter / 15 home)
+    # to stay polite; UDP finalists are speed-tested but cannot
+    # strictly qualify without positive Iran evidence.
+    finalists = select_finalists(usable, cap=FINALIST_CAP)
     funnel["usable"] = len(usable)
     funnel["finalists"] = len(finalists)
     log("Finalists: %d working configs selected for Iran probes + "
@@ -2215,12 +2421,20 @@ def main(argv=None):
     log("Speed: %d/%d finalists measured successfully"
         % (speed_stats["ok"], speed_stats["tested"]))
 
-    # Top 10 comes from speed-tested finalists when available. If
-    # the deadline prevented finalist testing, fall back to working
-    # configs with Iran/speed fields honestly marked unknown.
+    # Strict top list: positive Iran evidence + successful speed
+    # only. Return fewer than 10 rather than padding with likely
+    # filtered configs; fallback only when zero qualify.
     ranked_pool = finalists if finalists else usable
-    top10, _hidden = select_top(ranked_pool, limit=TOP_N)
+    top10, _hidden, selection_mode, qualified_count = select_strict_top(
+        ranked_pool, limit=TOP_N)
     funnel["top10"] = len(top10)
+    funnel["qualified"] = qualified_count
+    funnel["selection_mode"] = selection_mode
+    funnel["source_stats"] = build_source_stats(
+        tagged, configs, alive, selected, working, finalists, top10)
+    log_source_stats(funnel["source_stats"])
+    log("Strict selection: %d qualified, stored %d (%s)"
+        % (qualified_count, len(top10), selection_mode))
 
     # State is retained as scan memory/diagnostics. It no longer
     # hides configs from the button.
@@ -2239,7 +2453,8 @@ def main(argv=None):
     latest_payload = write_latest_top10(
         top10,
         [BASE, output_dir],
-        generated_at=generated_at, funnel=funnel)
+        generated_at=generated_at, funnel=funnel,
+        selection_mode=selection_mode)
 
     try:
         from zoneinfo import ZoneInfo

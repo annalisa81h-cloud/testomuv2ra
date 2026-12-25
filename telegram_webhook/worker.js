@@ -1,4 +1,4 @@
-// Telegram inline-button webhook for the hourly Iran config scanner.
+// Telegram bottom-button webhook for the hourly Iran config scanner.
 //
 // Deploy as a Cloudflare Worker. Required secrets:
 //   TELEGRAM_BOT_TOKEN
@@ -12,17 +12,31 @@
 //   ALLOWED_CHAT_IDS=123,456     (recommended)
 //   ALLOWED_USER_IDS=123,456     (recommended)
 //
-// GitHub Actions sends the hourly notification with this button, but
-// Actions cannot answer callback_query. This Worker is the always-on
-// piece that reads latest_top10.json from the private repo and sends
-// the current 10 configs when the button is pressed.
+// GitHub Actions sends a count-only hourly notification with a
+// persistent bottom reply keyboard, but Actions cannot receive
+// Telegram updates. This Worker is the always-on piece that reads
+// latest_top10.json from the private repo and sends the latest stored
+// configs when the bottom button (or an old inline button) is pressed.
+// Pressing the button never starts a new scan.
 
 const CALLBACK_DATA = "top10";
 const BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر";
 
 export function inlineKeyboard() {
+  // Kept so inline buttons on old hourly messages still work after
+  // the webhook is deployed.
   return {
     inline_keyboard: [[{ text: BUTTON_TEXT, callback_data: CALLBACK_DATA }]],
+  };
+}
+
+export function replyKeyboard() {
+  // Persistent keyboard at the bottom of the chat. Pressing it sends
+  // BUTTON_TEXT as a normal message.
+  return {
+    keyboard: [[{ text: BUTTON_TEXT }]],
+    resize_keyboard: true,
+    is_persistent: true,
   };
 }
 
@@ -67,7 +81,7 @@ export function formatTop10Messages(payload) {
   }
   const generated = payload.generated_at || "نامشخص";
   const messages = [
-    `🏆 <b>۱۰ کانفیگ برتر</b>\nآخرین اسکن: <code>${escapeHtml(generated)}</code>\nمعیار: وصل‌شدن از ایران، بعد سرعت اندازه‌گیری‌شده.`,
+    `🏆 <b>${items.length} کانفیگ برتر</b>\nآخرین اسکن: <code>${escapeHtml(generated)}</code>`,
   ];
   for (const item of items) {
     const speed = item.speed_mbps == null
@@ -77,14 +91,11 @@ export function formatTop10Messages(payload) {
       ? "?ms"
       : `${Math.round(Number(item.latency_ms))}ms`;
     messages.push(
-      `<b>${escapeHtml(item.rank)}. ${escapeHtml(item.name || "کانفیگ")}</b>\n` +
+      `<b>${escapeHtml(item.rank)}. ${escapeHtml(item.display_name || item.name || "کانفیگ")}</b>\n` +
       `${iranLabel(item.iran_status)} — ${latency} — ${speed}\n` +
       `<code>${escapeHtml(item.config || "")}</code>`,
     );
   }
-  messages.push(
-    "نکته: سرعت از سرور GitHub و از داخل تونل اندازه‌گیری شده، نه از اینترنت خونه تو؛ وصل‌شدن از ISP تو تضمینی نیست.",
-  );
   return messages;
 }
 
@@ -133,6 +144,30 @@ async function fetchLatestTop10(env, fetchImpl = fetch) {
   return response.json();
 }
 
+async function sendLatestTop10(env, chatId, fetchImpl) {
+  try {
+    const payload = await fetchLatestTop10(env, fetchImpl);
+    for (const text of formatTop10Messages(payload)) {
+      await telegram(env, "sendMessage", {
+        chat_id: chatId,
+        text,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        // Re-attach on every response so the bottom button stays.
+        reply_markup: replyKeyboard(),
+      }, fetchImpl);
+    }
+    return { ok: true, action: "top10", count: payload.items?.length || 0 };
+  } catch (_error) {
+    await telegram(env, "sendMessage", {
+      chat_id: chatId,
+      text: "فعلاً نتونستم آخرین لیست رو از گیت‌هاب بخونم. بعد از اسکن بعدی دوباره امتحان کن.",
+      reply_markup: replyKeyboard(),
+    }, fetchImpl);
+    return { ok: false, action: "top10_error" };
+  }
+}
+
 export async function handleUpdate(update, env, fetchImpl = fetch) {
   const message = update?.message;
   const callback = update?.callback_query;
@@ -143,12 +178,21 @@ export async function handleUpdate(update, env, fetchImpl = fetch) {
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "اسکنر هر ساعت تست می‌گیرد. برای گرفتن ۱۰ کانفیگ برتر دکمه زیر رو بزن:",
-      reply_markup: inlineKeyboard(),
+      text: "برای گرفتن آخرین کانفیگ‌ها دکمه پایین صفحه رو بزن:",
+      reply_markup: replyKeyboard(),
     }, fetchImpl);
     return { ok: true, action: "start" };
   }
 
+  // Bottom reply-keyboard button: Telegram sends its label as text.
+  if (message?.text?.trim() === BUTTON_TEXT) {
+    const chatId = message.chat?.id;
+    const userId = message.from?.id;
+    if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
+    return sendLatestTop10(env, chatId, fetchImpl);
+  }
+
+  // Old inline buttons on earlier hourly messages.
   if (callback?.data === CALLBACK_DATA) {
     const chatId = callback.message?.chat?.id;
     const userId = callback.from?.id;
@@ -162,28 +206,9 @@ export async function handleUpdate(update, env, fetchImpl = fetch) {
     }
     await telegram(env, "answerCallbackQuery", {
       callback_query_id: callback.id,
-      text: "دارم ۱۰ کانفیگ برتر رو می‌فرستم…",
+      text: "دارم آخرین کانفیگ‌ها رو می‌فرستم…",
     }, fetchImpl);
-    try {
-      const payload = await fetchLatestTop10(env, fetchImpl);
-      for (const text of formatTop10Messages(payload)) {
-        await telegram(env, "sendMessage", {
-          chat_id: chatId,
-          text,
-          parse_mode: "HTML",
-          disable_web_page_preview: true,
-          reply_markup: inlineKeyboard(),
-        }, fetchImpl);
-      }
-      return { ok: true, action: "top10", count: payload.items?.length || 0 };
-    } catch (_error) {
-      await telegram(env, "sendMessage", {
-        chat_id: chatId,
-        text: "فعلاً نتونستم آخرین لیست رو از گیت‌هاب بخونم. بعد از اسکن بعدی دوباره امتحان کن.",
-        reply_markup: inlineKeyboard(),
-      }, fetchImpl);
-      return { ok: false, action: "top10_error" };
-    }
+    return sendLatestTop10(env, chatId, fetchImpl);
   }
 
   return { ok: true, ignored: true };

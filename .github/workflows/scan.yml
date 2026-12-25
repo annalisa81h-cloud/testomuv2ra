@@ -1,38 +1,95 @@
-name: Muse config scan
+name: Iran config scan
+
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    # Every hour (UTC). GitHub may delay scheduled runs a few
+    # minutes under load; that is normal. If cron-job.org is used,
+    # set it to hourly too, or disable it to avoid double runs.
+    - cron: "0 * * * *"
   workflow_dispatch: {}
+
+# Never run two scans at once; let a running scan finish.
 concurrency:
-  group: muse-config-scan
+  group: iran-config-scan
   cancel-in-progress: false
+
+# contents: write lets the workflow commit state.json and
+# latest_top10.json/txt back to the repo for the Telegram button.
+# The commit uses [skip ci] and this workflow only runs on
+# schedule/workflow_dispatch, so it can never retrigger itself.
 permissions:
-  contents: read
+  contents: write
+
 jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Download sing-box
+
+      - name: Download sing-box v1.14.11 (official, SHA-256 verified)
         env:
           SING_BOX_VERSION: "1.14.11"
           SING_BOX_SHA256: "4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec"
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 -o sing-box.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz"
+          url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL --retry 3 -o sing-box.tar.gz "$url"
           echo "${SING_BOX_SHA256}  sing-box.tar.gz" | sha256sum --check --strict -
           mkdir -p core sing-box-extract
           tar -xzf sing-box.tar.gz -C sing-box-extract
-          cp "$(find sing-box-extract -type f -name sing-box | head -n 1)" core/sing-box
+          bin="$(find sing-box-extract -type f -name sing-box | head -n 1)"
+          test -n "$bin"
+          cp "$bin" core/sing-box
           chmod +x core/sing-box
+          # libcronet ships next to the binary in the official tarball;
+          # copy it alongside if present.
           lib="$(find sing-box-extract -type f -name 'libcronet.so' | head -n 1 || true)"
           if [ -n "${lib:-}" ]; then cp "$lib" core/libcronet.so; fi
-      - name: Run scan and send to Telegram
+          ./core/sing-box version
+
+      - name: Run config scan and send result to Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python3 run_scan.py --send-telegram --output-dir output
+
+      - name: Commit scan state and latest top 10
+        if: always()
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for file in state.json latest_top10.json latest_top10.txt; do
+            if [ -f "$file" ]; then git add "$file"; fi
+          done
+          if git diff --cached --quiet; then
+            echo "Scan state/top10 unchanged; nothing to commit."
+            exit 0
+          fi
+          git commit -m "Update Iran scan state and latest top 10 [skip ci]"
+          # Rebase onto any newer commits, then push to this branch.
+          git pull --rebase origin "${{ github.ref_name }}" || true
+          git push origin "HEAD:${{ github.ref_name }}"
+
+      - name: Upload scan outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-output-${{ github.run_number }}
+          path: |
+            output/REPORT.txt
+            output/latest_top10.json
+            output/latest_top10.txt
+            output/Iran_Working_By_Speed.txt
+            output/All_Working.txt
+            output/results.csv
+            output/telegram_message.txt
+          retention-days: 3
+          if-no-files-found: ignore

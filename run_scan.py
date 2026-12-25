@@ -18,6 +18,18 @@ Reality/TLS:443 configs, stage-3 hunt up to 600 likeliest-clean
 candidates, slow (>800ms) configs sink to the bottom of the
 Telegram list, and the top list is diversified by exit ASN/org.
 
+Iran-reachability tuning after Van reported that none of the sent
+configs worked from Iran: the Telegram message now starts with a
+separate Iran-source section (CNT-Cafe, the Telegram channels and
+Alirewa-top100), transport scoring strongly prefers Reality and
+Trojan/TLS on 443 and heavily penalises Cloudflare-fronted
+WS configs and plain Shadowsocks on random high ports, fresh
+Telegram configs are boosted, slow/Cloudflare-fronted configs are
+kept out of the top list when alternatives exist, and stage 1
+reserves tunnel-test slots for Iran sources so big lists cannot
+crowd them out. This improves the odds from Iran but cannot
+guarantee connectivity, because the scan still runs on GitHub.
+
 Telegram channels ConfigX2ray, SOSkeyNET and IranProxyPlus are
 also sources: the latest 50 messages of each are read from the
 public web preview (https://t.me/s/<channel>, paginated with
@@ -42,6 +54,7 @@ import argparse
 import base64
 import datetime
 import html
+import ipaddress
 import json
 import os
 import re
@@ -77,6 +90,12 @@ STAGE3_BATCH = 60       # hunt: stop early once HUNT_CLEAN_TARGET hit
 HUNT_CLEAN_TARGET = 5
 DEADLINE_SECONDS = 14 * 60
 TOP_N = 10
+IRAN_TOP_N = 5          # Iran-source section shown first in Telegram
+# Stage-1 tunnel slots reserved for Iran sources (CNT-Cafe,
+# Telegram channels, Alirewa-top100) so big aggregator lists can
+# never crowd them out of the cap. If Iran sources alone exceed
+# the reserve, the remaining slots still go to other sources.
+IRAN_STAGE1_RESERVE = 2000
 TOP_MAX_PER_ASN = 2     # diversity cap in the Telegram top list
 SLOW_MS = 800           # >800ms = slow: sinks below fast risky
 TELEGRAM_LIMIT = 4096
@@ -392,25 +411,242 @@ def fetch_prioritized_links(collect_fn=None, log_fn=None,
     return tagged
 
 
-def iran_reachability_score(cfg):
-    """Higher = likelier to connect from Iran: Reality/TLS on 443
-    survives filtering far better than plain ws/ss on odd ports."""
+# ---------------------------------------------------------------------------
+# Iran reachability: source bonus, freshness, transport scoring
+# ---------------------------------------------------------------------------
+# Van is in Iran and reported that none of the configs sent from the
+# GitHub scan worked there. The scan origin cannot change (GitHub),
+# so ordering must favour what is likeliest to connect from Iran:
+# Iran-audience sources, fresh Telegram configs, Reality and
+# Trojan/TLS on 443. Cloudflare-fronted WS (workers.dev/pages.dev,
+# Cloudflare IPs, or an unrelated SNI/Host front such as garmin.com)
+# and plain Shadowsocks on random high ports are heavily penalised:
+# they are exactly what filled the first top list and failed.
+
+IRAN_SOURCE_BONUSES = {
+    "CNT-Cafe": 50,        # tested from Iranian residential IP
+    "Alirewa-top100": 40,  # curated Iran-audience top list
+}
+TELEGRAM_SOURCE_BONUS = 45  # fresh, Iran-audience channels
+OTHER_SOURCE_BONUSES = {
+    "morpheus-lite": 20,
+    "Van-sub": 15,
+    "Van-direct": 15,
+    "Alirewa-full": 10,
+}
+
+# Cloudflare IPv4 ranges (public list) — a WS config whose server
+# IP sits in one of these is Cloudflare-fronted even when its
+# SNI/Host looks innocuous.
+_CLOUDFLARE_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22",
+    "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+    "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22",
+    "198.41.128.0/17", "162.159.0.0/16", "104.16.0.0/12",
+    "172.64.0.0/13", "131.0.72.0/22",
+))
+_CLOUDFLARE_DOMAIN_SUFFIXES = (
+    "workers.dev", "pages.dev", "trycloudflare.com",
+    "cloudflare.com", "cloudflare.net", "cdn.cloudflare.net",
+)
+
+
+def config_source_label(cfg):
+    return getattr(cfg, "source_label", "") or ""
+
+
+def is_iran_source_label(label):
+    return (label in IRAN_SOURCE_BONUSES
+            or label.startswith("TG:"))
+
+
+def is_iran_source(res):
+    return is_iran_source_label(source_label(res))
+
+
+def source_bonus(cfg):
+    label = config_source_label(cfg)
+    if label.startswith("TG:"):
+        return TELEGRAM_SOURCE_BONUS
+    if label in IRAN_SOURCE_BONUSES:
+        return IRAN_SOURCE_BONUSES[label]
+    return OTHER_SOURCE_BONUSES.get(label, 0)
+
+
+def freshness_score(cfg):
+    """Recency boost for Telegram channel configs. Links arrive
+    newest-message-first, so source_position 0 is the freshest
+    config of that channel; the boost decays with position."""
+    if not config_source_label(cfg).startswith("TG:"):
+        return 0
+    position = getattr(cfg, "source_position", 0) or 0
+    if position <= 0:
+        return 24
+    if position < 5:
+        return 20
+    if position < 15:
+        return 14
+    if position < 30:
+        return 8
+    if position < 60:
+        return 4
+    return 0
+
+
+def _cfg_param(cfg, *keys):
     params = cfg.params or {}
     vmess = cfg.vmess or {}
-    security = str(params.get("security") or vmess.get("tls")
-                   or "").lower()
+    lowered = {str(k).lower(): v for k, v in vmess.items()}
+    for key in keys:
+        value = params.get(key)
+        if value in (None, ""):
+            value = lowered.get(key)
+        if value not in (None, ""):
+            return str(value).strip()
+    return ""
+
+
+def config_transport(cfg):
+    transport = _cfg_param(cfg, "type", "network", "net").lower()
+    aliases = {"websocket": "ws", "splithttp": "xhttp",
+               "http-upgrade": "httpupgrade"}
+    return aliases.get(transport, transport or "tcp")
+
+
+def config_security(cfg):
+    security = _cfg_param(cfg, "security", "tls").lower()
+    if security in ("1", "true", "yes"):
+        return "tls"
+    if security in ("0", "false", "no", "none"):
+        return ""
+    return security
+
+
+def _domain_of(value):
+    value = (value or "").strip().lower()
+    value = value.split("://", 1)[-1].split("/", 1)[0]
+    value = value.split("@")[-1].strip("[]")
+    if value.count(":") == 1:
+        value = value.rsplit(":", 1)[0]
+    return value.rstrip(".")
+
+
+def _is_ip(value):
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_cloudflare_host(value):
+    host = _domain_of(value)
+    if not host:
+        return False
+    if any(host == suffix or host.endswith("." + suffix)
+           for suffix in _CLOUDFLARE_DOMAIN_SUFFIXES):
+        return True
+    if _is_ip(host):
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return any(addr in net for net in _CLOUDFLARE_NETWORKS)
+    return False
+
+
+def _same_domain_family(a, b):
+    """True when two domains share a registrable-looking suffix
+    (cdn.example.com vs app.example.com), False for an unrelated
+    front (garmin.com vs xx.jimobenpao.com)."""
+    if not a or not b or _is_ip(a) or _is_ip(b):
+        return False
+    if a == b or a.endswith("." + b) or b.endswith("." + a):
+        return True
+    return a.split(".")[-2:] == b.split(".")[-2:]
+
+
+def is_cloudflare_fronted(cfg):
+    """WS-family config riding Cloudflare or an unrelated front.
+
+    Detected via Cloudflare IPs/domains (workers.dev, pages.dev,
+    trycloudflare.com, Cloudflare ranges) in the server host, SNI
+    or Host header, or a WS SNI/Host that belongs to a completely
+    different domain family than the server host (the garmin.com
+    style fronting seen in Van's first result)."""
+    transport = config_transport(cfg)
+    if transport not in ("ws", "httpupgrade", "xhttp"):
+        return False
+    host = _domain_of(cfg.host)
+    presented = [_domain_of(_cfg_param(cfg, "sni")),
+                 _domain_of(_cfg_param(cfg, "host"))]
+    presented = [d for d in presented if d]
+    if _is_cloudflare_host(host):
+        return True
+    if any(_is_cloudflare_host(d) for d in presented):
+        return True
+    return any(not _same_domain_family(host, d) for d in presented)
+
+
+def iran_reachability_score(cfg):
+    """Transport score: higher = likelier to connect from Iran.
+
+    Reality >>> Trojan/TLS:443 > Hysteria2 >> plain WS/SS.
+    Cloudflare-fronted WS and plain Shadowsocks on random high
+    ports sink far below everything else."""
+    transport = config_transport(cfg)
+    security = config_security(cfg)
     score = 0
     if security == "reality":
-        score += 3
-    elif security == "tls" or cfg.protocol == "trojan":
-        score += 2
+        score += 70
+    elif cfg.protocol == "trojan":
+        score += 45  # TLS by design
+    elif security == "tls":
+        score += 40
+    elif cfg.protocol == "hysteria2":
+        score += 30  # UDP/QUIC often passes where TCP is throttled
+    elif cfg.protocol in ("vless", "vmess"):
+        score -= 35  # no TLS/Reality wrapper at all
+    if transport == "tcp":
+        if security in ("reality", "tls") or cfg.protocol == "trojan":
+            score += 10
+    elif transport == "grpc":
+        score += 15
+    elif transport == "ws":
+        score -= 15
+    elif transport == "httpupgrade":
+        score -= 20
+    elif transport in ("xhttp", "kcp", "quic"):
+        score -= 35
     if cfg.port == 443:
-        score += 2
+        score += 25
     elif cfg.port in (8443, 2053, 2083, 2087, 2096):
-        score += 1
-    if cfg.protocol == "hysteria2":
-        score += 1  # UDP/QUIC often passes where TCP is throttled
+        score += 5
+    elif cfg.port == 80:
+        score -= 20
+    else:
+        score -= 20
+    if cfg.protocol == "ss":
+        # Plain Shadowsocks: easy to fingerprint, and on a random
+        # high port it is exactly what failed Van from Iran.
+        score -= 30
+        if cfg.port > 10000:
+            score -= 20
+    if is_cloudflare_fronted(cfg):
+        score -= 90
     return score
+
+
+def candidate_score(res):
+    """Final ordering score for a usable result: Iran source +
+    fresh Telegram + Iran-friendly transport, minus a latency
+    penalty (capped, so a slow Iran config can still beat a fast
+    big-list one, but latency always matters)."""
+    latency = res.latency_ms if res.latency_ms >= 0 else 1000
+    return (source_bonus(res.config)
+            + freshness_score(res.config)
+            + iran_reachability_score(res.config)
+            - min(latency, 1000) / 25.0)
 
 
 def prepare_prioritized(tagged, max_per_host_port=3, log_fn=None):
@@ -422,7 +658,12 @@ def prepare_prioritized(tagged, max_per_host_port=3, log_fn=None):
     log_fn = log_fn or log
     parsed = []
     unparsed = 0
+    per_source_count = {}
     for idx, (link, label, priority) in enumerate(tagged):
+        # Position within its own source. Telegram links arrive
+        # newest-message-first, so position drives freshness_score.
+        position = per_source_count.get(label, 0)
+        per_source_count[label] = position + 1
         cfg = core.parse_config(link)
         if cfg is None:
             unparsed += 1
@@ -430,10 +671,12 @@ def prepare_prioritized(tagged, max_per_host_port=3, log_fn=None):
         cfg.source_label = label
         cfg.source_priority = priority
         cfg.source_index = idx
+        cfg.source_position = position
         parsed.append(cfg)
-    parsed.sort(key=lambda c: (c.source_priority,
-                               -iran_reachability_score(c),
-                               c.source_index))
+    parsed.sort(key=lambda c: (
+        c.source_priority,
+        -(iran_reachability_score(c) + freshness_score(c)),
+        c.source_index))
     unique, dedup_stats = core.dedup_configs_with_stats(
         parsed, max_per_host_port=max_per_host_port)
     stats = {"fetched": len(tagged), "parsed": len(parsed),
@@ -461,24 +704,45 @@ def source_priority(res):
 # ---------------------------------------------------------------------------
 
 def stage1_order_key(res):
-    """Tunnel-test order: curated sources first, then
-    Reality/TLS:443, then fastest TCP."""
+    """Tunnel-test order: curated sources first, then Iran-friendly
+    transport + Telegram freshness, then fastest TCP."""
     return (min(source_priority(res), 5),
-            -iran_reachability_score(res.config),
+            -(iran_reachability_score(res.config)
+              + freshness_score(res.config)),
             res.tcp_latency_ms if res.tcp_latency_ms >= 0 else 1e9)
 
 
-def select_stage1(alive, cap=STAGE1_CAP):
-    return sorted(alive, key=stage1_order_key)[:cap]
+def select_stage1(alive, cap=STAGE1_CAP,
+                  iran_reserve=IRAN_STAGE1_RESERVE):
+    """Pick stage-1 tunnel-test survivors with reserved Iran slots.
+
+    Iran-source configs (CNT-Cafe, Telegram channels,
+    Alirewa-top100) are guaranteed up to `iran_reserve` of the cap
+    no matter how many big-list configs are TCP-alive, so every
+    Iran config gets tunnel-tested unless Iran sources alone
+    overflow the reserve. Leftover slots go to the best remaining
+    configs, then to any Iran overflow."""
+    if cap <= 0:
+        return []
+    ordered = sorted(alive, key=stage1_order_key)
+    iran = [r for r in ordered if is_iran_source(r)]
+    others = [r for r in ordered if not is_iran_source(r)]
+    reserve = max(0, min(iran_reserve, cap))
+    selected = iran[:reserve]
+    selected += others[:cap - len(selected)]
+    if len(selected) < cap:
+        selected += iran[reserve:reserve + cap - len(selected)]
+    chosen = {id(r) for r in selected}
+    return [r for r in ordered if id(r) in chosen]
 
 
 def stage3_order_key(res):
     """Clean-hunt order: non-hosting/proxy first (stage-1 ip-api
-    flags), slow last, curated sources before big lists, then
-    latency."""
+    flags), slow last, then Iran source/transport/freshness score,
+    then latency."""
     latency = res.latency_ms if res.latency_ms >= 0 else 1e9
     return (bool(res.ip_risky), latency > SLOW_MS,
-            min(source_priority(res), 5), latency)
+            -candidate_score(res), latency)
 
 
 def order_stage3(candidates):
@@ -501,8 +765,13 @@ def usable_tier(res):
 
 
 def sort_usable(results):
+    """Clean first, slow always last; inside a tier the Iran
+    candidate score (source + freshness + transport - latency)
+    decides, so an Iran-source Trojan can outrank a faster
+    big-list config and Cloudflare-fronted WS sinks."""
     return sorted(results, key=lambda r: (
         usable_tier(r),
+        -candidate_score(r),
         r.latency_ms if r.latency_ms >= 0 else 1e9,
         min(source_priority(r), 5)))
 
@@ -522,18 +791,27 @@ def asn_key(res):
     return ("unique", id(res), "")
 
 
+def is_top_penalised(res):
+    """Kept out of the Telegram top list when alternatives exist:
+    slow (>800ms) or Cloudflare-fronted WS. Still exported to the
+    output files."""
+    return (usable_tier(res) == 2
+            or is_cloudflare_fronted(res.config))
+
+
 def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
-    """Diversified top list from already-sorted usable results.
+    """Diversified top list from usable results.
 
     Dedups by exit IP, caps each exit ASN/org+country at
-    max_per_asn, and keeps slow (>800ms) configs out of the top
-    unless fewer than 3 fast ones exist (then slow fill the tail,
-    still after every fast config). Returns (shown, hidden_count)
-    where hidden_count counts usable configs not shown."""
+    max_per_asn, and keeps penalised configs (slow >800ms or
+    Cloudflare-fronted WS) out of the top when at least 3 good
+    alternatives exist. With fewer alternatives they only fill
+    the tail up to 3 shown, after every good config. Returns
+    (shown, hidden_count)."""
     ordered = sort_usable(items)
     seen_ips = set()
     per_asn = {}
-    fast, slow = [], []
+    good, penalised = [], []
     for res in ordered:
         if res.exit_ip:
             if res.exit_ip in seen_ips:
@@ -543,13 +821,13 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
         if per_asn.get(key, 0) >= max_per_asn:
             continue
         per_asn[key] = per_asn.get(key, 0) + 1
-        if usable_tier(res) == 2:
-            slow.append(res)
+        if is_top_penalised(res):
+            penalised.append(res)
         else:
-            fast.append(res)
-    shown = fast[:limit]
+            good.append(res)
+    shown = good[:limit]
     if len(shown) < 3:
-        shown += slow[:limit - len(shown)]
+        shown += penalised[:min(limit, 3) - len(shown)]
     return shown, max(0, len(items) - len(shown))
 
 
@@ -568,23 +846,38 @@ def config_name(res):
                          res.config.port)
 
 
-def format_section(title, items, empty_text):
+def format_section(title, items, empty_text, limit=TOP_N,
+                   preselected=None, hidden_count=None,
+                   hidden_text=None):
     lines = [title]
-    if not items:
-        lines.append(empty_text)
-        return lines
-    shown, hidden = select_top(items)
+    if preselected is None:
+        if not items:
+            lines.append(empty_text)
+            return lines
+        shown, hidden = select_top(items, limit=limit)
+    else:
+        shown = preselected
+        hidden = hidden_count or 0
+        if not shown:
+            lines.append(empty_text)
+            return lines
     for i, res in enumerate(shown, 1):
         label = source_label(res)
         tag = " [%s]" % label if label else ""
-        slow = " 🐌" if usable_tier(res) == 2 else ""
+        marks = ""
+        if usable_tier(res) == 2:
+            marks += " 🐌"
+        if is_cloudflare_fronted(res.config):
+            marks += " ☁️WS"
         lines.append("%d. %s — %s %s — %.0fms%s%s" % (
             i, config_name(res), flag(res.country), res.country or "?",
-            res.latency_ms if res.latency_ms >= 0 else -1, tag, slow))
+            res.latency_ms if res.latency_ms >= 0 else -1, tag, marks))
         lines.append(res.config.raw)
     if hidden:
-        lines.append("… و %d تای دیگه (کندها و تکراری‌های هم‌ارائه‌دهنده "
-                     "حذف شدن؛ بقیه توی فایل خروجی هستن)" % hidden)
+        lines.append(hidden_text or (
+            "… و %d تای دیگه (کندها، کلادفلر/WSها و تکراری‌های "
+            "هم‌ارائه‌دهنده از لیست برتر حذف شدن؛ همه توی فایل "
+            "خروجی هستن)" % hidden))
     return lines
 
 
@@ -609,6 +902,10 @@ def warp_section(warp):
 
 
 def build_telegram_message(funnel, clean, risky, when, warp=None):
+    """Iran-source section first (likeliest to connect from Iran),
+    then remaining clean, then remaining usable/risky — each in
+    Van's format: ordered name + country + latency + raw link.
+    Configs shown in the Iran section are not repeated below."""
     lines = [
         "🔎 نتیجه اسکن کانفیگ — %s (تهران)" % when,
         "قیف: %d گرفته شد ← %d بعد از حذف تکراری ← %d سالم ← "
@@ -618,21 +915,44 @@ def build_telegram_message(funnel, clean, risky, when, warp=None):
             funnel["risky"]),
         "",
     ]
+    usable = sort_usable(list(clean) + list(risky))
+    iran_items = [r for r in usable if is_iran_source(r)]
+    iran_shown, iran_hidden = select_top(iran_items, limit=IRAN_TOP_N)
+    shown_ids = {id(r) for r in iran_shown}
+    clean_rest = [r for r in clean if id(r) not in shown_ids]
+    risky_rest = [r for r in risky if id(r) not in shown_ids]
     lines += format_section(
-        "✅ کلین‌ها (به ترتیب بهترین):", clean,
+        "🇮🇷 اول اینا رو امتحان کن (منابع ایران — CNT-Cafe، "
+        "کانال‌های تلگرام، Alirewa):",
+        iran_items,
+        "از منابع ایران یوزبلی پیدا نشد؛ بخش‌های بعدی رو امتحان کن.",
+        preselected=iran_shown, hidden_count=iran_hidden,
+        hidden_text=("… و %d تای دیگه از منابع ایران هستن "
+                     "(بعضی‌هاشون پایین‌تر یا توی فایل خروجی‌ان)"
+                     % iran_hidden) if iran_hidden else None)
+    lines.append("")
+    lines += format_section(
+        "✅ کلین‌ها (به ترتیب بهترین):", clean_rest,
+        "کلین دیگه‌ای بیرون بخش ایران نیست." if clean else
         "کلینی پیدا نشد ❌ این اسکن هیچ کانفیگ تمیزی نداشت. "
         "اسکن بعدی گسترده‌تر می‌گرده؛ وارپ رو هم امتحان کن "
         "(راهنما توی README ریپو).")
     lines.append("")
     lines += format_section(
         "⚠️ یوزبل‌ها (ریسکی — آی‌پی دیتاسنتری، ممکنه something went wrong بدن):",
-        risky, "یوزبل ریسکی هم پیدا نشد.")
+        risky_rest,
+        "یوزبل ریسکی دیگه‌ای بیرون بخش ایران نیست." if risky else
+        "یوزبل ریسکی هم پیدا نشد.")
     lines += warp_section(warp)
     lines.append("")
-    lines.append("نکته: اسکن از سرورهای GitHub انجام شده، نه از اینترنت ایران؛ "
-                 "وصل شدن از ایران تضمینی نیست. اول کلین‌ها رو امتحان کن. "
-                 "برچسب داخل [] منبع کانفیگه؛ CNT-Cafe از ایران تست شده و "
-                 "TG یعنی کانال تلگرام.")
+    lines.append(
+        "نکته: اسکن از سرورهای GitHub انجام شده، نه از اینترنت ایران؛ "
+        "وصل شدن از ایران تضمینی نیست، ولی بخش 🇮🇷 منابع ایران "
+        "بیشترین شانس اتصال از ایران رو داره؛ به ترتیب از بالا "
+        "امتحانشون کن. توی v2rayN حالت TUN و Routing روی Global "
+        "باشه. برچسب داخل [] منبع کانفیگه؛ CNT-Cafe از ایران تست "
+        "شده و TG یعنی کانال تلگرام. 🐌 یعنی کند و ☁️WS یعنی "
+        "پشت کلادفلر/WS.")
     return "\n".join(lines) + "\n"
 
 
@@ -849,8 +1169,10 @@ def main(argv=None):
     funnel["tcp_alive"] = len(alive)
     selected = select_stage1(alive)
     log("Stage 1: %d TCP alive of %d checked, tunnel-testing %d "
-        "prioritised (curated sources + Reality/TLS:443 first)"
-        % (len(alive), len(tcp), len(selected)))
+        "prioritised (%d Iran-source configs in reserved slots; "
+        "Reality/Trojan/TLS:443 first, Cloudflare-WS last)"
+        % (len(alive), len(tcp), len(selected),
+           sum(1 for r in selected if is_iran_source(r))))
 
     # Stage 1b: one lightweight tunnel request per selected survivor.
     tester1 = core.TunnelTester(args.core, timeout=STAGE1_TUNNEL_TIMEOUT)

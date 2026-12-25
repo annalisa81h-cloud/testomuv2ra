@@ -9,8 +9,14 @@
 // Optional vars:
 //   GITHUB_BRANCH=main
 //   TOP10_PATH=latest_top10.json
-//   ALLOWED_CHAT_IDS=123,456     (recommended)
-//   ALLOWED_USER_IDS=123,456     (recommended)
+//   ALLOWED_CHAT_IDS=123,456     (optional allowlist)
+//   ALLOWED_USER_IDS=123,456     (optional allowlist)
+// If both ALLOWED_* vars are empty/unset, anyone who opens the bot
+// (owner + friends) can use /start and the button. If either is
+// set, only listed chat/user IDs are allowed. The hourly scan
+// notification is separate: GitHub sends it only to the owner's
+// TELEGRAM_CHAT_ID secret. Webhook secret validation always applies
+// when TELEGRAM_WEBHOOK_SECRET is set.
 //
 // GitHub Actions sends a count-only hourly notification with a
 // persistent bottom reply keyboard, but Actions cannot receive
@@ -80,8 +86,11 @@ export function formatTop10Messages(payload) {
     return ["فعلاً کانفیگی در آخرین اسکن پیدا نشده. بعد از اسکن ساعتی بعدی دوباره دکمه رو بزن."];
   }
   const generated = payload.generated_at || "نامشخص";
+  const fallbackNote = payload.selection_mode === "fallback_unknown"
+    ? "\n⚠️ هیچ کانفیگ کاملاً تأییدشده‌ای پیدا نشد؛ این‌ها گزینه‌های جایگزین با وضعیت نامشخص‌اند."
+    : "";
   const messages = [
-    `🏆 <b>${items.length} کانفیگ برتر</b>\nآخرین اسکن: <code>${escapeHtml(generated)}</code>`,
+    `🏆 <b>${items.length} کانفیگ برتر</b>\nآخرین اسکن: <code>${escapeHtml(generated)}</code>${fallbackNote}`,
   ];
   for (const item of items) {
     const speed = item.speed_mbps == null

@@ -13,11 +13,13 @@ apply a Muse launch-country gate. Ranking is: Iran reachability
 evidence first, then measured speed, then tunnel latency and the
 existing Iran-friendly source/transport score.
 
-The hourly Telegram message is a short notification with an inline
-button. GitHub Actions cannot answer Telegram callback queries by
-itself; telegram_webhook/worker.js is the small deployable handler
-that reads latest_top10.json from the private repo and sends the
-10 configs when the button is pressed.
+The hourly Telegram message only reports how many configs were
+stored and attaches a persistent bottom reply-keyboard button.
+GitHub Actions cannot answer Telegram button presses by itself;
+telegram_webhook/worker.js is the small deployable handler that
+reads latest_top10.json from the private repo and sends the latest
+stored configs when the button is pressed. Pressing the button does
+not start a new scan.
 
 Secrets come only from environment variables / GitHub Secrets:
 TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID. They are never printed.
@@ -1796,43 +1798,16 @@ def select_message_configs(clean, risky=None, use_state=False):
 
 def build_telegram_message(funnel, clean, risky=None, when="",
                            warp=None, use_state=False):
-    """Hourly notification. Raw configs are delivered by the inline
-    button/webhook from latest_top10.json, not dumped hourly."""
+    """Count-only hourly notification.
+
+    Configs stay in latest_top10.json and are delivered only when
+    the persistent bottom button is pressed. Keep this message free
+    of funnel counts, timestamps, notes, and config details.
+    """
     usable = list(clean) + list(risky or [])
     sel = select_message_configs(usable, use_state=False)
     top10 = sel["top10"]
-    iran_ok = sum(1 for r in top10 if combined_iran_rank(r) <= 1)
-    speed_ok = sum(1 for r in top10
-                   if getattr(r, "speed_status", "") == "ok")
-    lines = [
-        "🔎 اسکن ساعتی کانفیگ آماده شد — %s (تهران)" % when,
-        "قیف: %d گرفته شد ← %d بعد از حذف تکراری ← %d سالم ← "
-        "%d فینالیست تست ایران/سرعت ← %d کانفیگ برتر" % (
-            funnel.get("fetched", 0), funnel.get("after_dedup", 0),
-            funnel.get("working", 0), funnel.get("finalists", 0),
-            len(top10)),
-        "از ۱۰ تای برتر: %d تا نشانه وصل‌شدن از ایران دارن و "
-        "سرعت %d تا اندازه‌گیری شده." % (iran_ok, speed_ok),
-        "",
-        "برای گرفتن کانفیگ‌ها دکمه زیر رو بزن:",
-        "«%s»" % TOP10_BUTTON_TEXT,
-        "",
-        _message_note(),
-    ]
-    if not top10:
-        lines.insert(2, "این ساعت کانفیگ سالمی پیدا نشد؛ اسکن بعدی "
-                        "دوباره تلاش می‌کند.")
-    return chr(10).join(lines) + chr(10)
-
-def _message_note():
-    return (
-        "نکته: معیار انتخاب، وصل‌شدن از ایران و سرعت اندازه‌گیری‌شده "
-        "است؛ تست Muse و کشور مجاز Muse حذف شده. 🏠🇮🇷✅ یعنی از "
-        "اینترنت خونگی ایران وصل شد، 🇮🇷✅ یعنی از سرور دیتاسنتری "
-        "داخل ایران وصل شد و ❌ یعنی از پروب‌های ایران وصل نشد. "
-        "سرعت از سرور GitHub و از داخل تونل اندازه‌گیری شده، نه از "
-        "اینترنت خونه تو؛ برای همین سرعت واقعی‌ات ممکنه فرق کنه و "
-        "وصل‌شدن از ISP تو تضمینی نیست.")
+    return "✅ اسکن انجام شد\nتعداد کانفیگ‌ها: %d\n" % len(top10)
 
 def iran_status_label(res):
     """Human/machine label combining home and datacenter probes."""
@@ -1955,10 +1930,25 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None):
 
 
 def top10_inline_keyboard():
+    """Legacy inline button kept for compatibility with old messages."""
     return {"inline_keyboard": [[{
         "text": TOP10_BUTTON_TEXT,
         "callback_data": TOP10_CALLBACK_DATA,
     }]]}
+
+
+def top10_reply_keyboard():
+    """Persistent button shown at the bottom of the Telegram chat.
+
+    Pressing it sends TOP10_BUTTON_TEXT as a normal message; the
+    webhook Worker recognizes that exact text and returns the latest
+    stored top10 without starting another scan.
+    """
+    return {
+        "keyboard": [[{"text": TOP10_BUTTON_TEXT}]],
+        "resize_keyboard": True,
+        "is_persistent": True,
+    }
 
 
 def split_message(text, limit=TELEGRAM_LIMIT):
@@ -1993,16 +1983,16 @@ def send_telegram(message, token, chat_id, opener=None,
                   reply_markup=None):
     """Send message (split if needed) via Bot API.
 
-    The inline keyboard is attached to the last chunk. Returns the
-    number of messages sent. Raises RuntimeError with a redacted
-    message on failure.
+    The persistent bottom reply keyboard is attached to the last
+    chunk by default. Returns the number of messages sent. Raises
+    RuntimeError with a redacted message on failure.
     """
     if not token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not set")
     if not chat_id:
         raise RuntimeError("TELEGRAM_CHAT_ID is not set")
     if reply_markup is None:
-        reply_markup = top10_inline_keyboard()
+        reply_markup = top10_reply_keyboard()
     url = "https://api.telegram.org/bot%s/sendMessage" % token
     open_fn = opener or urllib.request.urlopen
     chunks = split_message(message)
@@ -2271,8 +2261,9 @@ def main(argv=None):
         try:
             sent = send_telegram(
                 message, token, chat_id,
-                reply_markup=top10_inline_keyboard())
-            log("Telegram: sent %d message(s) with top10 button" % sent)
+                reply_markup=top10_reply_keyboard())
+            log("Telegram: sent %d message(s) with bottom top10 button"
+                % sent)
         except Exception as exc:
             send_error = redact(str(exc), token)
             log("Telegram: " + send_error)

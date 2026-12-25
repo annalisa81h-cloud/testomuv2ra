@@ -379,6 +379,44 @@ def _looks_like_b64(text):
     return bool(re.fullmatch(r"[A-Za-z0-9+/=_-]+", text)) and ":" not in text
 
 
+def rename_config_link(link, new_name):
+    """Return `link` with only its display name/remark changed.
+
+    URL-style links (vless/trojan/ss/hysteria2/hy2 and similar) keep
+    every byte before the fragment exactly as supplied; only the
+    fragment is replaced with the URL-encoded new name. VMess links
+    store the display name in the base64 JSON ``ps`` field, so that
+    field is updated and the JSON is re-encoded; all other VMess
+    fields and their order are preserved. A fragment is also set on
+    VMess links for clients that read the remark from there.
+
+    If a VMess payload cannot be decoded as a JSON object, fall back
+    to fragment-only renaming rather than corrupting the payload.
+    """
+    raw = str(link or "").strip()
+    name = str(new_name or "").strip()
+    if not raw or "://" not in raw or not name:
+        return raw
+    encoded_name = urllib.parse.quote(name, safe="")
+    scheme = raw.split("://", 1)[0].lower()
+    if scheme == "vmess":
+        body = raw[len("vmess://"):]
+        payload = body.split("#", 1)[0]
+        try:
+            data = json.loads(
+                _b64decode_padded(payload).decode("utf-8"))
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            data["ps"] = name
+            encoded = base64.b64encode(json.dumps(
+                data, ensure_ascii=False,
+                separators=(",", ":")).encode("utf-8")).decode("ascii")
+            return "vmess://%s#%s" % (encoded, encoded_name)
+    base = raw.split("#", 1)[0]
+    return "%s#%s" % (base, encoded_name)
+
+
 def extract_links(text):
     """Pull every supported config link out of arbitrary text."""
     links = []

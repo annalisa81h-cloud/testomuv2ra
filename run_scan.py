@@ -1545,10 +1545,70 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
 
 
 def flag(cc):
-    cc = (cc or "").upper()
+    cc = (cc or "").strip().upper()
     if len(cc) != 2 or not cc.isalpha():
         return "🏳️"
     return "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in cc)
+
+
+# Offline ISO 3166-1 alpha-2 -> Persian display names for countries
+# commonly seen as proxy exits. Unknown valid codes fall back to the
+# code itself; no network lookup is needed just to name a config.
+COUNTRY_NAMES_FA = {
+    "AD": "آندورا", "AE": "امارات", "AF": "افغانستان",
+    "AL": "آلبانی", "AM": "ارمنستان", "AO": "آنگولا",
+    "AR": "آرژانتین", "AT": "اتریش", "AU": "استرالیا",
+    "AZ": "آذربایجان", "BA": "بوسنی و هرزگوین", "BD": "بنگلادش",
+    "BE": "بلژیک", "BG": "بلغارستان", "BH": "بحرین",
+    "BO": "بولیوی", "BR": "برزیل", "BY": "بلاروس",
+    "CA": "کانادا", "CH": "سوئیس", "CL": "شیلی",
+    "CN": "چین", "CO": "کلمبیا", "CR": "کاستاریکا",
+    "CY": "قبرس", "CZ": "چک", "DE": "آلمان",
+    "DK": "دانمارک", "DO": "جمهوری دومینیکن", "DZ": "الجزایر",
+    "EC": "اکوادور", "EE": "استونی", "EG": "مصر",
+    "ES": "اسپانیا", "FI": "فنلاند", "FR": "فرانسه",
+    "GB": "بریتانیا", "GE": "گرجستان", "GH": "غنا",
+    "GR": "یونان", "GT": "گواتمالا", "HK": "هنگ‌کنگ",
+    "HN": "هندوراس", "HR": "کرواسی", "HU": "مجارستان",
+    "ID": "اندونزی", "IE": "ایرلند", "IL": "اسرائیل",
+    "IN": "هند", "IQ": "عراق", "IR": "ایران",
+    "IS": "ایسلند", "IT": "ایتالیا", "JO": "اردن",
+    "JP": "ژاپن", "KE": "کنیا", "KG": "قرقیزستان",
+    "KH": "کامبوج", "KR": "کره جنوبی", "KW": "کویت",
+    "KZ": "قزاقستان", "LB": "لبنان", "LK": "سری‌لانکا",
+    "LT": "لیتوانی", "LU": "لوکزامبورگ", "LV": "لتونی",
+    "MA": "مراکش", "MD": "مولداوی", "ME": "مونته‌نگرو",
+    "MK": "مقدونیه شمالی", "MM": "میانمار", "MN": "مغولستان",
+    "MT": "مالت", "MX": "مکزیک", "MY": "مالزی",
+    "NG": "نیجریه", "NL": "هلند", "NO": "نروژ",
+    "NP": "نپال", "NZ": "نیوزیلند", "OM": "عمان",
+    "PA": "پاناما", "PE": "پرو", "PH": "فیلیپین",
+    "PK": "پاکستان", "PL": "لهستان", "PR": "پورتوریکو",
+    "PT": "پرتغال", "PY": "پاراگوئه", "QA": "قطر",
+    "RO": "رومانی", "RS": "صربستان", "RU": "روسیه",
+    "SA": "عربستان سعودی", "SE": "سوئد", "SG": "سنگاپور",
+    "SI": "اسلوونی", "SK": "اسلواکی", "TH": "تایلند",
+    "TJ": "تاجیکستان", "TM": "ترکمنستان", "TN": "تونس",
+    "TR": "ترکیه", "TW": "تایوان", "UA": "اوکراین",
+    "US": "آمریکا", "UY": "اروگوئه", "UZ": "ازبکستان",
+    "VE": "ونزوئلا", "VN": "ویتنام", "ZA": "آفریقای جنوبی",
+}
+
+
+def country_display(cc, rank):
+    """Return (code, Persian name, flag, unique display name).
+
+    `cc` is the measured exit-IP country stored on Result.country.
+    The rank is always included so several configs from one country
+    remain distinct after import into a client.
+    """
+    code = (cc or "").strip().upper()
+    if len(code) != 2 or not code.isalpha():
+        code = ""
+    country_name = COUNTRY_NAMES_FA.get(code, code or "کشور نامشخص")
+    country_flag = flag(code)
+    display_name = "%s %s %d" % (country_flag, country_name, int(rank))
+    return code, country_name, country_flag, display_name
 
 
 def config_name(res):
@@ -1796,14 +1856,27 @@ def build_latest_top10_payload(top10, generated_at=None, funnel=None):
             datetime.timezone.utc).isoformat(timespec="seconds")
     items = []
     for rank, res in enumerate(list(top10)[:TOP_N], 1):
+        # Result.country is measured from the tunnel exit IP. There
+        # is no separate server-IP country field in the current
+        # pipeline, so unknown exit country stays honestly unknown.
+        country_code, country_name, country_flag, display_name = \
+            country_display(res.country, rank)
         items.append({
             "rank": rank,
-            "name": config_name(res),
-            "config": res.config.raw,
+            "name": display_name,
+            "display_name": display_name,
+            "original_name": config_name(res),
+            "config": core.rename_config_link(
+                res.config.raw, display_name),
             "protocol": res.config.protocol,
             "host": res.config.host,
             "port": res.config.port,
-            "exit_country": res.country or "",
+            "exit_ip": res.exit_ip or "",
+            "exit_country": country_code,
+            "country_code": country_code,
+            "country_name_fa": country_name,
+            "country_flag": country_flag,
+            "country_source": "exit_ip" if country_code else "unknown",
             "iran_status": iran_status_label(res),
             "iran_home_ok": int(getattr(res, "gp_ok", 0) or 0),
             "iran_home_tested": int(getattr(res, "gp_tested", 0) or 0),

@@ -1,24 +1,24 @@
-۱۰ کانفیگ برتر — 2026-12-25T21:38:20+00:00
+۱۰ کانفیگ برتر — 2026-12-25T23:52:14+00:00
 معیار: وصل‌شدن از ایران، بعد سرعت اندازه‌گیری‌شده
+⚠️ هیچ کانفیگ کاملاً تأییدشده‌ای پیدا نشد؛ این‌ها گزینه‌های جایگزین با وضعیت نامشخص‌اند.
 
-
-1. 🇺🇸 آمریکا 1 — iran_datacenter_ok — 1127ms — 39.63 Mbps
-vless://1b4b11d5-4c2d-4533-9a55-636757cdee94@195.211.98.43:443?security=reality&encryption=none&pbk=xPnpkXu5qfwIArlHKvJsqKJnGdGbJK1tT2GzWMyLohA&host=%2F%3FTELEGRAM---MARAMBASHI---MARAMBASHI---MARAMBASHI---MARAMBASHI&headerType=none&fp=firefox&type=tcp&flow=xtls-rprx-vision&sni=www.cloudflare.com&sid=9c56fddf237e8eaf#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%201
-2. 🇺🇸 آمریکا 2 — iran_datacenter_ok — 95ms — 36.37 Mbps
-vless://1f8cf47a-b66a-4916-979f-26edfcf44eea@185.95.231.156:443/?type=tcp&encryption=none&flow=xtls-rprx-vision&sni=www.apple.com&alpn=h3&fp=chrome&security=reality&pbk=8eXftARun6KH38UZhuqIfPR1VF2DLS9RMBZEnF5k6To&sid=a3a578ab#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%202
-3. 🇺🇸 آمریکا 3 — iran_datacenter_ok — 306ms — 26.99 Mbps
-vmess://eyJhZGQiOiIxMDQuMTYuMC4xIiwiYWlkIjoiMCIsImFscG4iOiJodHRwLzEuMSIsImVkIjoyMDQ4LCJlaCI6IlNlYy1XZWJTb2NrZXQtUHJvdG9jb2wiLCJmcCI6IiIsImhvc3QiOiJ2bWVzcy5sYnc2NjYuZHBkbnMub3JnIiwiaWQiOiIwY2Y2ZDk3MC0zZjFkLTRhYWUtYTk4OS05MmE4Zjc2YWUzZGIiLCJuYW1lIjoiVVMg8J+HuvCfh7ggfCBAUmF5ZGlrYWx4IHwgMTI1Q0FDIiwibmV0Ijoid3MiLCJwYXRoIjoiL3dzIiwicG9ydCI6NDQzLCJwcyI6IvCfh7rwn4e4INii2YXYsduM2qnYpyAzIiwic2N5IjoiYXV0byIsInNuaSI6InZtZXNzLmxidzY2Ni5kcGRucy5vcmciLCJ0bHMiOiJ0bHMiLCJ0eXBlIjoibm9uZSIsInYiOiIyIn0=#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%203
-4. 🇺🇸 آمریکا 4 — iran_datacenter_ok — 233ms — 26.06 Mbps
-vless://9e447387-9824-4e06-8ae9-f4d8c8bd9fe7@16.8.9.3:443?security=reality&sni=addons.mozilla.org&fp=firefox&pbk=nYxRHXyZIZaZrKJvXPLGgN1tk2Xdjq7C9mFHMAIUTXQ&sid=0b65f810089fdb11&type=tcp&flow=xtls-rprx-vision&packetEncoding=xudp&encryption=none#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%204
-5. 🇩🇪 آلمان 5 — iran_datacenter_ok — 1366ms — 13.26 Mbps
-vless://891f0db1-7a8c-40b5-9c47-39f540e12c64@82.41.162.189:443?encryption=none&security=reality&sni=b555a3t.de17.dunmore.icu&fp=firefox&pbk=IVZ-JmJkXnYqO7wRyaQC-fia2pP0Y9gwVbcuuEc7tnA&sid=d27691e9594ce748&type=tcp&headerType=none#%F0%9F%87%A9%F0%9F%87%AA%20%D8%A2%D9%84%D9%85%D8%A7%D9%86%205
-6. 🇩🇪 آلمان 6 — iran_datacenter_ok — 1526ms — 12.13 Mbps
-vmess://eyJ2IjoiMiIsInBzIjoi8J+HqfCfh6og2KLZhNmF2KfZhiA2IiwiYWRkIjoiNjQuMjA0LjE0Ny4yNTEiLCJwb3J0IjoxMjcwLCJhaWQiOjAsInNjeSI6ImF1dG8iLCJuZXQiOiJ0Y3AiLCJ0eXBlIjoibm9uZSIsInRscyI6InRscyIsImlkIjoiNWMwNDBmMWQtNDVkYi00M2JkLThkNDYtZTQ5NTBlNDMzNzM1Iiwic2tpcC1jZXJ0LXZlcmlmeSI6dHJ1ZSwic25pIjoieG1maGxweS5jb20ifQ==#%F0%9F%87%A9%F0%9F%87%AA%20%D8%A2%D9%84%D9%85%D8%A7%D9%86%206
-7. 🇩🇪 آلمان 7 — iran_datacenter_ok — 1949ms — 11.50 Mbps
-vless://e3861ee2-1512-496c-bd5f-c49ca2608776@91.98.98.152:443?encryption=none&type=tcp&security=reality&headerType=none&host=%2F%3F--GHOFLSHCAN--GHOFLSHCAN--GHOFLSHCAN--GHOFLSHCAN--&sni=www.asus.com&fp=firefox&insecure=1&allowInsecure=1&pbk=GWAB1Wid-gJl3-jfLmi_2Ab4qv_2pPEJZlnK2hNQczk&sid=158e0d07275f5969&flow=xtls-rprx-vision#%F0%9F%87%A9%F0%9F%87%AA%20%D8%A2%D9%84%D9%85%D8%A7%D9%86%207
-8. 🇪🇪 استونی 8 — iran_datacenter_ok — 1565ms — 10.79 Mbps
-vless://2fdf0aa3-2133-471b-a20e-c1abcf3fee74@652d3et.ee5.h1clayd.shop:443?encryption=none&flow=xtls-rprx-vision&type=raw&headerType=none&security=reality&fp=firefox&pbk=O8AF53e8IMV5TKnIzohgInkW5CD0bRCQnyXhmZUiJyk&sni=652d3et.ee5.h1clayd.shop&sid=4d74686c4207cc92#%F0%9F%87%AA%F0%9F%87%AA%20%D8%A7%D8%B3%D8%AA%D9%88%D9%86%DB%8C%208
-9. 🇩🇪 آلمان 9 — iran_datacenter_ok — 2061ms — 10.75 Mbps
-vless://13474ac7-e5c5-4c73-bc5f-c0a4f0eb625c@95.215.32.118:443?security=reality&encryption=none&pbk=5PTtBwaI2u4xgjE3ezfxrBS8sGa8cE4Jvts-jkR1aAE&host=%2F%3FTELEGRAM---MARAMBASHI---MARAMBASHI---MARAMBASHI---MARAMBASHI&headerType=none&fp=chrome&spx=%2F&type=tcp&flow=xtls-rprx-vision&sni=www.apple.com&sid=4403086f#%F0%9F%87%A9%F0%9F%87%AA%20%D8%A2%D9%84%D9%85%D8%A7%D9%86%209
-10. 🇱🇹 لیتوانی 10 — iran_datacenter_ok — 1432ms — 10.66 Mbps
-vless://7914b0c4-dbef-437c-8034-13f45ea204ea@84.32.215.100:443?flow=xtls-rprx-vision&security=reality&sni=ltnew.aether-runet.top&fp=firefox&pbk=vrcsm8L_tY7sNbnCEdLCEjOthh_w9bdWS3wFPgsIomk&sid=4fa44664f6a566d3#%F0%9F%87%B1%F0%9F%87%B9%20%D9%84%DB%8C%D8%AA%D9%88%D8%A7%D9%86%DB%8C%2010
+1. 🇺🇸 آمریکا 1 — unknown — 1042ms — 61.53 Mbps
+vless://48ff2b70-e180-582f-8866-d9a2edeed5f5@15.204.97.219:23576?security=reality&encryption=none&pbk=1y5h2FGWKXTJ9xLPCqPo6Mw7RxoZzh6fGkEQKNxpZ3s&host=%2F%3F&headerType=none&fp=random&type=tcp&flow=xtls-rprx-vision&sni=fuck.rkn#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%201
+2. 🇺🇸 آمریکا 2 — unknown — 1047ms — 60.86 Mbps
+vless://48ff2b70-e180-582f-8866-d9a2edeed5f5@15.204.97.216:23576?security=reality&encryption=none&pbk=1y5h2FGWKXTJ9xLPCqPo6Mw7RxoZzh6fGkEQKNxpZ3s&headerType=none&fp=chrome&type=tcp&flow=xtls-rprx-vision&sni=fuck.rkn&sid=01#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%202
+3. 🇺🇸 آمریکا 3 — unknown — 1103ms — 51.32 Mbps
+vless://9015c509-fcfe-46b9-b417-cebac4a0273b@aws36-dec3.ir-learn.com:443?path=%2FCpanel%2FApi%2FLogs%2Fkey%3Dai6vmhp33s654tgkqkt6iswsb1v3p4my2ootmzy8tpuo7wuxc5j18t30a5aldjud&security=tls&alpn=http%2F1.1&encryption=none&insecure=0&fp=chrome&type=ws&allowInsecure=0&sni=aws36-dec3.ir-learn.com#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%203
+4. 🇺🇸 آمریکا 4 — unknown — 1171ms — 39.66 Mbps
+vless://6b2f9383-6c96-4eef-af83-76cdc2f7402e@c.anzgopronet.com:443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=anzgopronet.com&fp=firefox&pbk=0AVsyS7udTbxKRdSyQ2rtFC63icDQOVWq8FvAhhU-WY&sid=58fbcddfaae3ade9&fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22length%22%3A%2210-20%22%2C%22packets%22%3A%22tlshello%22%2C%22interval%22%3A%2210-20%22%7D%7D%5D%7D#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%204
+5. 🇺🇸 آمریکا 5 — unknown — 1102ms — 38.36 Mbps
+vless://1fc77a9a-def5-4dd1-8700-d588f630190a@140.174.60.5:443?security=reality&pbk=yDDYTYtkbUzQX8ednwVfTzTr82b4ZyAumHxXO9rHRRI&sid=203a26ad1f416a64&fp=chrome&sni=www.cloudflare.com&type=tcp&headerType=none&host=www.cloudflare.com&path=/#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%205
+6. 🇺🇸 آمریکا 6 — unknown — 105ms — 31.45 Mbps
+vless://327b1113-049e-4256-8d72-8815643dbb65@148.135.86.162:10000?encryption=none&flow=xtls-rprx-vision&type=raw&security=reality&sni=addons.mozilla.org&fp=chrome&pbk=DCbnS4mIPc1W2-wI0MGHhykwzf2nVuZvBadErSE6MxU&sid=a1b2c3d4&headertype=none#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%206
+7. 🇺🇸 آمریکا 7 — unknown — 5144ms — 28.21 Mbps
+ss://YWVzLTEyOC1nY206c2hhZG93c29ja3M=@173.244.56.6:443#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%207
+8. 🇺🇸 آمریکا 8 — unknown — 1195ms — 21.47 Mbps
+vless://1b4b11d5-4c2d-4533-9a55-636757cdee94@195.211.98.43:443?security=reality&encryption=none&pbk=xPnpkXu5qfwIArlHKvJsqKJnGdGbJK1tT2GzWMyLohA&host=%2F%3FTELEGRAM---MARAMBASHI---MARAMBASHI---MARAMBASHI---MARAMBASHI&headerType=none&fp=firefox&type=tcp&flow=xtls-rprx-vision&sni=www.cloudflare.com&sid=9c56fddf237e8eaf#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%208
+9. 🇺🇸 آمریکا 9 — unknown — 1272ms — 19.90 Mbps
+vless://48b0e993-c3a4-4f7e-a771-36c64095fb0e@154.40.137.87:443?&security=reality&flow=xtls-rprx-vision&pbk=6f45-R8BVMbqU6BUjTTw-edUuD-Ec3IFVu9jlL-f-ng&sid=93923204863bd5bd&fp=chrome&sni=www.apple.com&type=tcp&headerType=none&path=%2F#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%209
+10. 🇺🇸 آمریکا 10 — unknown — 1180ms — 19.85 Mbps
+vmess://eyJhZGQiOiI1MC4zLjM5LjE1IiwiYWlkIjoiMCIsImhvc3QiOiIiLCJpZCI6IjVjMDQwZjFkLTQ1ZGItNDNiZC04ZDQ2LWU0OTUwZTQzMzczNSIsIm5ldCI6InRjcCIsInBhdGgiOiIiLCJwb3J0IjoiMTEzNzEiLCJwcyI6IvCfh7rwn4e4INii2YXYsduM2qnYpyAxMCIsInNjeSI6ImF1dG8iLCJzbmkiOiJ4bWZobHB5LmNvbSIsInRscyI6InRscyIsInR5cGUiOiJub25lIiwidiI6IjIifQ==#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%2010

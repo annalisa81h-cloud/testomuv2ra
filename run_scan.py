@@ -64,11 +64,18 @@ STAGE1_TUNNEL_TIMEOUT = 8
 STAGE3_TUNNEL_TIMEOUT = 10
 STAGE1_CAP = 3000       # prioritised TCP survivors tunnel-tested
 STAGE1_DEADLINE_SECONDS = 9 * 60
-FINALIST_CAP = 60       # speed-tested finalists (Iran probes stay capped)
+FINALIST_CAP = 60       # legacy first-batch size / compatibility
+QUALIFICATION_POOL_CAP = 240  # working candidates considered in batches
+QUALIFICATION_BATCH_SIZE = 30  # speed-test batch size
+QUALIFICATION_TARGET = 10
+QUALIFICATION_RESERVE_SECONDS = 5 * 60
 SOURCE_STAGE1_MIN = 40  # reserved tunnel slots per source, if alive
 SPEED_WORKERS = 10
 SPEED_TIMEOUT = 12
 SPEED_MAX_BYTES = 1024 * 1024
+SPEED_RETRY_MAX_BYTES = 256 * 1024
+SPEED_RETRY_TIMEOUT = 8
+SPEED_RETRY_CAP = 60
 SPEED_DEADLINE_SECONDS = 180
 DEADLINE_SECONDS = 14 * 60
 TOP_N = 10
@@ -81,12 +88,15 @@ IRAN_STAGE1_RESERVE = 2000
 TOP_MAX_PER_ASN = 2     # diversity cap in the Telegram top list
 SLOW_MS = 800           # >800ms = slow: sinks below fast risky
 TELEGRAM_LIMIT = 4096
-# Iran reachability via check-host.net Iranian nodes. Kept small
-# and polite: at most 30 host:port checks per run, <=5 at a time,
-# spaced creations, hard 90s stage deadline, stop on HTTP 429.
-IRAN_CHECK_MAX = 30
+# Iran reachability via check-host.net Iranian nodes. Kept bounded
+# and polite: batches of 15, at most 60 host:port checks per hourly
+# run, <=5 at a time, spaced creations, stop on HTTP 429. Batching
+# stops as soon as 10 configs qualify, so the cap is a ceiling, not
+# the normal spend.
+IRAN_CHECK_MAX = 60
+IRAN_CHECK_BATCH_SIZE = 15
 IRAN_CHECK_WORKERS = 5
-IRAN_CHECK_DEADLINE_SECONDS = 90
+IRAN_CHECK_DEADLINE_SECONDS = 75
 IRAN_CHECK_POLL_TIMEOUT = 20    # per check, create + polling
 IRAN_CHECK_POLL_INTERVAL = 2
 IRAN_CHECK_CREATE_DELAY = 0.4   # seconds between check creations
@@ -99,8 +109,10 @@ IRAN_CHECK_FALLBACK_NODES = (
 UDP_PROTOCOLS = ("hysteria2", "tuic", "wireguard")
 # Iran eyeball/home-network probes via Globalping (no auth needed;
 # 250 tests/hour/IP unauthenticated, one test = one probe). Budget:
-# top 15 candidates x 3 probes = 45 tests/run, 1 run/hour.
-GLOBALPING_MAX = 15
+# at most 60 candidates x 3 probes = 180 tests in an hourly run,
+# in batches of 15 and stopping once 10 qualify or on HTTP 429.
+GLOBALPING_MAX = 60
+GLOBALPING_BATCH_SIZE = 15
 GLOBALPING_PROBES = 3
 GLOBALPING_WORKERS = 5
 GLOBALPING_DEADLINE_SECONDS = 75
@@ -1206,21 +1218,27 @@ def annotate_iran_reachability(clean, risky=None, opener=None,
                                workers=IRAN_CHECK_WORKERS,
                                create_delay=IRAN_CHECK_CREATE_DELAY,
                                poll_timeout=IRAN_CHECK_POLL_TIMEOUT,
-                               poll_interval=IRAN_CHECK_POLL_INTERVAL):
-    """Run the Iran stage over the top candidates and stamp
-    iran_ok/iran_tested on every usable result sharing the tested
-    host:port. Failures stay unknown. Returns a stats dict."""
+                               poll_interval=IRAN_CHECK_POLL_INTERVAL,
+                               candidates=None, reset=True):
+    """Run the Iran stage and stamp iran_ok/iran_tested on every
+    usable result sharing the tested host:port. Failures stay
+    unknown. `candidates` lets the batched qualifier choose the
+    exact next batch; `reset=False` preserves earlier batches."""
     log_fn = log_fn or log
     clock = clock or time.time
     sleep_fn = sleep_fn or time.sleep
     usable = list(clean) + list(risky or [])
-    for res in usable:
-        res.iran_ok = 0
-        res.iran_tested = 0
+    if reset:
+        for res in usable:
+            res.iran_ok = 0
+            res.iran_tested = 0
     stats = {"checked": 0, "reachable": 0, "unreachable": 0,
              "unknown": 0, "nodes": 0, "rate_limited": False}
-    candidates = select_iran_check_candidates(clean, risky,
-                                              limit=max_checks)
+    if candidates is None:
+        candidates = select_iran_check_candidates(clean, risky,
+                                                  limit=max_checks)
+    else:
+        candidates = list(candidates)[:max_checks]
     if not candidates:
         return stats
     deadline = clock() + deadline_seconds
@@ -1477,21 +1495,26 @@ def annotate_globalping_reachability(
         max_checks=GLOBALPING_MAX, workers=GLOBALPING_WORKERS,
         probes=GLOBALPING_PROBES,
         poll_timeout=GLOBALPING_POLL_TIMEOUT,
-        poll_interval=GLOBALPING_POLL_INTERVAL):
-    """Eyeball stage over the top candidates; stamps gp_ok/
-    gp_tested on every usable result sharing the tested host:port.
-    Failures stay unknown. Returns a stats dict."""
+        poll_interval=GLOBALPING_POLL_INTERVAL,
+        candidates=None, reset=True):
+    """Eyeball stage; stamps gp_ok/gp_tested on every usable result
+    sharing the tested host:port. Failures stay unknown.
+    `candidates`/`reset=False` support batched qualification."""
     log_fn = log_fn or log
     clock = clock or time.time
     sleep_fn = sleep_fn or time.sleep
     usable = list(clean) + list(risky or [])
-    for res in usable:
-        res.gp_ok = 0
-        res.gp_tested = 0
+    if reset:
+        for res in usable:
+            res.gp_ok = 0
+            res.gp_tested = 0
     stats = {"checked": 0, "reachable": 0, "unreachable": 0,
              "unknown": 0, "rate_limited": False}
-    candidates = select_iran_check_candidates(clean, risky,
-                                              limit=max_checks)
+    if candidates is None:
+        candidates = select_iran_check_candidates(clean, risky,
+                                                  limit=max_checks)
+    else:
+        candidates = list(candidates)[:max_checks]
     if not candidates:
         return stats
     deadline = clock() + deadline_seconds
@@ -1694,6 +1717,257 @@ def select_strict_top(items, limit=TOP_N):
                 and getattr(r, "speed_status", "unknown") != "failed"]
     shown, _hidden = select_top(less_bad or pool, limit=limit)
     return shown, max(0, len(items) - len(shown)), "fallback_unknown", 0
+
+
+def host_port_key(res):
+    return (res.config.host.lower(), res.config.port)
+
+
+def _qualified_distinct_count(items):
+    seen = set()
+    count = 0
+    for res in items:
+        if not is_strictly_qualified(res):
+            continue
+        key = res.exit_ip or id(res)
+        if key not in seen:
+            seen.add(key)
+            count += 1
+    return count
+
+
+def _apply_iran_evidence(pool, cache):
+    for res in pool:
+        values = cache.get(host_port_key(res))
+        if values:
+            (res.iran_ok, res.iran_tested,
+             res.gp_ok, res.gp_tested) = values
+
+
+def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
+                        gp_budget, limit):
+    """Next speed-ok TCP batch, source-round-robin, unique host:port."""
+    candidates = []
+    seen = set()
+    ordered = sorted(
+        [r for r in pool
+         if getattr(r, "speed_status", "") == "ok"
+         and getattr(r, "speed_mbps", -1) > 0
+         and r.config.protocol not in UDP_PROTOCOLS
+         and not has_positive_iran_evidence(r)],
+        key=lambda r: (-(r.speed_mbps or 0), -candidate_score(r),
+                       r.latency_ms if r.latency_ms >= 0 else 1e9))
+    for res in ordered:
+        key = host_port_key(res)
+        if key in seen:
+            continue
+        needs_dc = dc_budget > 0 and key not in dc_tested
+        needs_gp = gp_budget > 0 and key not in gp_tested
+        if needs_dc or needs_gp:
+            seen.add(key)
+            candidates.append(res)
+    return _round_robin_by_source(candidates, limit)
+
+
+def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
+                       target=QUALIFICATION_TARGET,
+                       pool_cap=QUALIFICATION_POOL_CAP,
+                       batch_size=QUALIFICATION_BATCH_SIZE,
+                       iran_max=IRAN_CHECK_MAX,
+                       globalping_max=GLOBALPING_MAX,
+                       probe_batch_size=IRAN_CHECK_BATCH_SIZE,
+                       retry_cap=SPEED_RETRY_CAP,
+                       deadline=None, clock=None, log_fn=None):
+    """Iteratively qualify configs until `target` or budgets end.
+
+    Speed is measured first in source-representative batches. Only
+    speed-ok configs spend Iran-probe budget, in batches of
+    `probe_batch_size`, alternating to the next speed batch when
+    the current speed-ok pool has been probed. Evidence is reused
+    by host:port. External probe caps are hard ceilings and a
+    rate-limit response disables that probe type for the run.
+    """
+    clock = clock or time.time
+    log_fn = log_fn or log
+    pool = select_finalists(list(usable), cap=pool_cap)
+    for res in pool:
+        res.iran_ok = getattr(res, "iran_ok", 0) or 0
+        res.iran_tested = getattr(res, "iran_tested", 0) or 0
+        res.gp_ok = getattr(res, "gp_ok", 0) or 0
+        res.gp_tested = getattr(res, "gp_tested", 0) or 0
+        if not getattr(res, "speed_status", ""):
+            res.speed_status = "unknown"
+    cache = {}
+    dc_tested, gp_tested = set(), set()
+    for res in pool:
+        if res.iran_tested or res.gp_tested:
+            cache[host_port_key(res)] = (
+                res.iran_ok, res.iran_tested, res.gp_ok, res.gp_tested)
+            if res.iran_tested:
+                dc_tested.add(host_port_key(res))
+            if res.gp_tested:
+                gp_tested.add(host_port_key(res))
+    _apply_iran_evidence(pool, cache)
+
+    stats = {
+        "pool": len(pool), "target": target, "qualified": 0,
+        "batches": 0, "speed_batches": 0, "probe_batches": 0,
+        "speed_tested": 0, "speed_ok": 0, "speed_failed": 0,
+        "speed_retried": 0, "speed_retry_ok": 0,
+        "iran_checked": 0, "iran_reachable": 0,
+        "iran_unreachable": 0, "iran_unknown": 0,
+        "iran_nodes": 0, "iran_rate_limited": False,
+        "gp_checked": 0, "gp_reachable": 0,
+        "gp_unreachable": 0, "gp_unknown": 0,
+        "gp_rate_limited": False,
+        "exclusion_reasons": {},
+    }
+    dc_spent = gp_spent = retries = speed_index = 0
+
+    def time_left():
+        return deadline is None or clock() < deadline
+
+    def refresh_qualified():
+        _apply_iran_evidence(pool, cache)
+        stats["qualified"] = _qualified_distinct_count(pool)
+        return stats["qualified"]
+
+    refresh_qualified()
+    while stats["qualified"] < target and time_left():
+        dc_budget = 0 if stats["iran_rate_limited"] else max(
+            0, iran_max - dc_spent)
+        gp_budget = 0 if stats["gp_rate_limited"] else max(
+            0, globalping_max - gp_spent)
+        batch = _select_probe_batch(
+            pool, dc_tested, gp_tested, dc_budget, gp_budget,
+            probe_batch_size)
+        if batch:
+            stats["batches"] += 1
+            stats["probe_batches"] += 1
+            if dc_budget:
+                dc_batch = [r for r in batch
+                            if host_port_key(r) not in dc_tested]
+                dc_batch = dc_batch[:dc_budget]
+                if dc_batch and time_left():
+                    result = iran_fn(dc_batch) or {}
+                    dc_spent += len(dc_batch)
+                    dc_tested.update(host_port_key(r) for r in dc_batch)
+                    for key in ("checked", "reachable", "unreachable",
+                                "unknown"):
+                        stats["iran_" + key] += int(result.get(key, 0))
+                    stats["iran_nodes"] = max(
+                        stats["iran_nodes"], int(result.get("nodes", 0)))
+                    stats["iran_rate_limited"] = bool(
+                        stats["iran_rate_limited"]
+                        or result.get("rate_limited"))
+                    for res in dc_batch:
+                        old = cache.get(host_port_key(res), (0, 0, 0, 0))
+                        cache[host_port_key(res)] = (
+                            res.iran_ok, res.iran_tested, old[2], old[3])
+                    refresh_qualified()
+            if stats["qualified"] >= target or not time_left():
+                break
+            gp_budget = 0 if stats["gp_rate_limited"] else max(
+                0, globalping_max - gp_spent)
+            if gp_budget:
+                gp_batch = [
+                    r for r in batch
+                    if host_port_key(r) not in gp_tested
+                    and not has_positive_iran_evidence(r)][:gp_budget]
+                if gp_batch and time_left():
+                    result = globalping_fn(gp_batch) or {}
+                    gp_spent += len(gp_batch)
+                    gp_tested.update(host_port_key(r) for r in gp_batch)
+                    for key in ("checked", "reachable", "unreachable",
+                                "unknown"):
+                        stats["gp_" + key] += int(result.get(key, 0))
+                    stats["gp_rate_limited"] = bool(
+                        stats["gp_rate_limited"]
+                        or result.get("rate_limited"))
+                    for res in gp_batch:
+                        old = cache.get(host_port_key(res), (0, 0, 0, 0))
+                        cache[host_port_key(res)] = (
+                            old[0], old[1], res.gp_ok, res.gp_tested)
+                    refresh_qualified()
+            log_fn(
+                "Qualification probe batch %d: qualified=%d/%d "
+                "iran_checked=%d gp_checked=%d"
+                % (stats["probe_batches"], stats["qualified"], target,
+                   stats["iran_checked"], stats["gp_checked"]))
+            continue
+
+        if speed_index >= len(pool):
+            break
+        # Skip configs whose speed is already known from a prior
+        # stage/test; they were considered for probing above.
+        while (speed_index < len(pool)
+               and getattr(pool[speed_index], "speed_status", "")
+               in ("ok", "failed")):
+            speed_index += 1
+        if speed_index >= len(pool):
+            break
+        batch = pool[speed_index:speed_index + batch_size]
+        speed_index += len(batch)
+        stats["batches"] += 1
+        stats["speed_batches"] += 1
+        speed_fn(batch, retry=False)
+        for res in batch:
+            if getattr(res, "speed_status", "unknown") == "unknown":
+                res.speed_status = "failed"
+        # One smaller retry for the most promising failures. This
+        # rescues transient timeouts without retesting everything.
+        failed = sorted(
+            [r for r in batch if r.speed_status != "ok"],
+            key=lambda r: (r.latency_ms if r.latency_ms >= 0 else 1e9,
+                           -candidate_score(r)))
+        retry_batch = failed[:max(0, retry_cap - retries)]
+        if retry_batch and time_left():
+            retries += len(retry_batch)
+            stats["speed_retried"] += len(retry_batch)
+            speed_fn(retry_batch, retry=True)
+            stats["speed_retry_ok"] += sum(
+                1 for r in retry_batch if r.speed_status == "ok")
+        refresh_qualified()
+        log_fn(
+            "Qualification speed batch %d: tested=%d speed_ok=%d "
+            "qualified=%d/%d"
+            % (stats["speed_batches"], speed_index,
+               sum(1 for r in pool if r.speed_status == "ok"),
+               stats["qualified"], target))
+
+    refresh_qualified()
+    tested = [r for r in pool
+              if getattr(r, "speed_status", "") in ("ok", "failed")
+              or r.iran_tested or r.gp_tested]
+    stats["speed_tested"] = sum(
+        1 for r in pool if r.speed_status in ("ok", "failed"))
+    stats["speed_ok"] = sum(1 for r in pool if r.speed_status == "ok")
+    stats["speed_failed"] = sum(
+        1 for r in pool if r.speed_status == "failed")
+    reasons = {}
+    for res in pool:
+        if is_strictly_qualified(res):
+            reason = "qualified"
+        elif res.speed_status == "failed":
+            reason = "speed_failed"
+        elif res.speed_status != "ok":
+            reason = "not_speed_tested_budget"
+        elif res.config.protocol in UDP_PROTOCOLS:
+            reason = "udp_no_tcp_iran_probe"
+        elif iran_status(res) == "fail" or globalping_status(res) == "fail":
+            reason = "iran_unreachable"
+        else:
+            reason = "iran_unknown"
+        reasons[reason] = reasons.get(reason, 0) + 1
+    stats["exclusion_reasons"] = reasons
+    log_fn(
+        "Qualification done: qualified=%d/%d batches=%d "
+        "speed_ok=%d speed_failed=%d iran_checked=%d "
+        "gp_checked=%d reasons=%s"
+        % (stats["qualified"], target, stats["batches"],
+           stats["speed_ok"], stats["speed_failed"],
+           stats["iran_checked"], stats["gp_checked"], reasons))
+    return tested, stats
 
 
 def flag(cc):
@@ -2297,8 +2571,10 @@ def main(argv=None):
             return cfg, (True, 500.0)
         return cfg, core.tcp_check(cfg.host, cfg.port, TCP_TIMEOUT)
 
-    tcp = parallel(configs, tcp_probe, TCP_CONCURRENCY,
-                   min(deadline, started + TCP_DEADLINE_SECONDS))
+    tcp = parallel(
+        configs, tcp_probe, TCP_CONCURRENCY,
+        min(deadline - QUALIFICATION_RESERVE_SECONDS,
+            started + TCP_DEADLINE_SECONDS))
     results = {}
     alive = []
     for cfg, (ok, latency) in tcp:
@@ -2318,10 +2594,11 @@ def main(argv=None):
 
     # Stage 1b: one lightweight tunnel request per selected survivor.
     tester1 = core.TunnelTester(args.core, timeout=STAGE1_TUNNEL_TIMEOUT)
-    stage1 = parallel(selected,
-                      lambda r: tester1.test_stage1(r.config),
-                      TUNNEL_WORKERS,
-                      min(deadline, started + STAGE1_DEADLINE_SECONDS))
+    stage1 = parallel(
+        selected, lambda r: tester1.test_stage1(r.config),
+        TUNNEL_WORKERS,
+        min(deadline - QUALIFICATION_RESERVE_SECONDS,
+            started + STAGE1_DEADLINE_SECONDS))
     tester1.kill_all()
     for res in stage1:
         res.tcp_ok = True
@@ -2333,97 +2610,113 @@ def main(argv=None):
     log("Stage 1: %d working, %d unique exit IPs"
         % (len(working), len(deduped)))
 
-    # Finalists: working tunnels only. No Muse endpoint test and
-    # no Muse launch-country gate. Exit country/hosting metadata is
-    # retained for display/debugging but does not select or rank.
+    # Batched qualification: speed-test working candidates in
+    # source-representative batches, spend Iran-probe budget only
+    # on speed-ok configs, and keep going until 10 qualify or the
+    # pool/time/probe budgets are exhausted. This avoids the old
+    # failure mode where 60 finalists were chosen up front but only
+    # 30+15 could receive Iran evidence and the rest were excluded
+    # as unknown.
     usable = sort_usable(deduped)
-    # 60 speed-tested finalists, round-robined by source. Iran
-    # probing remains separately capped (30 datacenter / 15 home)
-    # to stay polite; UDP finalists are speed-tested but cannot
-    # strictly qualify without positive Iran evidence.
-    finalists = select_finalists(usable, cap=FINALIST_CAP)
     funnel["usable"] = len(usable)
-    funnel["finalists"] = len(finalists)
-    log("Finalists: %d working configs selected for Iran probes + "
-        "speed test (no Muse test, no country gate)" % len(finalists))
+    speed_tester = core.TunnelTester(args.core, timeout=SPEED_TIMEOUT)
+    iran_nodes = None
 
-    # Iran reachability from datacenter nodes, then home-network
-    # probes. Both are bounded and failure means unknown, not a
-    # fabricated pass/fail.
-    iran_stats = {"checked": 0, "reachable": 0, "unreachable": 0,
-                  "unknown": 0, "nodes": 0, "rate_limited": False}
-    remaining = deadline - time.time()
-    if finalists and remaining > 5:
-        iran_stats = annotate_iran_reachability(
-            finalists,
-            deadline_seconds=min(IRAN_CHECK_DEADLINE_SECONDS,
-                                 remaining))
-    funnel["iran_checked"] = iran_stats["checked"]
-    funnel["iran_reachable"] = iran_stats["reachable"]
-    funnel["iran_unreachable"] = iran_stats["unreachable"]
-    funnel["iran_unknown"] = iran_stats["unknown"]
-    funnel["iran_nodes"] = iran_stats["nodes"]
-
-    gp_stats = {"checked": 0, "reachable": 0, "unreachable": 0,
-                "unknown": 0, "rate_limited": False}
-    remaining = deadline - time.time()
-    if finalists and remaining > 5:
-        gp_stats = annotate_globalping_reachability(
-            finalists,
-            deadline_seconds=min(GLOBALPING_DEADLINE_SECONDS,
-                                 remaining))
-    funnel["gp_checked"] = gp_stats["checked"]
-    funnel["gp_reachable"] = gp_stats["reachable"]
-    funnel["gp_unreachable"] = gp_stats["unreachable"]
-    funnel["gp_unknown"] = gp_stats["unknown"]
-
-    # Copy Iran evidence from finalists to any same host:port result
-    # in the full working list, then measure speed for finalists.
-    evidence = {}
-    for res in finalists:
-        evidence[(res.config.host.lower(), res.config.port)] = (
-            getattr(res, "iran_ok", 0), getattr(res, "iran_tested", 0),
-            getattr(res, "gp_ok", 0), getattr(res, "gp_tested", 0))
-    for res in usable:
-        values = evidence.get((res.config.host.lower(), res.config.port))
-        if values:
-            (res.iran_ok, res.iran_tested,
-             res.gp_ok, res.gp_tested) = values
-        else:
-            res.iran_ok = getattr(res, "iran_ok", 0)
-            res.iran_tested = getattr(res, "iran_tested", 0)
-            res.gp_ok = getattr(res, "gp_ok", 0)
-            res.gp_tested = getattr(res, "gp_tested", 0)
-
-    speed_stats = {"tested": 0, "ok": 0, "failed": 0}
-    remaining = deadline - time.time()
-    if finalists and remaining > 5:
-        speed_tester = core.TunnelTester(
-            args.core, timeout=SPEED_TIMEOUT)
-        speed_deadline = min(
-            deadline, time.time() + SPEED_DEADLINE_SECONDS)
+    def speed_batch(batch, retry=False):
+        remaining = deadline - time.time()
+        if remaining <= 5:
+            for res in batch:
+                res.speed_status = "failed"
+            return
+        batch_deadline = min(
+            deadline,
+            time.time() + (45 if retry else 75))
         parallel(
-            finalists,
+            batch,
             lambda r: speed_tester.measure_speed(
-                r, max_bytes=SPEED_MAX_BYTES, timeout=SPEED_TIMEOUT),
-            SPEED_WORKERS, speed_deadline)
-        speed_tester.kill_all()
-    for res in finalists:
-        if getattr(res, "speed_status", "unknown") == "unknown":
-            res.speed_status = "failed"
-        speed_stats["tested"] += 1
-        if res.speed_status == "ok":
-            speed_stats["ok"] += 1
-        else:
-            speed_stats["failed"] += 1
-    funnel["speed_ok"] = speed_stats["ok"]
-    funnel["speed_failed"] = speed_stats["failed"]
-    log("Speed: %d/%d finalists measured successfully"
-        % (speed_stats["ok"], speed_stats["tested"]))
+                r,
+                max_bytes=(SPEED_RETRY_MAX_BYTES if retry
+                           else SPEED_MAX_BYTES),
+                timeout=(SPEED_RETRY_TIMEOUT if retry
+                         else SPEED_TIMEOUT)),
+            SPEED_WORKERS, batch_deadline)
 
-    # Strict top list: positive Iran evidence + successful speed
-    # only. Return fewer than 10 rather than padding with likely
-    # filtered configs; fallback only when zero qualify.
+    def iran_batch(batch):
+        nonlocal iran_nodes
+        remaining = deadline - time.time()
+        if remaining <= 5:
+            return {"checked": 0, "reachable": 0, "unreachable": 0,
+                    "unknown": len(batch), "nodes": 0,
+                    "rate_limited": False}
+        if iran_nodes is None:
+            try:
+                iran_nodes = discover_iran_nodes()
+            except IranRateLimited:
+                return {"checked": 0, "reachable": 0,
+                        "unreachable": 0, "unknown": len(batch),
+                        "nodes": 0, "rate_limited": True}
+        return annotate_iran_reachability(
+            usable, deadline_seconds=min(
+                IRAN_CHECK_DEADLINE_SECONDS, remaining),
+            max_checks=len(batch), candidates=batch, reset=False,
+            nodes=iran_nodes)
+
+    def globalping_batch(batch):
+        remaining = deadline - time.time()
+        if remaining <= 5:
+            return {"checked": 0, "reachable": 0, "unreachable": 0,
+                    "unknown": len(batch), "rate_limited": False}
+        return annotate_globalping_reachability(
+            usable, deadline_seconds=min(
+                GLOBALPING_DEADLINE_SECONDS, remaining),
+            max_checks=len(batch), candidates=batch, reset=False)
+
+    try:
+        finalists, qualification = qualify_candidates(
+            usable, speed_batch, iran_batch, globalping_batch,
+            deadline=deadline)
+    finally:
+        speed_tester.kill_all()
+    funnel["finalists"] = len(finalists)
+    funnel["qualification"] = qualification
+    funnel["qualified"] = qualification["qualified"]
+    funnel["qualification_batches"] = qualification["batches"]
+    funnel["speed_tested"] = qualification["speed_tested"]
+    funnel["speed_ok"] = qualification["speed_ok"]
+    funnel["speed_failed"] = qualification["speed_failed"]
+    funnel["speed_retried"] = qualification["speed_retried"]
+    funnel["speed_retry_ok"] = qualification["speed_retry_ok"]
+    funnel["iran_checked"] = qualification["iran_checked"]
+    funnel["iran_reachable"] = qualification["iran_reachable"]
+    funnel["iran_unreachable"] = qualification["iran_unreachable"]
+    funnel["iran_unknown"] = qualification["iran_unknown"]
+    funnel["iran_nodes"] = qualification["iran_nodes"]
+    funnel["iran_rate_limited"] = qualification["iran_rate_limited"]
+    funnel["gp_checked"] = qualification["gp_checked"]
+    funnel["gp_reachable"] = qualification["gp_reachable"]
+    funnel["gp_unreachable"] = qualification["gp_unreachable"]
+    funnel["gp_unknown"] = qualification["gp_unknown"]
+    funnel["gp_rate_limited"] = qualification["gp_rate_limited"]
+    funnel["exclusion_reasons"] = qualification["exclusion_reasons"]
+    iran_stats = {
+        "checked": funnel["iran_checked"],
+        "reachable": funnel["iran_reachable"],
+        "unreachable": funnel["iran_unreachable"],
+        "unknown": funnel["iran_unknown"],
+        "nodes": funnel["iran_nodes"],
+        "rate_limited": funnel["iran_rate_limited"]}
+    gp_stats = {
+        "checked": funnel["gp_checked"],
+        "reachable": funnel["gp_reachable"],
+        "unreachable": funnel["gp_unreachable"],
+        "unknown": funnel["gp_unknown"],
+        "rate_limited": funnel["gp_rate_limited"]}
+    speed_stats = {
+        "tested": funnel["speed_tested"], "ok": funnel["speed_ok"],
+        "failed": funnel["speed_failed"],
+        "retried": funnel["speed_retried"],
+        "retry_ok": funnel["speed_retry_ok"]}
+
     ranked_pool = finalists if finalists else usable
     top10, _hidden, selection_mode, qualified_count = select_strict_top(
         ranked_pool, limit=TOP_N)

@@ -133,7 +133,7 @@ class IranTop10Tests(unittest.TestCase):
         self.assertEqual(payload["count"], 10)
         self.assertEqual(
             payload["criteria"],
-            "plain_tcp_tls_first_cap2_nonplain_iran_strong_and_speed_ok")
+            "plain_first_tier2_fill_rolling_pool_iran_strong")
         first = payload["items"][0]
         self.assertEqual(first["rank"], 1)
         self.assertEqual(first["iran_status"], "iran_home_ok")
@@ -235,8 +235,8 @@ class IranTop10Tests(unittest.TestCase):
 
     def test_all_configured_sources_present_once(self):
         sources = run_scan.ordered_preset_sources()
-        self.assertEqual(len(sources), 41)
-        self.assertEqual(len({sid for *_rest, sid in sources}), 41)
+        self.assertEqual(len(sources), 64)
+        self.assertEqual(len({sid for *_rest, sid in sources}), 64)
         labels = [label for _p, label, _url, _sid in sources]
         self.assertEqual(labels.count("Van-sub"), 15)
         self.assertEqual(labels.count("Van-direct"), 1)
@@ -244,7 +244,7 @@ class IranTop10Tests(unittest.TestCase):
             sum(1 for label in labels if label.startswith("TG:")), 10)
         self.assertEqual(len(core.PRESET_SOURCES), 15)
         self.assertEqual(len(core.PRESET_CONFIGS), 20)
-        self.assertEqual(len(core.EXTRA_FREE_SOURCES), 15)
+        self.assertEqual(len(core.EXTRA_FREE_SOURCES), 38)
 
     def test_stage1_per_source_quota_prevents_crowding_out(self):
         big = [make_result(
@@ -727,7 +727,7 @@ class IranTop10Tests(unittest.TestCase):
         self.assertEqual(mode, "qualified")
         self.assertEqual(len(shown), 10)
         non_plain = [r for r in shown
-                     if run_scan.pattern_tier(r.config) == 2]
+                     if run_scan.pattern_tier(r.config) >= 2]
         self.assertLessEqual(len(non_plain), 2)
         self.assertGreaterEqual(
             sum(1 for r in shown
@@ -906,6 +906,40 @@ class IranTop10Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RollingPoolTests(unittest.TestCase):
+    def test_pool_merge_expiry_and_evidence_stamp(self):
+        now = 1_800_000_000.0
+        plain = make_plain("pool-plain", iran="home", speed=30)
+        state = {"version": 1, "configs": {}, "pool": [
+            {"raw": "vless://old@old.example.com:443?security=tls&type=tcp&sni=old.example.com#old",
+             "last_qualified": now - 72 * 3600, "tier": 0}]}
+        pool = run_scan.update_pool(state, [plain], now_ts=now)
+        self.assertEqual(len(pool), 1)  # expired dropped, new merged
+        tagged = run_scan.pool_tagged_links(state, now_ts=now + 3600)
+        self.assertEqual(len(tagged), 1)
+        self.assertEqual(tagged[0][2], -1)
+        fresh = make_plain("pool-plain", iran="unknown", speed=1)
+        fresh.config.raw = plain.config.raw
+        stamped = run_scan.stamp_pool_evidence([fresh], state, now_ts=now + 3600)
+        self.assertEqual(stamped, 1)
+        self.assertTrue(fresh.pool_member)
+        self.assertTrue(run_scan.has_strong_iran_evidence(fresh))
+
+    def test_tier2_fills_top10_when_plain_scarce(self):
+        items = [make_plain("only-plain", iran="home", speed=10)]
+        for i in range(12):
+            r = make_result(f"ss-{i}", iran="home", speed=50 - i,
+                            host=f"198.51.100.{i+1}")
+            r.config.protocol = "ss"; r.config.port = 443
+            r.config.params = {}
+            r.exit_ip = f"192.0.2.{i+1}"; r.ip_asn = f"AS{65500+i} X"
+            items.append(r)
+        shown, _h, mode, _c = run_scan.select_strict_top(items, limit=10)
+        self.assertEqual(mode, "qualified")
+        self.assertEqual(len(shown), 10)
+        self.assertTrue(run_scan.is_plain_tcp_tls(shown[0].config))
 
 
 class QuantityFixTests(unittest.TestCase):

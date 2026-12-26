@@ -385,3 +385,16 @@ config (aggregate by pattern) and proxy (aggregate by channel),
 stored as counts only in the Durable Object. `/status` shows last
 scan count/time, proxy list age/count, and feedback totals.
 Hourly Telegram message remains count-only.
+
+## 2026-12-26 rolling-pool quantity fix
+
+Scan gave 3 configs (1 plain + 2 non-plain cap) despite 16 qualified:
+plain working configs are scarce (3 in pool) and the hard non-plain
+cap truncated the list. Now plain ranks first, SS/TLS-TCP then
+WS/gRPC+TLS SNI-match fill to a full 10, Reality last (cap 2).
+Qualified configs persist in a rolling pool inside state.json
+(36h TTL, retested each run, evidence cached 12h) so top10 and
+country lists accumulate across scans. Sources expanded to 64
+(barry-far Sub9-17, MahanKenway trojan/vless/ss, 0xRadikal trojan +
+per-country files); Telegram channels read 100 messages. Optional
+GLOBALPING_TOKEN secret raises Globalping budget 70 -> 120.

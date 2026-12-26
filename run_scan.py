@@ -53,7 +53,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-plain-tcp-tls-diversity-4"
+SCAN_VERSION = "2026-12-26-plain-cap2-countries-6"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -69,9 +69,10 @@ STAGE3_TUNNEL_TIMEOUT = 10
 STAGE1_CAP = 3000       # prioritised TCP survivors tunnel-tested
 STAGE1_DEADLINE_SECONDS = 9 * 60
 FINALIST_CAP = 60       # legacy first-batch size / compatibility
-QUALIFICATION_POOL_CAP = 240  # working candidates considered in batches
+QUALIFICATION_POOL_CAP = 600  # plain-first, country-filling batches
 QUALIFICATION_BATCH_SIZE = 30  # speed-test batch size
 QUALIFICATION_TARGET = 10
+QUALIFICATION_PLAIN_TARGET = 8  # plain qualified before stopping
 QUALIFICATION_RESERVE_SECONDS = 5 * 60
 SOURCE_STAGE1_MIN = 40  # reserved tunnel slots per source, if alive
 SPEED_WORKERS = 10
@@ -120,16 +121,17 @@ UDP_PROTOCOLS = ("hysteria2", "tuic", "wireguard")
 # Iran has only a small probe pool, so concurrency/creation rate
 # are deliberately low. NOTE: per-location limit and the global
 # limit are mutually exclusive in the API; sending both is a 400.
-GLOBALPING_MAX = 30
+GLOBALPING_MAX = 40
 GLOBALPING_BATCH_SIZE = 10
 GLOBALPING_PROBES = 5
-GLOBALPING_TLS_MAX = 15
+GLOBALPING_TLS_MAX = 10
 GLOBALPING_TLS_PROBES = 3
+TOP_MAX_NON_PLAIN = 2     # total non-plain-TCP/TLS in qualified list
 TOP_MAX_REALITY_TCP = 2
 TOP_MAX_REALITY = 2       # any Reality transport
-TOP_MAX_WS = 3            # WS-family share of shown list
+TOP_MAX_WS = 2            # WS-family share of shown list
 TOP_MAX_GRPC = 2
-TOP_MAX_TLS_TRANSPORT = 4  # ws/grpc/httpupgrade/xhttp combined
+TOP_MAX_TLS_TRANSPORT = 2  # ws/grpc/httpupgrade/xhttp combined
 TOP_MAX_PATTERN_BUCKET = 4  # same transport+security+host-type+port-class
 GLOBALPING_WORKERS = 3
 GLOBALPING_DEADLINE_SECONDS = 120
@@ -145,10 +147,18 @@ STATE_FILENAME = "state.json"
 STATE_MAX_AGE_DAYS = 7
 STATE_TOP_ALWAYS = 3   # legacy state helper compatibility
 LATEST_TOP10_JSON = "latest_top10.json"
+LATEST_BY_COUNTRY_JSON = "latest_by_country.json"
+# Country selection buckets (exit-IP country). Up to 10 strictly
+# qualified plain-first configs each; never padded with weak ones.
+COUNTRY_CODES = ("US", "GB", "DE", "FR", "FI", "NL",
+                 "CA", "SE", "CH", "TR")
+COUNTRY_TARGET_PER_COUNTRY = 3   # qualification coverage goal
+COUNTRY_TARGET_COUNTRIES = 6     # ...for at least this many
 LATEST_TOP10_TXT = "latest_top10.txt"
 TOP10_CALLBACK_DATA = "top10"
 TOP10_BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر"
 PROXY_BUTTON_TEXT = "پروکسی"
+COUNTRIES_BUTTON_TEXT = "کشورها"
 
 
 def log(msg):
@@ -691,141 +701,136 @@ def _sni_matches_host(cfg):
                      or host.endswith("." + sni)))
 
 
+def _plain_tls_security_ok(cfg):
+    security = config_security(cfg)
+    if cfg.protocol == "trojan":
+        return security in ("", "tls")  # Trojan is TLS by design
+    return cfg.protocol == "vless" and security == "tls"
+
+
 def is_domain_tcp_tls(cfg):
-    """Known-good shape on the user's ISP: VLESS/Trojan over plain
-    TCP+TLS on 443 to a domain whose SNI matches that domain.
-    This looks like ordinary HTTPS and avoids Reality-to-IP with a
-    borrowed SNI, which repeatedly failed for the user."""
-    return bool(cfg.protocol in ("vless", "trojan")
+    """Known-good shape #1: VLESS/Trojan plain TCP+TLS to a domain
+    whose SNI matches that domain, on ANY port (443 and 9443 both
+    worked for the user; fp=chrome on the latter)."""
+    return bool(_plain_tls_security_ok(cfg)
                 and config_transport(cfg) == "tcp"
-                and config_security(cfg) == "tls"
-                and cfg.port == 443
                 and _sni_matches_host(cfg))
 
 
+def is_ip_no_sni_tcp_tls(cfg):
+    """Known-good shape #2: plain TCP+TLS to a bare IP with no SNI,
+    on any port (incl. high ports)."""
+    return bool(_plain_tls_security_ok(cfg)
+                and config_transport(cfg) == "tcp"
+                and _is_ip(_domain_of(cfg.host))
+                and not _domain_of(_cfg_param(cfg, "sni")))
+
+
 def is_plain_tcp_tls(cfg):
-    """Plain TCP+TLS (not Reality): domain with matching SNI, or
-    bare IP with no SNI, on any port. Both shapes have worked on
-    the user's ISP; WS/gRPC/Reality mostly have not, even when
-    Iran TCP/TLS probes passed them."""
-    if config_transport(cfg) != "tcp":
-        return False
-    if cfg.protocol == "trojan":
-        return config_security(cfg) in ("", "tls")
-    return (cfg.protocol in ("vless", "vmess")
-            and config_security(cfg) == "tls")
+    """ONLY the two shapes that have actually worked on the user's
+    ISP. Plain TCP+TLS with a mismatched/absent SNI on a domain, an
+    IP presenting a borrowed SNI, or VMess-over-TLS are NOT plain
+    here: the 2026-12-26 list was mostly those lookalikes and only
+    1/10 worked, even though Iran eyeball probes passed them."""
+    return is_domain_tcp_tls(cfg) or is_ip_no_sni_tcp_tls(cfg)
 
 
 def config_pattern_class(cfg):
-    """Coarse protocol/transport class for pool quotas/diversity."""
+    """Coarse protocol/transport class for pool quotas/diversity
+    and aggregate bot feedback (never contains host/credentials)."""
     transport = config_transport(cfg)
     security = config_security(cfg)
     if is_domain_tcp_tls(cfg):
-        return "domain_tcp_tls"
-    if is_plain_tcp_tls(cfg):
-        return "plain_tcp_tls"
+        return "plain_domain_sni"
+    if is_ip_no_sni_tcp_tls(cfg):
+        return "plain_ip_no_sni"
     if security == "reality":
         return "reality_tcp" if transport == "tcp" else "reality_other"
-    if transport in ("ws", "httpupgrade", "xhttp", "grpc") and (
-            security in ("tls", "reality")
-            or cfg.protocol == "trojan"):
+    if transport in ("ws", "httpupgrade", "xhttp", "grpc"):
         return "tls_transport"
-    if cfg.protocol == "trojan" or security == "tls":
-        return "tls_other"
     if cfg.protocol == "ss":
         return "ss"
+    if security == "tls" or cfg.protocol in ("trojan", "vmess"):
+        return "tls_other"
     return "other"
+
+
+def pattern_tier(cfg):
+    """0 domain/SNI-match plain, 1 IP/no-SNI plain, 2 everything
+    else (Reality/WS/gRPC/lookalikes: fill only, capped)."""
+    if is_domain_tcp_tls(cfg):
+        return 0
+    if is_ip_no_sni_tcp_tls(cfg):
+        return 1
+    return 2
+
+
+def fingerprint_bonus(cfg):
+    fp = _cfg_param(cfg, "fp", "fingerprint").lower()
+    if fp == "chrome":
+        return 20
+    return 5 if fp else 0
 
 
 def iran_reachability_score(cfg):
     """Transport score: higher = likelier to pass Iran ISP DPI.
 
-    Field results 2026-12-26: Reality TCP to IP addresses with
-    borrowed SNI repeatedly failed on the user's ISP, while plain
-    VLESS TCP+TLS on 443 to a domain with matching SNI and
-    h2/http1.1 ALPN worked. That exact shape therefore ranks
-    first; other TLS transports remain good diverse alternatives,
-    SS is a middle option, and Reality TCP is heavily penalised
-    and capped in the final list."""
+    Field results 2026-12-26: every working config was plain VLESS
+    TCP + ordinary TLS -- domain with matching SNI (443, ALPN h2;
+    and 9443 with fp=chrome) or bare IP with no SNI on a high port.
+    Reality/WS/gRPC and plain-TLS lookalikes (mismatched SNI) mostly
+    failed even when Iran probes passed them, so they score far
+    below and are capped to fill-only in the shown list."""
     transport = config_transport(cfg)
     security = config_security(cfg)
-    tls_like = security in ("tls", "reality") or cfg.protocol == "trojan"
     host = _domain_of(cfg.host)
     sni = _domain_of(_cfg_param(cfg, "sni"))
-    score = 0
     if is_domain_tcp_tls(cfg):
-        score += 130
-        alpn = config_alpn(cfg)
-        if {"h2", "http/1.1"}.issubset(alpn):
-            score += 30
-        elif alpn & {"h2", "http/1.1"}:
-            score += 12
-        if not _cfg_param(cfg, "flow"):
-            score += 5
-        if not _cfg_param(cfg, "fp", "fingerprint"):
-            score += 5
-    elif is_plain_tcp_tls(cfg):
-        # Second known-good shape: plain TCP+TLS to a bare IP with
-        # no SNI (any port), or domain/matching-SNI off 443.
-        score += 110
-        if _is_ip(host) and not sni:
-            score += 15
-        elif _sni_matches_host(cfg):
-            score += 15
-        alpn = config_alpn(cfg)
-        if {"h2", "http/1.1"}.issubset(alpn):
-            score += 10
-        if not _cfg_param(cfg, "flow"):
-            score += 5
-        if not _cfg_param(cfg, "fp", "fingerprint"):
-            score += 5
-    elif transport in ("ws", "httpupgrade", "xhttp", "grpc") and tls_like:
-        # Demoted: WS/gRPC TLS passed Iran probes yet failed on
-        # the user's ISP in the 2026-12-26 field result (only the
-        # plain TCP+TLS entry worked). Keep as diversity only.
-        score += 40
-    elif cfg.protocol == "trojan":
-        score += 60
-    elif security == "tls":
-        score += 55
+        score = 160
+    elif is_ip_no_sni_tcp_tls(cfg):
+        score = 140
+    elif transport in ("ws", "httpupgrade", "xhttp", "grpc") \
+            and (security == "tls" or cfg.protocol == "trojan"):
+        score = 30
+    elif security == "tls" or cfg.protocol == "trojan":
+        score = 25  # TLS lookalike: mismatched/absent SNI, VMess
     elif security == "reality":
-        score -= 25
+        score = -40
+    elif cfg.protocol == "ss":
+        score = 10
     elif cfg.protocol == "hysteria2":
-        score += 25
-    elif cfg.protocol in ("vless", "vmess"):
-        score -= 35
-    if cfg.port == 443:
-        score += 20
-    elif cfg.port in (8443, 2053, 2083, 2087, 2096):
-        score += 10
-    elif cfg.port == 80:
-        score -= 15
-    elif is_plain_tcp_tls(cfg):
-        score -= 2  # high port alone is not a bad sign for plain TLS
+        score = 5
     else:
-        score -= 10
-    if cfg.protocol == "ss":
-        score += 15
-        if cfg.port > 10000:
-            score -= 15
+        score = -30
+    if pattern_tier(cfg) < 2:
+        score += fingerprint_bonus(cfg)
+        alpn = config_alpn(cfg)
+        if {"h2", "http/1.1"}.issubset(alpn):
+            score += 20
+        elif "h2" in alpn:
+            score += 15
+        elif alpn:
+            score += 5
+        if cfg.port == 443:
+            score += 5  # any port is fine; 443 only a small bonus
+        if _cfg_param(cfg, "flow"):
+            score -= 10
+        return score
+    if cfg.port == 443:
+        score += 5
     if is_cloudflare_fronted(cfg):
         score -= 20
-    presented = sni or _domain_of(_cfg_param(cfg, "host"))
-    if tls_like and presented and not _is_ip(presented):
-        score += 10
-    # The observed failing shape: Reality to a bare IP presenting
-    # an unrelated borrowed SNI, usually with xtls-rprx-vision.
     if security == "reality":
         if _is_ip(host):
-            score -= 45
+            score -= 30
         if sni and not _sni_matches_host(cfg):
-            score -= 35
+            score -= 25
         if _cfg_param(cfg, "flow"):
-            score -= 15
-    elif security == "tls" and _is_ip(host) and sni \
-            and not _sni_matches_host(cfg):
-        score -= 20
+            score -= 10
+    elif security == "tls" and sni and not _sni_matches_host(cfg):
+        score -= 15
     return score
+
 
 def candidate_score(res):
     """Final ordering score for a usable result: Iran source +
@@ -836,6 +841,7 @@ def candidate_score(res):
     return (source_bonus(res.config)
             + freshness_score(res.config)
             + iran_reachability_score(res.config)
+            + float(getattr(res, "source_success_bonus", 0) or 0)
             - min(latency, 1000) / 25.0)
 
 
@@ -972,7 +978,7 @@ def finalist_order_key(res):
     and freshness first, then tunnel latency. Exit country, hosting
     flags and Muse fields intentionally play no part."""
     latency = res.latency_ms if res.latency_ms >= 0 else 1e9
-    return (-candidate_score(res), latency,
+    return (pattern_tier(res.config), -candidate_score(res), latency,
             min(source_priority(res), 5))
 
 
@@ -1014,20 +1020,26 @@ def _round_robin_by_source(ordered, cap, max_per_source=None):
 
 
 def select_finalists(candidates, cap=FINALIST_CAP):
-    """Finalist pool with source + protocol-pattern representation.
+    """Finalist/qualification pool: plain TCP/TLS first, expanded
+    across ALL sources, deduped by server host:port.
 
-    Domain TCP+TLS configs (the user's known-good shape) reserve
-    up to 45% of the pool, other TLS transports/Trojan/SS reserve
-    the next share, and Reality TCP is initially limited to about
-    a quarter of the pool. Within every class, selection is
-    round-robin by source. Unused reservations are filled by
-    overall quality, so no slot is wasted when a class is scarce.
-    This prevents speed/Iran-probe budgets being spent almost
-    entirely on Reality-to-IP configs before domain TLS configs
-    are even tested."""
+    Domain/SNI-match plain reserves up to 50% of the pool, all plain
+    (incl. IP/no-SNI) up to 85%, round-robin by source within each
+    class so every one of the 41 sources that has plain working
+    configs is represented before non-plain fill. Unused reservations
+    fill by overall order, so no slot is wasted when plain is scarce.
+    Returned in finalist order (plain tiers first), so speed/probe
+    batches spend budget on plain shapes first."""
     if cap <= 0:
         return []
-    ordered = order_finalists(candidates)
+    ordered = []
+    seen_host_port = set()
+    for res in order_finalists(candidates):
+        key = (res.config.host.lower(), res.config.port)
+        if key in seen_host_port:
+            continue
+        seen_host_port.add(key)
+        ordered.append(res)
     selected, chosen = [], set()
 
     def take_many(items, limit):
@@ -1042,28 +1054,18 @@ def select_finalists(candidates, cap=FINALIST_CAP):
     for res in ordered:
         classes.setdefault(config_pattern_class(res.config),
                            []).append(res)
-    # Reserve known-good plain TCP+TLS first: domain/matching-SNI
-    # up to 35%, then all plain TCP+TLS (incl. IP/no-SNI) to 60%,
-    # so speed/Iran-probe budgets are spent on the shapes that
-    # actually connect for the user before WS/gRPC/Reality.
     take_many(_round_robin_by_source(
-        classes.get("domain_tcp_tls", []), cap),
-        max(1, int(cap * 0.35 + 0.999)))
-    plain = [r for r in ordered
-             if config_pattern_class(r.config)
-             in ("domain_tcp_tls", "plain_tcp_tls")]
+        classes.get("plain_domain_sni", []), cap),
+        max(1, int(cap * 0.50 + 0.999)))
+    plain = [r for r in ordered if pattern_tier(r.config) < 2]
     take_many(_round_robin_by_source(plain, cap),
-              max(len(selected), int(cap * 0.60 + 0.999)))
-    # Then diverse non-Reality alternatives.
-    alternatives = [r for r in ordered
-                    if config_pattern_class(r.config)
-                    in ("tls_transport", "tls_other", "ss")]
-    take_many(_round_robin_by_source(alternatives, cap),
               max(len(selected), int(cap * 0.85 + 0.999)))
-    # Source representation across everything, then quality fill.
-    take_many(_round_robin_by_source(ordered, cap), cap)
+    # Small non-plain reserve (fill candidates), source-spread.
+    alternatives = [r for r in ordered if pattern_tier(r.config) == 2]
+    take_many(_round_robin_by_source(alternatives, cap), cap)
     take_many(ordered, cap)
     return [r for r in ordered if id(r) in chosen]
+
 
 # ---------------------------------------------------------------------------
 # Iran reachability via check-host.net Iranian nodes
@@ -1994,6 +1996,8 @@ def sort_usable(results):
     """
     return sorted(results, key=lambda r: (
         combined_iran_rank(r),
+        pattern_tier(r.config),
+        -evidence_score(r),
         -iran_reachability_score(r.config),
         -(r.speed_mbps if getattr(r, "speed_mbps", -1) >= 0 else -1),
         r.latency_ms if r.latency_ms >= 0 else 1e9,
@@ -2070,7 +2074,8 @@ def _diversity_count(res, counts):
     counts["bucket"][bucket] = counts["bucket"].get(bucket, 0) + 1
 
 
-def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
+def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN,
+               max_non_plain=None):
     """Diversified top list from usable results.
 
     Dedups by exit IP, caps each exit ASN/org+country at
@@ -2079,16 +2084,29 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
     to reach the requested limit. Returns (shown, hidden_count)."""
     ordered = sort_usable(items)
     seen_ips = set()
+    seen_host_port = set()
+    non_plain = 0
     per_asn = {}
     reality_tcp = 0
     div_counts = {"reality": 0, "ws": 0, "grpc": 0,
                   "tls_transport": 0, "bucket": {}}
     good, penalised, overflow_good, overflow_penalised = [], [], [], []
     for res in ordered:
+        host_port = (res.config.host.lower(), res.config.port)
+        if host_port in seen_host_port:
+            continue
+        seen_host_port.add(host_port)
         if res.exit_ip:
             if res.exit_ip in seen_ips:
                 continue
             seen_ips.add(res.exit_ip)
+        # Hard cap on non-plain shapes in the qualified list: they
+        # may only fill up to max_non_plain slots, never crowd out
+        # plain TCP/TLS, and excess does not backfill past the cap.
+        if (max_non_plain is not None
+                and pattern_tier(res.config) == 2
+                and non_plain >= max_non_plain):
+            continue
         key = asn_key(res)
         if per_asn.get(key, 0) >= max_per_asn:
             (overflow_penalised if is_top_penalised(res)
@@ -2108,6 +2126,8 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
              else overflow_good).append(res)
             continue
         per_asn[key] = per_asn.get(key, 0) + 1
+        if pattern_tier(res.config) == 2:
+            non_plain += 1
         _diversity_count(res, div_counts)
         if is_reality_tcp(res):
             reality_tcp += 1
@@ -2124,8 +2144,15 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
         for res in pool:
             if len(shown) >= limit:
                 break
-            if res not in shown:
-                shown.append(res)
+            if res in shown:
+                continue
+            if (max_non_plain is not None
+                    and pattern_tier(res.config) == 2
+                    and sum(1 for r in shown
+                            if pattern_tier(r.config) == 2)
+                    >= max_non_plain):
+                continue
+            shown.append(res)
     shown = sort_usable(shown)
     return shown, max(0, len(items) - len(shown))
 
@@ -2146,7 +2173,31 @@ def _strong_probe_evidence(ok, tested):
                 and (ok >= 3 or ok == tested))
 
 
+def evidence_score(res):
+    """Strength of Iran evidence for ranking within a pattern tier:
+    eyeball majority ratio dominates, TLS handshake corroboration
+    next, datacenter last. Untested TLS is neutral, failed TLS
+    (tested, none ok) is a strong negative."""
+    score = 0.0
+    gp_t = int(getattr(res, "gp_tested", 0) or 0)
+    if gp_t:
+        score += 60.0 * (getattr(res, "gp_ok", 0) or 0) / gp_t
+    tls_t = int(getattr(res, "tls_tested", 0) or 0)
+    if tls_t:
+        ratio = (getattr(res, "tls_ok", 0) or 0) / tls_t
+        score += 40.0 * ratio if ratio else -40.0
+    dc_t = int(getattr(res, "iran_tested", 0) or 0)
+    if dc_t:
+        score += 10.0 * (getattr(res, "iran_ok", 0) or 0) / dc_t
+    return score
+
+
 def has_strong_iran_evidence(res):
+    # TLS contradiction: handshake tested from Iran eyeball probes
+    # and never completed -> TCP openness is not enough.
+    if (int(getattr(res, "tls_tested", 0) or 0) >= 2
+            and not (getattr(res, "tls_ok", 0) or 0)):
+        return False
     if _strong_probe_evidence(getattr(res, "gp_ok", 0),
                               getattr(res, "gp_tested", 0)):
         return True
@@ -2190,7 +2241,8 @@ def select_strict_top(items, limit=TOP_N):
     items = list(items)
     qualified = [r for r in items if is_strictly_qualified(r)]
     if qualified:
-        shown, _hidden = select_top(qualified, limit=limit)
+        shown, _hidden = select_top(
+            qualified, limit=limit, max_non_plain=TOP_MAX_NON_PLAIN)
         return shown, max(0, len(items) - len(shown)), "qualified", len(qualified)
     working = [r for r in items if getattr(r, "tunnel_ok", False)]
     pool = working or items
@@ -2208,13 +2260,16 @@ def host_port_key(res):
     return (res.config.host.lower(), res.config.port)
 
 
-def _qualified_distinct_count(items):
+def _qualified_distinct_count(items, plain_only=False):
+    """Distinct qualified by server host:port (and exit IP)."""
     seen = set()
     count = 0
     for res in items:
         if not is_strictly_qualified(res):
             continue
-        key = res.exit_ip or id(res)
+        if plain_only and pattern_tier(res.config) == 2:
+            continue
+        key = (host_port_key(res), res.exit_ip or "")
         if key not in seen:
             seen.add(key)
             count += 1
@@ -2234,13 +2289,31 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
     """Next speed-ok TCP batch, source-round-robin, unique host:port."""
     candidates = []
     seen = set()
+    # Countries still short of qualified plain configs get probe
+    # priority, so batches fill country lists instead of spending
+    # the whole probe budget on one exit country.
+    qualified_by_country = {}
+    for r in pool:
+        if is_strictly_qualified(r) and pattern_tier(r.config) < 2:
+            cc = (r.country or "").upper()
+            qualified_by_country[cc] = qualified_by_country.get(cc, 0) + 1
+
+    def country_need(r):
+        cc = (r.country or "").upper()
+        if cc not in COUNTRY_CODES:
+            return 1
+        return 0 if qualified_by_country.get(cc, 0) < \
+            COUNTRY_TARGET_PER_COUNTRY else 1
+
     ordered = sorted(
         [r for r in pool
          if getattr(r, "speed_status", "") == "ok"
          and getattr(r, "speed_mbps", -1) > 0
          and r.config.protocol not in UDP_PROTOCOLS
          and not has_strong_iran_evidence(r)],
-        key=lambda r: (-iran_reachability_score(r.config),
+        key=lambda r: (pattern_tier(r.config), country_need(r),
+                       -evidence_score(r),
+                       -iran_reachability_score(r.config),
                        -(r.speed_mbps or 0), -candidate_score(r),
                        r.latency_ms if r.latency_ms >= 0 else 1e9))
     for res in ordered:
@@ -2265,6 +2338,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                        globalping_max=GLOBALPING_MAX,
                        probe_batch_size=GLOBALPING_BATCH_SIZE,
                        retry_cap=SPEED_RETRY_CAP,
+                       plain_target=QUALIFICATION_PLAIN_TARGET,
                        deadline=None, clock=None, log_fn=None):
     """Iteratively qualify configs until `target` or budgets end.
 
@@ -2278,6 +2352,27 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
     clock = clock or time.time
     log_fn = log_fn or log
     pool = select_finalists(list(usable), cap=pool_cap)
+    # Interleave within each pattern tier by exit country + source,
+    # so speed batches cover many countries/sources early instead
+    # of one country's configs filling the first batches.
+    def _interleave(items):
+        groups = {}
+        for r in items:
+            key = ((r.country or "").upper(), source_id(r))
+            groups.setdefault(key, []).append(r)
+        out, depth = [], 0
+        while len(out) < len(items):
+            progressed = False
+            for group in groups.values():
+                if depth < len(group):
+                    out.append(group[depth]); progressed = True
+            if not progressed:
+                break
+            depth += 1
+        return out
+    pool = (_interleave([r for r in pool if pattern_tier(r.config) == 0])
+            + _interleave([r for r in pool if pattern_tier(r.config) == 1])
+            + _interleave([r for r in pool if pattern_tier(r.config) == 2]))
     for res in pool:
         res.iran_ok = getattr(res, "iran_ok", 0) or 0
         res.iran_tested = getattr(res, "iran_tested", 0) or 0
@@ -2304,6 +2399,13 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
 
     stats = {
         "pool": len(pool), "target": target, "qualified": 0,
+        "plain_qualified": 0, "plain_target": plain_target,
+        "pool_plain": sum(1 for r in pool
+                          if pattern_tier(r.config) < 2),
+        "pool_sources": len({source_id(r) for r in pool}),
+        "pool_plain_sources": len({source_id(r) for r in pool
+                                   if pattern_tier(r.config) < 2}),
+        "country_counts": {},
         "batches": 0, "speed_batches": 0, "probe_batches": 0,
         "speed_tested": 0, "speed_ok": 0, "speed_failed": 0,
         "speed_retried": 0, "speed_retry_ok": 0,
@@ -2325,10 +2427,55 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
     def refresh_qualified():
         _apply_iran_evidence(pool, cache)
         stats["qualified"] = _qualified_distinct_count(pool)
+        stats["plain_qualified"] = _qualified_distinct_count(
+            pool, plain_only=True)
         return stats["qualified"]
 
+    def country_coverage():
+        counts = {}
+        seen = set()
+        for res in pool:
+            if not is_strictly_qualified(res) \
+                    or pattern_tier(res.config) == 2:
+                continue
+            key = host_port_key(res)
+            if key in seen:
+                continue
+            seen.add(key)
+            cc = (res.country or "").upper()
+            if cc in COUNTRY_CODES:
+                counts[cc] = counts.get(cc, 0) + 1
+        stats["country_counts"] = counts
+        return sum(1 for cc in COUNTRY_CODES
+                   if counts.get(cc, 0)
+                   >= COUNTRY_TARGET_PER_COUNTRY)
+
+    def goal_met():
+        """Stop only with enough PLAIN qualified (8 plain + up to 2
+        fill = 10), or when 10 qualified and no plain candidate in
+        the pool could still qualify. Previously any 10 qualified
+        stopped the scan, so plain shapes deeper in the pool were
+        never speed/probe tested."""
+        if (stats["plain_qualified"] >= plain_target
+                and stats["qualified"] >= target
+                and country_coverage() >= COUNTRY_TARGET_COUNTRIES):
+            return True
+        if stats["qualified"] < target:
+            return False
+        for res in pool:
+            if pattern_tier(res.config) == 2:
+                continue
+            if getattr(res, "speed_status", "") == "unknown":
+                return False
+            if (getattr(res, "speed_status", "") == "ok"
+                    and not has_strong_iran_evidence(res)
+                    and host_port_key(res) not in gp_tested
+                    and host_port_key(res) not in dc_tested):
+                return False
+        return True
+
     refresh_qualified()
-    while stats["qualified"] < target and time_left():
+    while not goal_met() and time_left():
         dc_budget = 0 if stats["iran_rate_limited"] else max(
             0, iran_max - dc_spent)
         gp_budget = 0 if stats["gp_rate_limited"] else max(
@@ -2369,8 +2516,6 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                             old[0], old[1], res.gp_ok, res.gp_tested,
                             old[4], old[5])
                     refresh_qualified()
-            if stats["qualified"] >= target or not time_left():
-                break
             # TLS/SNI handshake corroboration for candidates with
             # some eyeball TCP success but not yet strong evidence.
             tls_budget = 0 if (tls_fn is None
@@ -2380,13 +2525,22 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                 tls_batch = []
                 seen_tls = set()
                 for r in sorted(
-                        pool, key=lambda r: (-(r.speed_mbps or 0),
+                        pool, key=lambda r: (pattern_tier(r.config),
+                                             -(r.speed_mbps or 0),
                                              -candidate_score(r))):
                     key = host_port_key(r)
+                    # Confirm plain-domain candidates even when TCP
+                    # evidence is already strong (handshake is the
+                    # DPI-relevant step); other patterns only when
+                    # TLS could corroborate weak TCP evidence.
+                    confirm_plain = (
+                        config_pattern_class(r.config)
+                        == "plain_domain_sni")
                     if (key in seen_tls or key in tls_tested
                             or getattr(r, "speed_status", "") != "ok"
                             or (getattr(r, "gp_ok", 0) or 0) < 2
-                            or has_strong_iran_evidence(r)
+                            or (has_strong_iran_evidence(r)
+                                and not confirm_plain)
                             or not tls_applicable(r.config)):
                         continue
                     seen_tls.add(key)
@@ -2415,7 +2569,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                             old[0], old[1], old[2], old[3],
                             res.tls_ok, res.tls_tested)
                     refresh_qualified()
-            if stats["qualified"] >= target or not time_left():
+            if goal_met() or not time_left():
                 break
             dc_budget = 0 if stats["iran_rate_limited"] else max(
                 0, iran_max - dc_spent)
@@ -2446,8 +2600,9 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                     refresh_qualified()
             log_fn(
                 "Qualification probe batch %d: qualified=%d/%d "
-                "gp_checked=%d iran_checked=%d gp_errors=%s"
+                "plain=%d/%d gp_checked=%d iran_checked=%d gp_errors=%s"
                 % (stats["probe_batches"], stats["qualified"], target,
+                   stats["plain_qualified"], plain_target,
                    stats["gp_checked"], stats["iran_checked"],
                    stats["gp_errors"]))
             continue
@@ -2486,10 +2641,11 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         refresh_qualified()
         log_fn(
             "Qualification speed batch %d: tested=%d speed_ok=%d "
-            "qualified=%d/%d"
+            "qualified=%d/%d plain=%d/%d"
             % (stats["speed_batches"], speed_index,
                sum(1 for r in pool if r.speed_status == "ok"),
-               stats["qualified"], target))
+               stats["qualified"], target,
+               stats["plain_qualified"], plain_target))
 
     refresh_qualified()
     tested = [r for r in pool
@@ -2517,10 +2673,13 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         reasons[reason] = reasons.get(reason, 0) + 1
     stats["exclusion_reasons"] = reasons
     log_fn(
-        "Qualification done: qualified=%d/%d batches=%d "
+        "Qualification done: qualified=%d/%d plain=%d/%d "
+        "pool=%d pool_plain=%d pool_sources=%d batches=%d "
         "speed_ok=%d speed_failed=%d iran_checked=%d "
         "gp_checked=%d reasons=%s"
-        % (stats["qualified"], target, stats["batches"],
+        % (stats["qualified"], target, stats["plain_qualified"],
+           plain_target, stats["pool"], stats["pool_plain"],
+           stats["pool_sources"], stats["batches"],
            stats["speed_ok"], stats["speed_failed"],
            stats["iran_checked"], stats["gp_checked"], reasons))
     return tested, stats
@@ -2679,8 +2838,11 @@ def load_state(path):
         return {"version": 1, "configs": {}}
     if not isinstance(data, dict) \
             or not isinstance(data.get("configs"), dict):
-        return {"version": 1, "configs": {}}
-    return {"version": 1, "configs": data["configs"]}
+        return {"version": 1, "configs": {}, "source_stats": {}}
+    source_stats = data.get("source_stats")
+    return {"version": 1, "configs": data["configs"],
+            "source_stats": source_stats
+            if isinstance(source_stats, dict) else {}}
 
 
 def save_state(path, state):
@@ -2737,6 +2899,18 @@ def annotate_state(clean, risky=None, state=None, now_ts=None):
     return stats
 
 
+def annotate_source_success(results, state):
+    """Source success learning: sources whose plain configs were
+    shown/qualified in recent scans get a bounded ranking bonus
+    (aggregate counts only, no hosts/credentials)."""
+    stats = (state or {}).get("source_stats") or {}
+    for res in results:
+        entry = stats.get(source_id(res)) or {}
+        shown_plain = int(entry.get("shown_plain") or 0)
+        res.source_success_bonus = min(20.0, shown_plain * 4.0)
+    return stats
+
+
 def update_state(state, shown, now_ts=None):
     """Record configs actually shown in the sent message."""
     now_ts = time.time() if now_ts is None else now_ts
@@ -2754,6 +2928,17 @@ def update_state(state, shown, now_ts=None):
         entry["best_latency_ms"] = best
         entry["sent_count"] = int(entry.get("sent_count") or 0) + 1
         configs[h] = entry
+        # Aggregate source/pattern learning for next scans.
+        source_stats = state.setdefault("source_stats", {})
+        sentry = source_stats.setdefault(source_id(res), {})
+        sentry["shown"] = int(sentry.get("shown") or 0) + 1
+        if pattern_tier(res.config) < 2:
+            sentry["shown_plain"] = (
+                int(sentry.get("shown_plain") or 0) + 1)
+        pattern = config_pattern_class(res.config)
+        patterns = sentry.setdefault("patterns", {})
+        patterns[pattern] = int(patterns.get(pattern) or 0) + 1
+        sentry["last_seen"] = now_ts
     prune_state(state, now_ts)
     return state
 
@@ -2809,14 +2994,9 @@ def iran_status_label(res):
     return "unknown"
 
 
-def build_latest_top10_payload(top10, generated_at=None, funnel=None,
-                               selection_mode=None):
-    """Durable data consumed by the Telegram webhook button."""
-    if generated_at is None:
-        generated_at = datetime.datetime.now(
-            datetime.timezone.utc).isoformat(timespec="seconds")
+def _payload_items(results, limit=TOP_N):
     items = []
-    for rank, res in enumerate(list(top10)[:TOP_N], 1):
+    for rank, res in enumerate(list(results)[:limit], 1):
         # Result.country is measured from the tunnel exit IP. There
         # is no separate server-IP country field in the current
         # pipeline, so unknown exit country stays honestly unknown.
@@ -2848,6 +3028,7 @@ def build_latest_top10_payload(top10, generated_at=None, funnel=None,
             "iran_tls_tested": int(getattr(res, "tls_tested", 0) or 0),
             "transport": config_transport(res.config),
             "security": config_security(res.config),
+            "pattern": config_pattern_class(res.config),
             "latency_ms": (round(float(res.latency_ms), 1)
                            if res.latency_ms >= 0 else None),
             "speed_mbps": (round(float(res.speed_mbps), 3)
@@ -2863,6 +3044,16 @@ def build_latest_top10_payload(top10, generated_at=None, funnel=None,
             "source": source_label(res),
             "source_id": source_id(res),
         })
+    return items
+
+
+def build_latest_top10_payload(top10, generated_at=None, funnel=None,
+                               selection_mode=None):
+    """Durable data consumed by the Telegram webhook button."""
+    if generated_at is None:
+        generated_at = datetime.datetime.now(
+            datetime.timezone.utc).isoformat(timespec="seconds")
+    items = _payload_items(top10)
     if selection_mode is None:
         selection_mode = (
             "qualified" if items and all(i["qualified"] for i in items)
@@ -2871,10 +3062,52 @@ def build_latest_top10_payload(top10, generated_at=None, funnel=None,
         "version": 2,
         "generated_at": generated_at,
         "scan_version": SCAN_VERSION,
-        "criteria": "iran_strong_majority_or_tls_and_speed_ok",
+        "criteria": "plain_tcp_tls_first_cap2_nonplain_iran_strong_and_speed_ok",
         "selection_mode": selection_mode,
         "count": len(items),
         "items": items,
+        "funnel": dict(funnel or {}),
+    }
+
+
+def select_by_country(items, limit=TOP_N):
+    """{code: [results]} strictly qualified only, exit-IP country
+    bucket, plain-first with non-plain capped at 2 per country.
+    Countries with no qualified configs map to [] (never padded)."""
+    qualified = [r for r in items if is_strictly_qualified(r)]
+    out = {}
+    for code in COUNTRY_CODES:
+        bucket = [r for r in qualified
+                  if (r.country or "").upper() == code]
+        shown, _hidden = select_top(
+            bucket, limit=limit, max_non_plain=TOP_MAX_NON_PLAIN)
+        out[code] = shown
+    return out
+
+
+def build_latest_by_country_payload(items, generated_at=None,
+                                    funnel=None):
+    if generated_at is None:
+        generated_at = datetime.datetime.now(
+            datetime.timezone.utc).isoformat(timespec="seconds")
+    by_country = select_by_country(items)
+    countries = {}
+    for code in COUNTRY_CODES:
+        _cc, name_fa, country_flag, _dn = country_display(code, 1)
+        country_items = _payload_items(by_country[code])
+        countries[code] = {
+            "code": code, "name_fa": name_fa, "flag": country_flag,
+            "count": len(country_items), "items": country_items,
+        }
+    return {
+        "version": 1,
+        "generated_at": generated_at,
+        "scan_version": SCAN_VERSION,
+        "criteria": "plain_tcp_tls_first_cap2_nonplain_iran_strong_and_speed_ok",
+        "country_source": "exit_ip",
+        "counts": {code: countries[code]["count"]
+                   for code in COUNTRY_CODES},
+        "countries": countries,
         "funnel": dict(funnel or {}),
     }
 
@@ -2904,7 +3137,7 @@ def format_latest_top10_text(payload):
 
 
 def write_latest_top10(top10, paths, generated_at=None, funnel=None,
-                       selection_mode=None):
+                       selection_mode=None, qualified_pool=None):
     """Write latest_top10.json/.txt to every path in `paths`.
 
     `paths` may contain directories or explicit .json paths. JSON
@@ -2913,7 +3146,17 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     payload = build_latest_top10_payload(
         top10, generated_at=generated_at, funnel=funnel,
         selection_mode=selection_mode)
+    by_country = build_latest_by_country_payload(
+        qualified_pool if qualified_pool is not None else top10,
+        generated_at=payload["generated_at"], funnel=funnel)
+    payload["country_counts"] = by_country["counts"]
+    # Embedded copy: the workflow commits latest_top10.json every
+    # scan, so country lists work even before the workflow commit
+    # step is updated to also commit latest_by_country.json.
+    payload["countries"] = by_country["countries"]
     json_text = json.dumps(payload, ensure_ascii=False, indent=2) + chr(10)
+    by_country_text = json.dumps(
+        by_country, ensure_ascii=False, indent=2) + chr(10)
     txt_text = format_latest_top10_text(payload)
     for path in paths:
         if path.endswith(".json"):
@@ -2924,8 +3167,11 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
             txt_path = os.path.join(path, LATEST_TOP10_TXT)
         directory = os.path.dirname(os.path.abspath(json_path))
         os.makedirs(directory, exist_ok=True)
+        by_country_path = os.path.join(
+            directory, LATEST_BY_COUNTRY_JSON)
         for target, text in ((json_path, json_text),
-                             (txt_path, txt_text)):
+                             (txt_path, txt_text),
+                             (by_country_path, by_country_text)):
             tmp = target + ".tmp"
             with open(tmp, "w", encoding="utf-8", newline="") as fh:
                 fh.write(text)
@@ -2950,7 +3196,8 @@ def top10_reply_keyboard():
     """
     return {
         "keyboard": [[{"text": TOP10_BUTTON_TEXT},
-                      {"text": PROXY_BUTTON_TEXT}]],
+                      {"text": PROXY_BUTTON_TEXT}],
+                     [{"text": COUNTRIES_BUTTON_TEXT}]],
         "resize_keyboard": True,
         "is_persistent": True,
     }
@@ -3205,6 +3452,10 @@ def main(argv=None):
         results[id(res.config)] = res
     working = [r for r in results.values() if r.tunnel_ok]
     funnel["working"] = len(working)
+    # Plain shapes first so exit-IP dedup keeps the plain copy of a
+    # server over a Reality/WS copy sharing the exit IP.
+    working.sort(key=lambda r: (pattern_tier(r.config),
+                                -candidate_score(r)))
     deduped = core.dedup_by_exit_ip(working)
     funnel["deduped"] = len(deduped)
     log("Stage 1: %d working, %d unique exit IPs"
@@ -3219,6 +3470,10 @@ def main(argv=None):
     # as unknown.
     usable = sort_usable(deduped)
     funnel["usable"] = len(usable)
+    funnel["usable_plain"] = sum(
+        1 for r in usable if pattern_tier(r.config) < 2)
+    state = load_state(args.state_file)
+    annotate_source_success(usable, state)
     speed_tester = core.TunnelTester(args.core, timeout=SPEED_TIMEOUT)
     iran_nodes = None
 
@@ -3287,6 +3542,9 @@ def main(argv=None):
     finally:
         speed_tester.kill_all()
     funnel["finalists"] = len(finalists)
+    funnel["plain_qualified"] = qualification.get("plain_qualified")
+    funnel["pool_plain"] = qualification.get("pool_plain")
+    funnel["pool_sources"] = qualification.get("pool_sources")
     funnel["qualification"] = qualification
     funnel["qualified"] = qualification["qualified"]
     funnel["qualification_batches"] = qualification["batches"]
@@ -3344,7 +3602,6 @@ def main(argv=None):
 
     # State is retained as scan memory/diagnostics. It no longer
     # hides configs from the button.
-    state = load_state(args.state_file)
     state_stats = annotate_state(usable, state=state)
     funnel["state_new"] = state_stats["new"]
     funnel["state_improved"] = state_stats["improved"]
@@ -3360,7 +3617,10 @@ def main(argv=None):
         top10,
         [BASE, output_dir],
         generated_at=generated_at, funnel=funnel,
-        selection_mode=selection_mode)
+        selection_mode=selection_mode,
+        qualified_pool=finalists if finalists else usable)
+    funnel["country_counts"] = latest_payload.get("country_counts", {})
+    log("Country counts: %s" % (funnel["country_counts"],))
 
     try:
         from zoneinfo import ZoneInfo

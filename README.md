@@ -344,3 +344,40 @@ WS/gRPC are demoted to diversity fill, and the shown list caps
 Reality at 2, WS-family at 3, gRPC at 2, TLS transports at 4, and
 any transport+security+host-type+port-class bucket at 4 when
 alternatives exist.
+
+## 2026-12-26 plain-dominance + countries update
+
+Latest list evidence: only 2/10 were true known-good plain shapes
+(1 domain/SNI-match, 1 IP/no-SNI); the rest were plain-TLS
+lookalikes (mismatched/absent SNI, VMess) or WS, and 1/10 worked.
+Now "plain" means ONLY domain+SNI-match or IP+no-SNI plain TCP/TLS
+(VLESS/Trojan, any port, fp=chrome bonus, ALPN h2 bonus).
+Qualified list caps total non-plain (Reality/WS/gRPC/lookalikes)
+at 2, fill-only. Qualification pool expanded to 600, plain-first,
+round-robin across all 41 sources and exit countries, deduped by
+server host:port, and batches continue until 8 plain + 10 total
+qualified and country coverage (≥3 plain qualified in ≥6 target
+countries) or probe/time budget ends. Ranking within plain uses
+Iran evidence strength (eyeball majority ratio + TLS handshake;
+TLS tested-and-never-ok disqualifies). Source success learning:
+aggregate shown-plain counts per source in state.json give a
+bounded ranking bonus.
+
+Country selection: `latest_by_country.json` (also embedded in
+`latest_top10.json`) stores up to 10 strictly-qualified configs
+each for US, GB, DE, FR, FI, NL, CA, SE, CH, TR by exit-IP
+country, same criteria, never padded. Bot «کشورها» button shows
+countries with counts; tapping returns stored configs instantly.
+Friends can use it (same allowlist rules).
+
+Proxies: lazzzyturtle weighted 3x in candidates + ranking bonus,
+other channels reserved best-of-each. Confirmation is now 5 Iran
+eyeball probes with majority (≥3) plus a second-round 5-probe
+retest of top candidates; latency tiebreak. Still precomputed
+every 6h in Durable Object, button instant.
+
+Bot feedback: ✅ کار کرد / ❌ کار نکرد inline buttons under each
+config (aggregate by pattern) and proxy (aggregate by channel),
+stored as counts only in the Durable Object. `/status` shows last
+scan count/time, proxy list age/count, and feedback totals.
+Hourly Telegram message remains count-only.

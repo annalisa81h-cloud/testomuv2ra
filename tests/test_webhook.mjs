@@ -12,11 +12,20 @@ import {
   handleScheduled,
   proxyAgeText,
   isAllowed,
+  balancedProxyCandidates as weightedCandidates,
+  proxyMajority,
+  parseFeedbackCallback,
+  feedbackKeyboard,
+  countryKeyboard,
+  formatCountryMessages,
+  formatStatusMessage,
+  ProxyStore,
 } from "../telegram_webhook/worker.js";
 
 assert.equal(inlineKeyboard().inline_keyboard[0][0].callback_data, "top10");
 assert.deepEqual(replyKeyboard(), {
-  keyboard: [[{ text: "دریافت ۱۰ کانفیگ برتر" }, { text: "پروکسی" }]],
+  keyboard: [[{ text: "دریافت ۱۰ کانفیگ برتر" }, { text: "پروکسی" }],
+             [{ text: "کشورها" }]],
   resize_keyboard: true,
   is_persistent: true,
 });
@@ -135,8 +144,7 @@ assert.ok(calls.some((call) => {
   if (!call.url.includes("sendMessage")) return false;
   const body = JSON.parse(call.options.body);
   return body.text.includes("🇩🇪 آلمان 1") &&
-    body.reply_markup?.keyboard?.[0]?.[0]?.text ===
-      "دریافت ۱۰ کانفیگ برتر";
+    body.reply_markup?.inline_keyboard?.[0]?.[0]?.text === "✅ کار کرد";
 }));
 
 console.log("webhook tests passed");
@@ -296,3 +304,106 @@ console.log("proxy webhook tests passed");
   assert.equal(storedPayload.items.length, 10);
 }
 console.log("precomputed proxy tests passed");
+
+// --- Weighted proxies, majority, feedback, status, countries ---
+{
+  const mk = (channel, n) => Array.from({length: n}, (_, i) => ({
+    channel, server: `${channel}${i}.example`, port: 443,
+    secret: `s${channel}${i}`, link: "https://t.me/proxy?x=1",
+  }));
+  const cand = weightedCandidates(
+    [mk("lazzzyturtle", 10), mk("iMTProto", 10), mk("iRoProxy", 10)], 15);
+  const lazz = cand.filter((c) => c.channel === "lazzzyturtle").length;
+  assert.ok(lazz >= 7, `lazzzyturtle weighted, got ${lazz}/15`);
+  assert.ok(cand.some((c) => c.channel === "iMTProto"));
+  assert.equal(proxyMajority({ ok: 3, tested: 5 }), true);
+  assert.equal(proxyMajority({ ok: 2, tested: 5 }), false);
+  assert.equal(proxyMajority({ ok: 2, tested: 3 }), false);
+  assert.equal(proxyMajority({ ok: 5, tested: 5 }), true);
+  assert.deepEqual(parseFeedbackCallback("fb:config:plain_domain_sni:ok"),
+    { listType: "config", pattern: "plain_domain_sni", verdict: "ok" });
+  assert.equal(parseFeedbackCallback("fb:config:evil:ok"), null);
+  assert.equal(feedbackKeyboard("proxy", "lazzzyturtle")
+    .inline_keyboard[0][1].callback_data, "fb:proxy:lazzzyturtle:bad");
+
+  const byCountry = {
+    generated_at: "2026-12-26T00:00:00+00:00",
+    counts: { DE: 2, US: 0 },
+    countries: {
+      DE: { code: "DE", name_fa: "آلمان", flag: "🇩🇪", count: 2, items: [
+        { rank: 1, display_name: "🇩🇪 آلمان 1", iran_status: "iran_home_ok",
+          latency_ms: 90, speed_mbps: 20, config: "vless://de1",
+          pattern: "plain_domain_sni" },
+        { rank: 2, display_name: "🇩🇪 آلمان 2", iran_status: "iran_home_ok",
+          latency_ms: 95, speed_mbps: 18, config: "vless://de2",
+          pattern: "plain_ip_no_sni" },
+      ]},
+      US: { code: "US", name_fa: "آمریکا", flag: "🇺🇸", count: 0, items: [] },
+    },
+  };
+  const kb = countryKeyboard(byCountry);
+  const flat = kb.inline_keyboard.flat();
+  assert.equal(flat.length, 10);
+  assert.match(flat.find((b) => b.callback_data === "country:DE").text, /\(2\)/);
+  assert.match(formatCountryMessages(byCountry, "DE").join("\n"), /vless:\/\/de1/);
+  assert.match(formatCountryMessages(byCountry, "US").join("\n"), /فعلاً/);
+  assert.match(formatStatusMessage(
+    { generated_at: "t", items: [1, 2] },
+    { proxy_count: 7, proxy_generated_at: new Date().toISOString(),
+      feedback: { "config:plain_domain_sni": { ok: 3, bad: 1 },
+                  "proxy:lazzzyturtle": { ok: 5, bad: 2 } } }),
+    /بازخورد کانفیگ: ✅ 3 \/ ❌ 1/);
+
+  // Durable Object aggregate feedback (no IDs stored).
+  const storage = new Map();
+  const store = new ProxyStore({ storage: {
+    get: async (k) => storage.get(k),
+    put: async (k, v) => storage.set(k, v),
+  }});
+  let res = await store.fetch(new Request("https://x/feedback", {
+    method: "POST", body: JSON.stringify(
+      { listType: "config", pattern: "plain_ip_no_sni", verdict: "ok" }),
+  }));
+  assert.equal(res.ok, true);
+  res = await store.fetch(new Request("https://x/status"));
+  const status = await res.json();
+  assert.equal(status.feedback["config:plain_ip_no_sni"].ok, 1);
+
+  // Countries button + country tap + feedback + /status end-to-end.
+  const calls2 = [];
+  const storeEnv2 = { ...env, ALLOWED_CHAT_IDS: "", ALLOWED_USER_IDS: "",
+    PROXY_STORE: { idFromName: () => "id", get: () => ({
+      fetch: (url, options = {}) => store.fetch(
+        new Request(url, options)),
+    }) } };
+  async function fetch2(url, options = {}) {
+    const u = String(url); calls2.push({ url: u, options });
+    if (u.includes("latest_by_country.json")) {
+      return { ok: true, status: 200, json: async () => byCountry };
+    }
+    if (u.includes("api.github.com")) {
+      return { ok: true, status: 200, json: async () => payload };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
+  const countriesResult = await handleUpdate({
+    message: { text: "کشورها", chat: { id: 999 }, from: { id: 888 } },
+  }, storeEnv2, fetch2);
+  assert.equal(countriesResult.action, "countries");
+  const countryResult = await handleUpdate({
+    callback_query: { id: "c1", data: "country:DE",
+      from: { id: 888 }, message: { chat: { id: 999 } } },
+  }, storeEnv2, fetch2);
+  assert.equal(countryResult.action, "country");
+  assert.equal(countryResult.count, 2);
+  const fbResult = await handleUpdate({
+    callback_query: { id: "f1", data: "fb:proxy:lazzzyturtle:bad",
+      from: { id: 888 }, message: { chat: { id: 999 } } },
+  }, storeEnv2, fetch2);
+  assert.equal(fbResult.action, "feedback");
+  const statusResult = await handleUpdate({
+    message: { text: "/status", chat: { id: 999 }, from: { id: 888 } },
+  }, storeEnv2, fetch2);
+  assert.equal(statusResult.action, "status");
+}
+console.log("countries/feedback/status tests passed");

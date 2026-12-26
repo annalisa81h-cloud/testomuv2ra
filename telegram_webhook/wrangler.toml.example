@@ -15,6 +15,7 @@ GITHUB_OWNER = "YOUR_GITHUB_USERNAME"
 GITHUB_REPO = "YOUR_PRIVATE_REPO"
 GITHUB_BRANCH = "main"
 TOP10_PATH = "latest_top10.json"
+BY_COUNTRY_PATH = "latest_by_country.json"
 # Friend access: leave both empty so anyone who opens the bot can
 # use /start + button, or list owner/friend IDs comma-separated.
 # Hourly notifications still go only to GitHub's TELEGRAM_CHAT_ID.

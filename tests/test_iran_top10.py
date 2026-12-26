@@ -54,6 +54,21 @@ def make_result(name, *, iran="unknown", speed=-1, latency=100,
     return res
 
 
+def make_plain(name, *, domain=True, port=443, fp=None, **kw):
+    host = kw.pop("host", None) or (
+        f"{name}.example.com" if domain else "203.0.113.99")
+    res = make_result(name, host=host, **kw)
+    res.config.port = port
+    params = {"security": "tls", "type": "tcp"}
+    if domain:
+        params["sni"] = host
+        params["alpn"] = "h2,http/1.1"
+    if fp:
+        params["fp"] = fp
+    res.config.params = params
+    return res
+
+
 class FakeSocket:
     def __init__(self, payload):
         self.payload = payload
@@ -116,8 +131,9 @@ class IranTop10Tests(unittest.TestCase):
             top10, generated_at="2026-12-25T00:00:00+00:00",
             funnel={"working": 15})
         self.assertEqual(payload["count"], 10)
-        self.assertEqual(payload["criteria"],
-                         "iran_strong_majority_or_tls_and_speed_ok")
+        self.assertEqual(
+            payload["criteria"],
+            "plain_tcp_tls_first_cap2_nonplain_iran_strong_and_speed_ok")
         first = payload["items"][0]
         self.assertEqual(first["rank"], 1)
         self.assertEqual(first["iran_status"], "iran_home_ok")
@@ -264,7 +280,7 @@ class IranTop10Tests(unittest.TestCase):
         self.assertIn("small", {r.config.source_id for r in finalists})
 
     def test_strict_top_does_not_pad_with_unqualified(self):
-        qualified = [make_result(
+        qualified = [make_plain(
             f"q-{i}", iran="home", speed=20 - i) for i in range(3)]
         unknown_fast = make_result(
             "unknown-fast", iran="unknown", speed=999)
@@ -348,7 +364,7 @@ class IranTop10Tests(unittest.TestCase):
     def test_batched_qualification_continues_until_ten(self):
         candidates = []
         for i in range(90):
-            res = make_result(
+            res = make_plain(
                 f"batch-{i}", speed=-1, latency=50 + i,
                 source_id=f"source-{i % 9}",
                 source_label=f"source-{i % 9}")
@@ -469,13 +485,17 @@ class IranTop10Tests(unittest.TestCase):
         _tested, stats = run_scan.qualify_candidates(
             [first, second], speed_fn, iran_fn, gp_fn, target=2,
             log_fn=lambda *_: None)
-        self.assertEqual(stats["qualified"], 2)
-        self.assertEqual(stats["speed_retried"], 2)
-        self.assertEqual(stats["speed_retry_ok"], 2)
+        # Same server host:port counts once (dedupe), even though
+        # both configs individually qualify on shared evidence.
+        self.assertEqual(stats["qualified"], 1)
+        # Pool dedupes by server host:port, so only one copy is
+        # speed-retried/probed.
+        self.assertEqual(stats["speed_retried"], 1)
+        self.assertEqual(stats["speed_retry_ok"], 1)
         self.assertEqual(len(gp_calls), 1)
         self.assertEqual(len(gp_calls[0]), 1)
-        self.assertTrue(run_scan.is_strictly_qualified(first))
-        self.assertTrue(run_scan.is_strictly_qualified(second))
+        self.assertTrue(run_scan.is_strictly_qualified(first)
+                        or run_scan.is_strictly_qualified(second))
 
     def test_weak_iran_evidence_does_not_qualify(self):
         for ok, tested in [(1, 2), (1, 5), (2, 5), (2, 3)]:
@@ -543,7 +563,7 @@ class IranTop10Tests(unittest.TestCase):
             "fp": "chrome"}
         self.assertTrue(run_scan.is_domain_tcp_tls(good.config))
         self.assertEqual(run_scan.config_pattern_class(good.config),
-                         "domain_tcp_tls")
+                         "plain_domain_sni")
         self.assertGreater(
             run_scan.iran_reachability_score(good.config),
             run_scan.iran_reachability_score(reality.config) + 100)
@@ -578,7 +598,7 @@ class IranTop10Tests(unittest.TestCase):
         classes = [run_scan.config_pattern_class(r.config)
                    for r in finalists]
         self.assertEqual(len(finalists), 40)
-        self.assertGreaterEqual(classes.count("domain_tcp_tls"), 18)
+        self.assertGreaterEqual(classes.count("plain_domain_sni"), 18)
         self.assertLessEqual(classes.count("reality_tcp"), 22)
 
     def test_globalping_body_has_no_conflicting_global_limit(self):
@@ -618,7 +638,7 @@ class IranTop10Tests(unittest.TestCase):
             self.assertFalse(run_scan.schedule_guard_skip(path, 50, now))
 
     def test_hourly_message_is_count_only(self):
-        top10 = [make_result(f"cfg-{i}", iran="home", speed=10-i)
+        top10 = [make_plain(f"cfg-{i}", iran="home", speed=10-i)
                  for i in range(3)]
         message = run_scan.build_telegram_message(
             {"fetched": 100, "after_dedup": 80, "working": 20,
@@ -651,7 +671,7 @@ class IranTop10Tests(unittest.TestCase):
                                  "flow": "xtls-rprx-vision"}
         self.assertTrue(run_scan.is_plain_tcp_tls(plain.config))
         self.assertEqual(run_scan.config_pattern_class(plain.config),
-                         "plain_tcp_tls")
+                         "plain_ip_no_sni")
         self.assertGreater(run_scan.iran_reachability_score(plain.config),
                            run_scan.iran_reachability_score(ws.config) + 40)
         ranked = run_scan.sort_usable([ws, reality, plain])
@@ -682,7 +702,208 @@ class IranTop10Tests(unittest.TestCase):
         self.assertLessEqual(ws_count, run_scan.TOP_MAX_WS)
         plain_count = sum(1 for r in shown
                           if run_scan.is_plain_tcp_tls(r.config))
-        self.assertGreaterEqual(plain_count, 6)
+        self.assertGreaterEqual(plain_count, 8)
+
+    def test_non_plain_capped_at_two_in_qualified_list(self):
+        plain = [make_plain(f"np-plain-{i}", iran="home",
+                            speed=10 + i) for i in range(8)]
+        junk = []
+        for i in range(10):
+            r = make_result(f"np-reality-{i}", iran="home",
+                            speed=200 - i, host=f"198.51.100.{i+1}")
+            junk.append(r)
+            w = make_result(f"np-ws-{i}", iran="home", speed=190 - i,
+                            host=f"ws{i}.example.com")
+            w.config.params = {"security": "tls", "type": "ws",
+                               "sni": f"ws{i}.example.com"}
+            junk.append(w)
+        for i, r in enumerate(plain + junk):
+            r.exit_ip = f"192.0.2.{i + 1}"
+            r.ip_asn = f"AS{65200 + i} Example"
+        shown, _h, mode, _c = run_scan.select_strict_top(
+            plain + junk, limit=10)
+        self.assertEqual(mode, "qualified")
+        self.assertEqual(len(shown), 10)
+        non_plain = [r for r in shown
+                     if run_scan.pattern_tier(r.config) == 2]
+        self.assertLessEqual(len(non_plain), 2)
+        self.assertGreaterEqual(
+            sum(1 for r in shown
+                if run_scan.is_plain_tcp_tls(r.config)), 8)
+
+    def test_plain_lookalikes_are_not_plain(self):
+        cases = []
+        ip_borrowed = make_plain("look-ip", domain=False,
+                                 iran="home", speed=50)
+        ip_borrowed.config.params["sni"] = "www.example.com"
+        cases.append(ip_borrowed)
+        domain_no_sni = make_plain("look-domain", iran="home",
+                                   speed=50)
+        del domain_no_sni.config.params["sni"]
+        cases.append(domain_no_sni)
+        vmess = make_plain("look-vmess", iran="home", speed=50)
+        vmess.config.protocol = "vmess"
+        cases.append(vmess)
+        for r in cases:
+            self.assertFalse(run_scan.is_plain_tcp_tls(r.config),
+                             r.config.name)
+            self.assertEqual(run_scan.pattern_tier(r.config), 2)
+
+    def test_fp_chrome_and_any_port_plain_ranking(self):
+        chrome = make_plain("fp-chrome", port=9443, fp="chrome",
+                            iran="home", speed=10)
+        plain443 = make_plain("fp-none", port=443, iran="home",
+                              speed=10)
+        ip_high = make_plain("ip-high", domain=False, port=15230,
+                             iran="home", speed=10,
+                             host="203.0.113.7")
+        self.assertTrue(run_scan.is_plain_tcp_tls(chrome.config))
+        self.assertTrue(run_scan.is_plain_tcp_tls(ip_high.config))
+        self.assertGreater(
+            run_scan.iran_reachability_score(chrome.config),
+            run_scan.iran_reachability_score(plain443.config))
+        ranked = run_scan.sort_usable([ip_high, plain443, chrome])
+        # Domain/SNI tier beats IP tier; chrome beats no-fp in tier.
+        self.assertEqual([r.config.name for r in ranked],
+                         ["fp-chrome", "fp-none", "ip-high"])
+
+    def test_tls_contradiction_and_evidence_ranking(self):
+        bad_tls = make_plain("bad-tls", iran="home", speed=100)
+        bad_tls.gp_ok, bad_tls.gp_tested = 5, 5
+        bad_tls.tls_ok, bad_tls.tls_tested = 0, 3
+        self.assertFalse(run_scan.is_strictly_qualified(bad_tls))
+        strong = make_plain("strong-ev", iran="home", speed=5)
+        strong.gp_ok, strong.gp_tested = 5, 5
+        strong.tls_ok, strong.tls_tested = 3, 3
+        weak = make_plain("weak-ev", iran="home", speed=100)
+        weak.gp_ok, weak.gp_tested = 3, 5
+        ranked = run_scan.sort_usable([weak, strong])
+        self.assertEqual(ranked[0].config.name, "strong-ev")
+
+    def test_qualification_continues_for_plain_target(self):
+        # First batches qualify only non-plain; scan must keep
+        # batching until plain target met or budget ends.
+        candidates = []
+        for i in range(10):
+            r = make_result(f"cont-reality-{i}", speed=20,
+                            host=f"198.51.100.{i+1}")
+            r.exit_ip = f"192.0.2.{i+1}"
+            candidates.append(r)
+        for i in range(20):
+            r = make_plain(f"cont-plain-{i}", speed=-1,
+                           latency=100 + i)
+            r.speed_status = "unknown"
+            r.exit_ip = f"192.0.2.{50+i}"
+            candidates.append(r)
+        probed = []
+
+        def speed_fn(batch, retry=False):
+            for r in batch:
+                r.speed_status = "ok"; r.speed_mbps = 15
+
+        def gp_fn(batch):
+            probed.extend(r.config.name for r in batch)
+            for r in batch:
+                r.gp_ok, r.gp_tested = 4, 5
+            return {"checked": len(batch), "reachable": len(batch),
+                    "unreachable": 0, "unknown": 0,
+                    "rate_limited": False}
+
+        def iran_fn(batch):
+            return {"checked": 0, "reachable": 0, "unreachable": 0,
+                    "unknown": len(batch), "nodes": 0,
+                    "rate_limited": False}
+
+        _t, stats = run_scan.qualify_candidates(
+            candidates, speed_fn, iran_fn, gp_fn, target=10,
+            plain_target=8, batch_size=10, probe_batch_size=10,
+            iran_max=0, globalping_max=40, log_fn=lambda *_: None)
+        self.assertGreaterEqual(stats["plain_qualified"], 8)
+        self.assertTrue(any(n.startswith("cont-plain")
+                            for n in probed))
+
+    def test_source_success_learning_bonus(self):
+        state = {"version": 1, "configs": {}, "source_stats": {}}
+        shown = [make_plain("learn-1", iran="home", speed=10,
+                            source_id="good-src",
+                            source_label="good-src")]
+        run_scan.update_state(state, shown, now_ts=1000)
+        self.assertEqual(
+            state["source_stats"]["good-src"]["shown_plain"], 1)
+        cand = make_plain("learn-2", source_id="good-src",
+                          source_label="good-src")
+        other = make_plain("learn-3", source_id="new-src",
+                           source_label="new-src")
+        run_scan.annotate_source_success([cand, other], state)
+        self.assertGreater(cand.source_success_bonus, 0)
+        self.assertEqual(other.source_success_bonus, 0)
+
+    def test_finalist_pool_plain_across_sources_dedup_hostport(self):
+        items = []
+        for src in range(41):
+            r = make_plain(f"src{src}-plain", latency=500,
+                           source_id=f"s{src}",
+                           source_label=f"s{src}")
+            items.append(r)
+            dup = make_plain(f"src{src}-dup", latency=100,
+                             source_id=f"s{src}",
+                             source_label=f"s{src}",
+                             host=f"src{src}-plain.example.com")
+            items.append(dup)
+        for i in range(100):
+            items.append(make_result(
+                f"fill-reality-{i}", latency=10,
+                host=f"198.51.100.{i+1}", source_id="big",
+                source_label="big"))
+        pool = run_scan.select_finalists(items, cap=60)
+        plain_sources = {r.config.source_id for r in pool
+                         if run_scan.pattern_tier(r.config) < 2}
+        self.assertEqual(len(plain_sources), 41)
+        host_ports = [(r.config.host, r.config.port) for r in pool]
+        self.assertEqual(len(host_ports), len(set(host_ports)))
+
+
+    def test_by_country_strict_plain_cap_and_counts(self):
+        items = []
+        for i in range(12):
+            r = make_plain(f"de-{i}", iran="home", speed=20 - i,
+                           country="DE")
+            r.exit_ip = f"192.0.2.{i+1}"; r.ip_asn = f"AS{65300+i} X"
+            items.append(r)
+        for i in range(5):
+            r = make_result(f"de-reality-{i}", iran="home",
+                            speed=100 - i, country="DE",
+                            host=f"198.51.100.{i+1}")
+            r.exit_ip = f"192.0.2.{50+i}"; r.ip_asn = f"AS{65400+i} X"
+            items.append(r)
+        weak = make_plain("us-weak", iran="unknown", speed=99,
+                          country="US")
+        items.append(weak)
+        payload = run_scan.build_latest_by_country_payload(
+            items, generated_at="2026-12-26T00:00:00+00:00")
+        self.assertEqual(set(payload["counts"]),
+                         set(run_scan.COUNTRY_CODES))
+        self.assertEqual(payload["counts"]["DE"], 10)
+        self.assertEqual(payload["counts"]["US"], 0)  # no padding
+        de_items = payload["countries"]["DE"]["items"]
+        non_plain = [i for i in de_items
+                     if not i["pattern"].startswith("plain_")]
+        self.assertLessEqual(len(non_plain), 2)
+        self.assertTrue(all(i["qualified"] for i in de_items))
+        self.assertEqual(payload["countries"]["DE"]["name_fa"], "آلمان")
+
+    def test_write_latest_by_country_file(self):
+        top = [make_plain("w-de", iran="home", speed=10, country="DE")]
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = run_scan.write_latest_top10(
+                top, [tmp], generated_at="2026-12-26T00:00:00+00:00",
+                qualified_pool=top)
+            with open(os.path.join(tmp, "latest_by_country.json"),
+                      encoding="utf-8") as fh:
+                by_country = json.load(fh)
+        self.assertEqual(by_country["counts"]["DE"], 1)
+        self.assertEqual(payload["country_counts"]["DE"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

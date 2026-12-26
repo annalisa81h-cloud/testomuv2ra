@@ -20,6 +20,7 @@ import {
   countryKeyboard,
   formatCountryMessages,
   formatStatusMessage,
+  publicStatus,
   ProxyStore,
 } from "../telegram_webhook/worker.js";
 
@@ -408,6 +409,15 @@ console.log("precomputed proxy tests passed");
     message: { text: "/status", chat: { id: 999 }, from: { id: 888 } },
   }, storeEnv2, fetch2);
   assert.equal(statusResult.action, "status");
+  // Public aggregate status: pattern totals only, ASN stripped.
+  const pub = publicStatus({ proxy_count: 10,
+    proxy_generated_at: "2026-12-26T12:00:00Z",
+    feedback: { "config:ss": { ok: 1, bad: 2 } },
+    browser_agg: { "ss|12345": { n: 3, ok: 1, ms_total: 10 },
+                   "ss|678": { n: 2, ok: 2, ms_total: 5 } } });
+  assert.equal(pub.proxy_count, 10);
+  assert.deepEqual(pub.browser_by_pattern.ss, { n: 5, ok: 3 });
+  assert.equal(JSON.stringify(pub).includes("12345"), false);
 }
 console.log("countries/feedback/status tests passed");
 

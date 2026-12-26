@@ -53,7 +53,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-exact-pipeline-top100-12"
+SCAN_VERSION = "2026-12-26-iran-throughput-13"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -67,7 +67,11 @@ TUNNEL_WORKERS = 80
 STAGE1_TUNNEL_TIMEOUT = 6
 STAGE3_TUNNEL_TIMEOUT = 10
 STAGE1_CAP = 100000     # tunnel-test ALL TCP-alive configs
-STAGE1_DEADLINE_SECONDS = 12 * 60
+# 2026-12-26 run: tunnel-testing 24.9k took the full 12m and
+# left only ~5m for Iran probing (37/100 tested). Plain shapes
+# are ordered first, so a 10m tunnel cap loses no plain configs
+# and buys Iran-probe time, which is the binding constraint.
+STAGE1_DEADLINE_SECONDS = 10 * 60
 FINALIST_CAP = 60       # legacy first-batch size / compatibility
 QUALIFICATION_POOL_CAP = 100000  # ALL foreign-passed configs
 QUALIFICATION_BATCH_SIZE = 120  # speed-test batch size
@@ -85,7 +89,7 @@ SPEED_DEADLINE_SECONDS = 180
 DEADLINE_SECONDS = 22 * 60  # workflow timeout is 25 min
 TOP_N = 10
 IRAN_TOP100 = 100       # Iran ping only on 100 best speed-passed
-IRAN_RESERVE_SECONDS = 5 * 60
+IRAN_RESERVE_SECONDS = 7 * 60
 IRAN_TOP_N = 5          # Iran-source section shown first in Telegram
 # Stage-1 tunnel slots reserved for Iran sources (CNT-Cafe,
 # Telegram channels, Alirewa-top100) so big aggregator lists can
@@ -124,7 +128,7 @@ UDP_PROTOCOLS = ("hysteria2", "tuic", "wireguard")
 # are deliberately low. NOTE: per-location limit and the global
 # limit are mutually exclusive in the API; sending both is a 400.
 GLOBALPING_MAX = 70
-GLOBALPING_BATCH_SIZE = 15
+GLOBALPING_BATCH_SIZE = 20
 GLOBALPING_PROBES = 3  # 2/3 majority; more candidates per budget
 GLOBALPING_TLS_MAX = 15
 GLOBALPING_TLS_PROBES = 3
@@ -138,11 +142,14 @@ TOP_MAX_WS = 4            # WS-family share of shown list
 TOP_MAX_GRPC = 2
 TOP_MAX_TLS_TRANSPORT = 6  # ws/grpc/httpupgrade/xhttp combined
 TOP_MAX_PATTERN_BUCKET = 4  # same transport+security+host-type+port-class
-GLOBALPING_WORKERS = 3
-GLOBALPING_DEADLINE_SECONDS = 120
+# 8 workers x ~35s poll: a 20-candidate batch finishes in ~3
+# rounds inside the 90s batch deadline (3 workers needed 7).
+GLOBALPING_WORKERS = 8
+GLOBALPING_DEADLINE_SECONDS = 90
+GLOBALPING_TLS_DEADLINE_SECONDS = 45  # corroboration, not a full batch
 GLOBALPING_POLL_TIMEOUT = 35    # per measurement, create + polling
 GLOBALPING_POLL_INTERVAL = 1.5  # API allows 2 GET/s per measurement
-GLOBALPING_CREATE_DELAY = 1.0   # seconds between creations
+GLOBALPING_CREATE_DELAY = 0.4   # seconds between creations
 # Third Iran-evidence provider: check-host.one documented JSON API
 # (no key; ~20 checks/min and ~200/day per client). Its Iran
 # servers include eyeball and datacenter networks. Budget is tiny
@@ -152,7 +159,7 @@ GLOBALPING_CREATE_DELAY = 1.0   # seconds between creations
 CHECKHOST_ONE_MAX = 8
 CHECKHOST_ONE_PROBES = 5
 CHECKHOST_ONE_CREATE_DELAY = 3.5
-CHECKHOST_ONE_DEADLINE_SECONDS = 90
+CHECKHOST_ONE_DEADLINE_SECONDS = 60
 CHECKHOST_ONE_POLL_TIMEOUT = 25
 CHECKHOST_ONE_POLL_INTERVAL = 1.5
 GLOBALPING_MAGIC = "IR+eyeball-network"
@@ -4028,7 +4035,7 @@ def main(argv=None):
                     "unknown": len(batch), "rate_limited": False}
         return annotate_globalping_tls(
             usable, batch, deadline_seconds=min(
-                GLOBALPING_DEADLINE_SECONDS, remaining))
+                GLOBALPING_TLS_DEADLINE_SECONDS, remaining))
 
     try:
         gp_max = 120 if os.environ.get("GLOBALPING_TOKEN") else GLOBALPING_MAX

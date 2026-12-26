@@ -631,6 +631,27 @@ export async function getStoreStatus(env) {
   } catch { return null; }
 }
 
+// Aggregate-only public status for autonomous health checks:
+// proxy count/age, feedback totals per pattern/channel, and
+// browser-test results merged by pattern (ASN stripped). No
+// hosts, credentials, user/chat IDs or proxy links.
+export function publicStatus(storeStatus) {
+  const browserByPattern = {};
+  for (const [key, agg] of Object.entries(storeStatus?.browser_agg || {})) {
+    const pattern = key.split("|")[0];
+    const cur = browserByPattern[pattern] || { n: 0, ok: 0 };
+    cur.n += agg.n || 0; cur.ok += agg.ok || 0;
+    browserByPattern[pattern] = cur;
+  }
+  return {
+    ok: true,
+    proxy_count: storeStatus?.proxy_count || 0,
+    proxy_generated_at: storeStatus?.proxy_generated_at || null,
+    feedback: storeStatus?.feedback || {},
+    browser_by_pattern: browserByPattern,
+  };
+}
+
 export function formatStatusMessage(top10, storeStatus, now = Date.now()) {
   const lines = ["📊 <b>وضعیت اسکنر</b>"];
   if (top10) {
@@ -1049,6 +1070,9 @@ export default {
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/status.json") {
+      return Response.json(publicStatus(await getStoreStatus(env)));
+    }
     if (request.method === "GET" && url.pathname === "/test") {
       return new Response(testPageHtml(), {
         headers: { "content-type": "text/html; charset=utf-8" } });

@@ -1,24 +1,24 @@
-۱۰ کانفیگ برتر — 2026-12-26T17:05:18+00:00
+۱۰ کانفیگ برتر — 2026-12-26T17:43:09+00:00
 معیار: وصل‌شدن از ایران، بعد سرعت اندازه‌گیری‌شده
 
 
-1. 🇫🇮 فنلاند 1 — iran_home_ok — 5335ms — 2.88 Mbps
-vless://VnexVpn@s.vnexjet.ir:9443?security=tls&encryption=none&headerType=none&fp=chrome&type=tcp&allowInsecure=0&sni=s.vnexjet.ir#%F0%9F%87%AB%F0%9F%87%AE%20%D9%81%D9%86%D9%84%D8%A7%D9%86%D8%AF%201
-2. 🇺🇸 آمریکا 2 — iran_home_ok — 1583ms — 1.50 Mbps
-trojan://7791bb300c8e7840b29e95b062148425@154.23.160.126:8444?allowInsecure=1&fp=chrome#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%202
-3. 🇺🇸 آمریکا 3 — iran_home_ok — 5406ms — 5.76 Mbps
-ss://YWVzLTEyOC1nY206c2hhZG93c29ja3M@173.244.56.9:443?#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%203
-4. 🇺🇸 آمریکا 4 — iran_home_ok — 5199ms — 5.18 Mbps
-ss://YWVzLTEyOC1nY206c2hhZG93c29ja3M@173.244.56.6:443#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%204
-5. 🇳🇱 هلند 5 — iran_home_ok — 207ms — 4.10 Mbps
-ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpvWklvQTY5UTh5aGNRVjhrYTNQYTNB@82.38.31.162:443?type=tcp#%F0%9F%87%B3%F0%9F%87%B1%20%D9%87%D9%84%D9%86%D8%AF%205
-6. 🇬🇧 بریتانیا 6 — iran_home_ok — 5429ms — 0.25 Mbps
-ss://YWVzLTEyOC1nY206c2hhZG93c29ja3M@141.98.101.179:443#%F0%9F%87%AC%F0%9F%87%A7%20%D8%A8%D8%B1%DB%8C%D8%AA%D8%A7%D9%86%DB%8C%D8%A7%206
-7. 🇩🇪 آلمان 7 — iran_home_ok — 1326ms — 3.69 Mbps
-vless://03fcc618-b93d-6796-6aed-8a38c975d581@216.106.187.170:443?encryption=none&type=tcp&security=tls&headerType=none&sni=kuruish.org&fp=chrome&spx=/?TELEGRAM--B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub--TELEGRAM&insecure=1&allowInsecure=1#%F0%9F%87%A9%F0%9F%87%AA%20%D8%A2%D9%84%D9%85%D8%A7%D9%86%207
-8. 🇺🇸 آمریکا 8 — iran_home_ok — 1037ms — 22.69 Mbps
-ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@23.154.136.233:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%208
-9. 🇺🇸 آمریکا 9 — iran_home_ok — 1008ms — 21.11 Mbps
-ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@23.154.136.104:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%209
-10. 🇺🇸 آمریکا 10 — iran_home_ok — 1190ms — 9.07 Mbps
-ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0=@109.104.152.86:19999?type=tcp#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%2010
+1. 🇹🇼 تایوان 1 — alive — 1473ms — 16.20 Mbps
+trojan://V9uirQlKS-ZRd4jw9MbQI9HsMQbyeMo4VHWtfXIj6sk@iikk.j7qe.47mb.a.rros.cc:9444?security=tls&sni=iikk.j7qe.47mb.a.rros.cc&allowInsecure=1#%F0%9F%87%B9%F0%9F%87%BC%20%D8%AA%D8%A7%DB%8C%D9%88%D8%A7%D9%86%201
+2. 🇨🇦 کانادا 2 — alive — 1102ms — 140.09 Mbps
+ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0=@178.93.212.189:19999#%F0%9F%87%A8%F0%9F%87%A6%20%DA%A9%D8%A7%D9%86%D8%A7%D8%AF%D8%A7%202
+3. 🇺🇸 آمریکا 3 — alive — 1143ms — 126.77 Mbps
+ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@38.114.121.182:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%203
+4. 🇺🇸 آمریکا 4 — alive — 308ms — 121.30 Mbps
+ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpUeVdJeTZwYWlGVVg@38.99.82.34:443#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%204
+5. 🇺🇸 آمریکا 5 — alive — 1530ms — 120.20 Mbps
+vmess://eyJ2IjpudWxsLCJwcyI6IvCfh7rwn4e4INii2YXYsduM2qnYpyA1IiwiYWRkIjoiMTUxLjI0NS4xNjguMyIsInBvcnQiOjExMzcxLCJpZCI6IjVjMDQwZjFkLTQ1ZGItNDNiZC04ZDQ2LWU0OTUwZTQzMzczNSIsImFpZCI6IjAiLCJzY3kiOiJhdXRvIiwibmV0IjoidGNwIiwidHlwZSI6bnVsbCwiaG9zdCI6IiIsImFscG4iOm51bGwsInBhdGgiOiIvIiwidGxzIjoidGxzIiwic25pIjoieG1maGxweS5jb20iLCJmcCI6bnVsbCwibmFtZSI6IlVTIPCfh7rwn4e4IHwgQFJheWRpa2FseCB8IEEzMzNEMCJ9#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%205
+6. 🇺🇸 آمریکا 6 — alive — 1156ms — 79.66 Mbps
+ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@185.215.132.18:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%206
+7. 🇺🇸 آمریکا 7 — alive — 1186ms — 70.64 Mbps
+ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@216.106.182.239:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%207
+8. 🇺🇸 آمریکا 8 — alive — 1080ms — 69.47 Mbps
+ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@216.106.178.79:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%208
+9. 🇺🇸 آمریکا 9 — alive — 1222ms — 67.25 Mbps
+ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@23.108.41.71:19999?type=tcp&headerType=none#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%209
+10. 🇨🇦 کانادا 10 — alive — 1090ms — 63.20 Mbps
+ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0=@178.93.212.36:19999#%F0%9F%87%A8%F0%9F%87%A6%20%DA%A9%D8%A7%D9%86%D8%A7%D8%AF%D8%A7%2010

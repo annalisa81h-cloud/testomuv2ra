@@ -54,6 +54,8 @@ import {
   verifyPersonalSubToken,
   validTestHost,
   setupBotMenu,
+  testPageUrlForUser,
+  storeProxies,
 } from "../telegram_webhook/worker.js";
 import { createHmac } from "node:crypto";
 
@@ -784,18 +786,18 @@ console.log("subscription tests passed");
 // --- vmess test-target host bug + full catalog helpers ---
 {
   const vmessJson = Buffer.from(JSON.stringify(
-    { v: "2", ps: "x", add: "203.0.113.9", port: "8443",
+    { v: "2", ps: "x", add: "45.33.32.156", port: "8443",
       id: "00000000-0000-0000-0000-000000000000", net: "tcp", tls: "tls" })
   ).toString("base64");
   const item = { id: "v1", alive: true, pattern: "tls_other",
     config: `vmess://${vmessJson}#x`, display_name: "V" };
   assert.deepEqual(parseConfigHostPort(item),
-    { host: "203.0.113.9", port: 8443 });
+    { host: "45.33.32.156", port: 8443 });
   const targets = extractTestTargets({ items: [item,
     { id: "bad", alive: true, pattern: "tls_other",
       config: "vmess://!!!notbase64!!!", display_name: "B" }] });
   assert.equal(targets.length, 1);
-  assert.equal(targets[0].host, "203.0.113.9");
+  assert.equal(targets[0].host, "45.33.32.156");
   assert.ok(!JSON.stringify(targets).includes("00000000"));
   const payload = { countries: { DE: { code: "DE", name_fa: "آلمان",
     flag: "🇩🇪", count: 2, alive_count: 1,
@@ -1403,3 +1405,335 @@ console.log("qa proxy cooldown regression passed");
 console.log("qa alive-sub/host regressions passed");
 assert.match(testPageHtml(), /token_expired/);
 console.log("qa auth-note page regression passed");
+
+// --- QA audit round 2 regressions ---
+{
+  const sent = [];
+  const emptyGh = { generated_at: "g", items: [], alive_pool: [],
+    speed_pool: [], countries: {} };
+  const mockFetch = async (url, options = {}) => {
+    const u = String(url); sent.push({ url: u, options });
+    if (u.includes("api.github.com")) {
+      return { ok: true, status: 200, json: async () => emptyGh };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const envQ = { TELEGRAM_BOT_TOKEN: "t", TELEGRAM_WEBHOOK_SECRET: "s",
+    GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t" };
+  const bodies = () => sent.filter((c) => c.url.includes("sendMessage"))
+    .map((c) => JSON.parse(c.options.body));
+
+  // Personal features stay private even when chat.type is absent
+  // (negative group id decides); no signed token leaks to a group.
+  assert.equal((await handleUpdate({ message: { text: "/mine",
+    chat: { id: -1001 }, from: { id: 6 } } }, envQ, mockFetch)).action,
+    "mytop50_private_only");
+  assert.equal((await handleUpdate({ message: { text: "/test",
+    chat: { id: -1001 }, from: { id: 6 } } }, envQ, mockFetch)).action,
+    "test_private_only");
+  assert.ok(!JSON.stringify(bodies()).includes("web_app"));
+
+  // Commands addressed to another bot are ignored in groups;
+  // ours (any case) still work.
+  sent.length = 0;
+  assert.equal((await handleUpdate({ message: {
+    text: "/help@SomeOtherBot",
+    chat: { id: -1001, type: "supergroup" }, from: { id: 6 } } },
+    envQ, mockFetch)).ignored, true);
+  assert.equal(bodies().length, 0);
+  assert.equal((await handleUpdate({ message: {
+    text: "/HELP@muv2tester_bot",
+    chat: { id: 5, type: "private" }, from: { id: 6 } } },
+    envQ, mockFetch)).action, "help");
+
+  // Empty top50 must not advertise an alive sub link.
+  sent.length = 0;
+  const emptyTop50 = await handleUpdate({ message: { text: "/top50",
+    chat: { id: 5, type: "private" }, from: { id: 6 } } },
+    envQ, mockFetch);
+  assert.equal(emptyTop50.count, 0);
+  assert.ok(!bodies()[0].text.includes("/sub/alive"));
+
+  // Empty countries: reply keyboard, never an empty inline_keyboard
+  // (Telegram rejects it).
+  sent.length = 0;
+  await handleUpdate({ message: { text: "/countries",
+    chat: { id: 5, type: "private" }, from: { id: 6 } } },
+    envQ, mockFetch);
+  assert.ok(bodies()[0].reply_markup.keyboard);
+  assert.equal(bodies()[0].reply_markup.inline_keyboard, undefined);
+
+  // Counts-only by-country catalog falls back to alive pools.
+  const countsOnlyFetch = async (url, options = {}) => {
+    const u = String(url); sent.push({ url: u, options });
+    if (u.includes("latest_by_country")) {
+      return { ok: true, status: 200, json: async () => ({
+        generated_at: "g", total: 4000,
+        countries: { DE: { code: "DE", count: 4000 } } }) };
+    }
+    if (u.includes("api.github.com")) {
+      return { ok: true, status: 200, json: async () => ({
+        generated_at: "g", countries: { DE: { count: 4000 } },
+        alive_pool: [{ id: "d1", alive: true, country_code: "DE",
+          country_name_fa: "آلمان", pattern: "plain_domain_sni",
+          config: "vless://u@de.example.com:443#d" }],
+        speed_pool: [], items: [] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  sent.length = 0;
+  await handleUpdate({ message: { text: "/countries",
+    chat: { id: 5, type: "private" }, from: { id: 6 } } },
+    envQ, countsOnlyFetch);
+  assert.ok(JSON.stringify(bodies()[0].reply_markup)
+    .includes("country:DE:0"));
+
+  // One failing chunk must not lose the rest of the list.
+  const topPayload = { generated_at: "g", items: Array.from(
+    { length: 10 }, (_, i) => ({ id: `c${i}`, display_name: `c${i}`,
+      config: `vless://u@h${i}.example.com:443#${i}`,
+      pattern: "plain_domain_sni", latency_ms: 50, speed_mbps: 10,
+      alive: true })) };
+  sent.length = 0;
+  const flakyFetch = async (url, options = {}) => {
+    const u = String(url); sent.push({ url: u, options });
+    if (u.includes("api.github.com")) {
+      return { ok: true, status: 200, json: async () => topPayload };
+    }
+    if (u.includes("sendMessage")
+        && JSON.parse(options.body).text.includes("c9")) {
+      return { ok: false, status: 400,
+        json: async () => ({ ok: false, description: "too long" }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const partial = await handleUpdate({ message: {
+    text: "دریافت ۱۰ کانفیگ برتر",
+    chat: { id: 5, type: "private" }, from: { id: 6 } } },
+    envQ, flakyFetch);
+  assert.equal(partial.action, "top10");
+  assert.equal(partial.failed, 1);
+  assert.ok(bodies().some((b) => b.text.includes("c0")));
+  assert.ok(bodies().some((b) => b.text.includes("ارسال نشدن")));
+
+  // A network-failed answerCallbackQuery must not block the action.
+  sent.length = 0;
+  const ansFetch = async (url, options = {}) => {
+    const u = String(url); sent.push({ url: u, options });
+    if (u.includes("answerCallbackQuery")) throw new Error("net down");
+    if (u.includes("api.github.com")) {
+      return { ok: true, status: 200, json: async () => topPayload };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  assert.equal((await handleUpdate({ callback_query: { id: "q9",
+    data: "top10", from: { id: 6 }, message: { chat: { id: 5 } } } },
+    envQ, ansFetch)).action, "top10");
+}
+console.log("qa2 update regressions passed");
+
+{
+  // Proxy extraction: private/huge-secret links dropped, repost is
+  // the freshest sighting, underscore hosts still accepted.
+  const html = [
+    "https://t.me/proxy?server=127.0.0.1&port=443&secret=aa",
+    "https://t.me/proxy?server=192.168.1.1&port=443&secret=aa",
+    `https://t.me/proxy?server=a.example.com&port=443&secret=${"a".repeat(5000)}`,
+    "https://t.me/proxy?server=dup.example.com&port=443&secret=bb",
+    "https://t.me/proxy?server=mid.example.com&port=443&secret=cc",
+    "https://t.me/proxy?server=dup.example.com&port=443&secret=bb",
+    "https://t.me/proxy?server=my_proxy.example.com&port=443&secret=dd",
+  ].map((u) => `<a href="${u}">x</a>`).join("\n");
+  assert.deepEqual(extractProxyLinks(html, "c").map((p) => p.server),
+    ["my_proxy.example.com", "dup.example.com", "mid.example.com"]);
+  // Link-less / malformed stored proxies cannot produce NaN text.
+  const proxyText = formatProxyMessages({ items: [
+    { channel: "c", link: "https://t.me/proxy?server=x.example.com&port=443&secret=aa",
+      tcp: { ok: "x", tested: 5, latency: "y" } },
+    { channel: "c" }] }).join("\n");
+  assert.match(proxyText, /1 پروکسی/);
+  assert.doesNotMatch(proxyText, /NaN/);
+
+  // Test-host hardening: octal IPv4, invalid/mapped/documentation
+  // IPv6 and reserved names rejected; public literals accepted.
+  for (const bad of ["0177.0.0.1", "1:2:3", "12345::1", "::ffff:7f00:1",
+      "2001:db8::1", "fe80::1", "fd00::1", "::1", "203.0.113.9",
+      "198.51.100.2", "foo.internal", "a".repeat(64) + ".example.com"]) {
+    assert.equal(validTestHost(bad), "", bad);
+  }
+  assert.equal(validTestHost("::ffff:808:808"), "::ffff:808:808");
+  assert.equal(validTestHost("2606:4700:4700::1111"),
+    "2606:4700:4700::1111");
+
+  // Catalog test-target cache is per payload, not generated_at+total.
+  const mkCat = (host) => ({ generated_at: "g", total: 1, countries: {
+    DE: { code: "DE", name_fa: "x", flag: "", count: 1,
+      links: `vless://u@${host}:443#a`, flags: "2", types: "0" } } });
+  assert.equal(extractCatalogTestTargets(mkCat("one.example.com"))[0].host,
+    "one.example.com");
+  assert.equal(extractCatalogTestTargets(mkCat("two.example.com"))[0].host,
+    "two.example.com");
+
+  // Null / config-less items and newline injection are filtered.
+  assert.match(formatTop10Messages({ items: [null, { id: "x" }] })[0],
+    /فعلاً/);
+  assert.equal(Buffer.from(subscriptionBody(
+    [{ config: "vless://a\nvless://evil" }]), "base64").toString(), "");
+  assert.doesNotMatch(formatStatusMessage(
+    { items: [], generated_at: "g", catalog_total: "<b>x</b>",
+      type_counts: { plain: "<i>y</i>" } }, null), /<b>x<\/b>|<i>y<\/i>/);
+
+  // Test URL: stale t= replaced, token stays before the fragment.
+  const testUrl = await testPageUrlForUser(
+    { TELEGRAM_WEBHOOK_SECRET: "s",
+      TEST_PAGE_URL: "https://x/test?t=old#frag" }, 6);
+  assert.ok(testUrl.startsWith("https://x/test?t="));
+  assert.ok(testUrl.endsWith("#frag"));
+  assert.equal((testUrl.match(/t=/g) || []).length, 1);
+  assert.ok(!testUrl.includes("t=old"));
+
+  // Test page: apiBase cannot break out of the inline script, the
+  // start loop re-checks the exit country, batches are no-store.
+  assert.doesNotMatch(testPageHtml("</script><script>alert(1)"),
+    /<\/script><script>alert/);
+  assert.match(testPageHtml(), /b\.exit\.country!=='IR'/);
+  assert.match(testPageHtml(), /cache:'no-store'/);
+
+  // storeProxies failure is reported, not thrown (cron path).
+  assert.equal(await storeProxies({ PROXY_STORE: {
+    idFromName: () => "id",
+    get: () => ({ fetch: async () => { throw new Error("do down"); } }),
+  } }, { items: [{ channel: "c" }] }), false);
+}
+console.log("qa2 unit regressions passed");
+
+{
+  const storage = new Map();
+  const store = new ProxyStore({ storage: {
+    get: async (k) => storage.get(k), put: async (k, v) => storage.set(k, v) } });
+  const envS = { TELEGRAM_BOT_TOKEN: "t", TELEGRAM_WEBHOOK_SECRET: "wh",
+    GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t",
+    PROXY_STORE: { idFromName: () => "id", get: () => ({
+      fetch: (url, options = {}) => store.fetch(new Request(url, options)) }) } };
+  const sent = [];
+  const mockFetch = async (url, options = {}) => {
+    const u = String(url); sent.push({ url: u, options });
+    if (u.includes("api.github.com")) {
+      return { ok: true, status: 200, json: async () => ({
+        generated_at: "g", items: [], alive_pool: [], speed_pool: [],
+        countries: {} }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const bodies = () => sent.filter((c) => c.url.includes("sendMessage"))
+    .map((c) => JSON.parse(c.options.body));
+
+  // Feedback dedupe is per chat: same message_id in two chats both
+  // count, a repeat in the same chat does not.
+  const vote = (chatId) => handleUpdate({ callback_query: {
+    id: `v${chatId}-${Math.random()}`, data: "fb:config:ss:ok",
+    from: { id: 6 }, message: { chat: { id: chatId }, message_id: 7 } } },
+    envS, mockFetch);
+  await vote(111); await vote(222); await vote(111);
+  assert.equal(storage.get("feedback")["config:ss"].ok, 2);
+
+  // Personal single: never to a group, never after the 14d window.
+  const userHash = await hashUserId(6, "wh");
+  storage.set(`user:${userHash}`, { top: [{ id: "cfgX", ms: 10,
+    ts: Date.now(), config: "vless://u@personal.example.com:443#p" }] });
+  const single = (chatId) => handleUpdate({ callback_query: {
+    id: `s${chatId}`, data: "single:cfgX", from: { id: 6 },
+    message: { chat: { id: chatId } } } }, envS, mockFetch);
+  sent.length = 0;
+  assert.equal((await single(-1001)).action, "single_missing");
+  assert.ok(!JSON.stringify(bodies()).includes("personal.example.com"));
+  assert.equal((await single(5)).action, "single");
+  storage.set(`user:${userHash}`, { top: [{ id: "cfgX", ms: 10,
+    ts: Date.now() - 20 * 86400e3,
+    config: "vless://u@personal.example.com:443#p" }] });
+  assert.equal((await single(5)).action, "single_missing");
+
+  // Personal sub tolerates a trailing slash.
+  storage.set(`user:${userHash}`, { top: [{ id: "cfgX", ms: 10,
+    ts: Date.now(), config: "vless://u@personal.example.com:443#p" }] });
+  const tok = await personalSubToken(envS, userHash,
+    Math.floor(Date.now() / 1000) + 3600);
+  const slashRes = await handleSubscription(
+    new Request(`https://x/sub/mine/${tok}/`), envS);
+  assert.equal(slashRes.status, 200);
+  assert.equal(slashRes.headers.get("x-config-count"), "1");
+
+  // Test-report: duplicate ids recorded once; non-IR rejected
+  // before any catalog fetch.
+  let ghCalls = 0;
+  const countingFetch = async () => {
+    ghCalls += 1;
+    return new Response(JSON.stringify({ generated_at: "g",
+      countries: {}, items: [], alive_pool: [], speed_pool: [] }),
+      { status: 200 });
+  };
+  const dupReq = new Request("https://x/api/test-report", {
+    method: "POST", body: JSON.stringify({ reports: [
+      { id: "cfg1", pattern: "ss", outcome: "ok", ms: 10 },
+      { id: "cfg1", pattern: "ss", outcome: "ok", ms: 10 },
+      { id: "cfg2", pattern: "ss", outcome: "timeout", ms: 10 }] }) });
+  dupReq.cf = { country: "IR", asn: 1 };
+  const dupData = await (await handleTestReport(
+    dupReq, envS, countingFetch)).json();
+  assert.equal(dupData.recorded, 2);
+  ghCalls = 0;
+  const foreignReq = new Request("https://x/api/test-report", {
+    method: "POST", body: JSON.stringify({ reports: [
+      { id: "cfg1", pattern: "ss", outcome: "ok", ms: 10 }] }) });
+  foreignReq.cf = { country: "DE", asn: 1 };
+  const foreignData = await (await handleTestReport(
+    foreignReq, envS, countingFetch)).json();
+  assert.equal(foreignData.recorded, 0);
+  assert.equal(ghCalls, 0);
+
+  // Test-batch: limit=0 clamps to 1 (not the 300 default), no-store.
+  const batchCatalog = { generated_at: "g", total: 3, countries: { DE: {
+    code: "DE", name_fa: "آلمان", flag: "", count: 3, alive_count: 3,
+    links: [0, 1, 2].map((i) => `vless://u@h${i}.example.com:443#${i}`)
+      .join("\n"), flags: "222", types: "111" } } };
+  const batchRes = await handleTestBatch(
+    new Request("https://x/api/test-batch?limit=0"),
+    { GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t" },
+    async () => new Response(JSON.stringify(batchCatalog),
+      { status: 200 }));
+  assert.equal((await batchRes.json()).targets.length, 1);
+  assert.equal(batchRes.headers.get("cache-control"), "no-store");
+
+  // Type pagination totals use the deduped list: no phantom page.
+  const dupLinks = [...Array.from({ length: 49 },
+    (_, i) => `vless://u@h${i}.example.com:443#${i}`),
+    ...Array(11).fill("vless://u@h0.example.com:443#0")];
+  const dupCatalog = { generated_at: "g", total: 60, countries: { DE: {
+    code: "DE", name_fa: "آلمان", flag: "", count: 60, alive_count: 60,
+    links: dupLinks.join("\n"), flags: "2".repeat(60),
+    types: "1".repeat(60) } } };
+  sent.length = 0;
+  const typeFetch = async (url, options = {}) => {
+    const u = String(url); sent.push({ url: u, options });
+    if (u.includes("api.github.com")) {
+      return { ok: true, status: 200, json: async () => dupCatalog };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const typeRes = await handleUpdate({ callback_query: { id: "t1",
+    data: "type:reality:0", from: { id: 6 },
+    message: { chat: { id: 5 } } } }, envS, typeFetch);
+  assert.equal(typeRes.total, 49);
+  assert.ok(!JSON.stringify(bodies()).includes("type:reality:50"));
+
+  // HEAD / and /status.json routing + headers.
+  const worker = (await import("../telegram_webhook/worker.js")).default;
+  const headRoot = await worker.fetch(
+    new Request("https://x/", { method: "HEAD" }), {}, {});
+  assert.equal(headRoot.status, 200);
+  assert.equal(await headRoot.text(), "");
+  const headStatus = await worker.fetch(
+    new Request("https://x/status.json", { method: "HEAD" }), {}, {});
+  assert.equal(headStatus.headers.get("cache-control"), "no-store");
+}
+console.log("qa2 store/sub regressions passed");

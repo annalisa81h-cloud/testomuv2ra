@@ -238,16 +238,34 @@ class IranTop10Tests(unittest.TestCase):
 
     def test_all_configured_sources_present_once(self):
         sources = run_scan.ordered_preset_sources()
-        self.assertEqual(len(sources), 96)
-        self.assertEqual(len({sid for *_rest, sid in sources}), 96)
+        self.assertEqual(len(sources), 126)
+        self.assertEqual(len({sid for *_rest, sid in sources}), 126)
         labels = [label for _p, label, _url, _sid in sources]
         self.assertEqual(labels.count("Van-sub"), 15)
         self.assertEqual(labels.count("Van-direct"), 1)
         self.assertEqual(
-            sum(1 for label in labels if label.startswith("TG:")), 23)
+            sum(1 for label in labels if label.startswith("TG:")), 33)
         self.assertEqual(len(core.PRESET_SOURCES), 15)
         self.assertEqual(len(core.PRESET_CONFIGS), 20)
-        self.assertEqual(len(core.EXTRA_FREE_SOURCES), 57)
+        self.assertEqual(len(core.EXTRA_FREE_SOURCES), 77)
+        # No duplicate subscription URL or Telegram channel
+        # (case-insensitive) anywhere in the configured sources.
+        urls = [url for _p, _l, url, _sid in sources if url]
+        self.assertEqual(len(urls), len(set(urls)))
+        channels = [c.lower() for c in
+                    run_scan.TELEGRAM_CHANNELS
+                    + run_scan.EXTRA_TELEGRAM_CHANNELS]
+        self.assertEqual(len(channels), 33)
+        self.assertEqual(len(channels), len(set(channels)))
+        # Curated 2026-12-26 lists outrank big aggregators.
+        prio = {}
+        for priority, label, _url, _sid in sources:
+            prio.setdefault(label, priority)
+        self.assertEqual(prio["CAA-iran-verified"], 2)
+        self.assertEqual(prio["morpheus-verified-iran"], 2)
+        self.assertEqual(prio["Matin-super"], 3)
+        self.assertEqual(prio["Surfboard-mixed"], 5)
+        self.assertEqual(prio["kort0881-trojan"], 5)
 
     def test_stage1_per_source_quota_prevents_crowding_out(self):
         big = [make_result(
@@ -1600,6 +1618,212 @@ class AuditRegressionTests(unittest.TestCase):
             {id(slow.config): "DE", id(fast.config): "DE"})
         links = payload["countries"]["DE"]["links"].splitlines()
         self.assertIn("cat-fast.example.com", links[0])
+
+
+class AuditRegression2Tests(unittest.TestCase):
+    """2026-12-26 second audit pass (synthetic data only)."""
+
+    U = "00000000-0000-0000-0000-000000000000"
+
+    def test_dedupe_junk_params_cannot_beat_plain(self):
+        junk = "&".join("j%d=x" % i for i in range(50))
+        plain = core.parse_config(
+            "vless://%s@cdn.example.com:443?security=tls&type=tcp"
+            "&sni=cdn.example.com#plain" % self.U)
+        ws = core.parse_config(
+            "vless://%s@cdn.example.com:443?security=reality&type=ws"
+            "&sni=o.example.com&host=o.example.com&path=%%2F&pbk=abc&%s#ws"
+            % (self.U, junk))
+        for ordered in ([plain, ws], [ws, plain]):
+            out = core.dedup_configs(list(ordered))
+            self.assertEqual(len(out), 1)
+            self.assertTrue(run_scan.is_plain_tcp_tls(out[0]))
+        # security=1 is plain TLS in run_scan; dedupe must agree.
+        alias = core.parse_config(
+            "vless://%s@cdn.example.com:443?security=1&type=tcp"
+            "&sni=cdn.example.com#alias" % self.U)
+        self.assertTrue(run_scan.is_plain_tcp_tls(alias))
+        out = core.dedup_configs([ws, alias])
+        self.assertTrue(run_scan.is_plain_tcp_tls(out[0]))
+
+    def test_per_host_cap_keeps_plain_from_low_priority_source(self):
+        tagged = []
+        for i in range(3):
+            tagged.append((
+                "vless://00000000-0000-0000-0000-00000000000%d@"
+                "same.example.com:443?security=reality&type=tcp"
+                "&sni=o.example.com&pbk=abc#r%d" % (i, i),
+                "TG:X", 0, "TG:X"))
+        tagged.append((
+            "vless://11111111-1111-1111-1111-111111111111@"
+            "same.example.com:443?security=tls&type=tcp"
+            "&sni=same.example.com#plain", "big", 5, "big"))
+        out, _stats = run_scan.prepare_prioritized(
+            tagged, log_fn=lambda _m: None)
+        self.assertEqual(len(out), 3)
+        self.assertTrue(any(run_scan.is_plain_tcp_tls(c) for c in out))
+
+    def test_embedded_slice_reserves_reality_and_grpc(self):
+        links, flags, types = [], "", ""
+        for i in range(350):
+            links.append("vless://%s@p%d.example.com:443"
+                         "?security=tls&type=tcp#x" % (self.U, i))
+            flags += "2"; types += "0"
+        for i in range(50):
+            links.append("vless://%s@r%d.example.com:443"
+                         "?security=reality&type=tcp#x" % (self.U, i))
+            flags += "0"; types += "1"
+        for i in range(50):
+            links.append("vless://%s@g%d.example.com:443"
+                         "?security=tls&type=grpc#x" % (self.U, i))
+            flags += "0"; types += "3"
+        picked = run_scan.select_embedded_indices(links, flags, types)
+        self.assertEqual(len(picked), 300)
+        picked_types = [types[i] for i in picked]
+        self.assertEqual(picked_types.count("1"), 30)   # Reality
+        self.assertEqual(picked_types.count("3"), 30)   # gRPC
+        self.assertEqual(picked_types.count("0"), 240)  # plain first
+        # Plain-only country: reserve backfills, still a full slice.
+        picked = run_scan.select_embedded_indices(
+            links[:350], flags[:350], types[:350])
+        self.assertEqual(len(picked), 300)
+        # Blank interior line must not shift flags/types alignment.
+        picked = run_scan.select_embedded_indices(
+            ["a", "", "b"], "210", "013", cap=10)
+        self.assertEqual(picked, [0, 2])
+
+    def test_catalog_gate_old_shape_and_country_collapse(self):
+        # Previous file predating catalog_total/alive fields.
+        prev = {"country_counts": {"DE": 70000, "??": 7000},
+                "countries": {"DE": {"count": 70000,
+                                     "alive_count": 2000}}}
+        self.assertIsNotNone(run_scan.catalog_gate_reason(
+            prev, {"total": 100, "alive_total": 10,
+                   "counts": {"DE": 100}}))
+        # 106 countries collapsing to 2 at the same total/geo.
+        prev_counts = {"C%d" % i: 700 for i in range(106)}
+        prev_counts["??"] = 7000
+        prev = {"catalog_total": sum(prev_counts.values()),
+                "catalog_alive_total": 2000,
+                "country_counts": prev_counts}
+        total = sum(prev_counts.values())
+        self.assertIsNotNone(run_scan.catalog_gate_reason(
+            prev, {"total": total, "alive_total": 2000,
+                   "counts": {"DE": total - 7000, "??": 7000}}))
+        self.assertIsNone(run_scan.catalog_gate_reason(
+            prev, {"total": total, "alive_total": 2000,
+                   "counts": dict(prev_counts)}))
+        # NaN/inf previous values neither crash nor disarm via %d.
+        self.assertIsNone(run_scan.catalog_gate_reason(
+            {"catalog_total": float("nan"),
+             "catalog_alive_total": float("inf"),
+             "country_counts": {}},
+            {"total": 0, "alive_total": 0, "counts": {}}))
+        # Missing new country counts = geo collapse.
+        self.assertIsNotNone(run_scan.catalog_gate_reason(
+            {"catalog_total": 77000, "catalog_alive_total": 2000,
+             "country_counts": {"DE": 70000, "??": 7000}},
+            {"total": 77000, "alive_total": 2000, "counts": {}}))
+
+    def test_geo_deadline_keeps_completed_and_used_cache(self):
+        import time as _time
+
+        class FakeIndex:
+            def lookup(self, ip):
+                return "DE" if ip.startswith("203.") else ""
+
+        def resolver(host, *_a, **_k):
+            if host == "slow.example.com":
+                _time.sleep(0.5)
+            return [(2, 1, 6, "", ("203.0.113.1", 0))]
+
+        slow = core.parse_config(
+            "vless://%s@slow.example.com:443?security=tls&type=tcp#s"
+            % self.U)
+        fast = core.parse_config(
+            "vless://%s@fast.example.com:443?security=tls&type=tcp#f"
+            % self.U)
+        state = {}
+        geo = run_scan.classify_config_countries(
+            [slow, fast], state=state,
+            deadline=_time.time() + 0.15, index=FakeIndex(),
+            resolver=resolver, log_fn=lambda _m: None)
+        # Fast resolution completed before the deadline and is
+        # kept even though the slow domain was submitted first.
+        self.assertEqual(geo[id(fast)], "DE")
+        self.assertEqual(geo[id(slow)], "")
+        self.assertEqual(state["geo_cache"].get("fast.example.com"),
+                         "DE")
+        # A used cache entry survives the 30k cap.
+        state = {"geo_cache": {
+            "%s%d.example.com" % (chr(97 + i % 26), i): "DE"
+            for i in range(30005)}}
+        state["geo_cache"]["a0.example.com"] = "FR"
+        used = core.parse_config(
+            "vless://%s@a0.example.com:443?security=tls&type=tcp#x"
+            % self.U)
+        run_scan.classify_config_countries(
+            [used], state=state, index=FakeIndex(),
+            resolver=resolver, log_fn=lambda _m: None)
+        self.assertEqual(len(state["geo_cache"]), 30000)
+        self.assertEqual(state["geo_cache"]["a0.example.com"], "FR")
+        # RIR fetch honours a passed deadline without calling out.
+        def forbidden(url, timeout=None):
+            raise AssertionError("fetch past deadline")
+        index, count = run_scan.fetch_ip_country_index(
+            opener=forbidden, deadline=_time.time() - 1)
+        self.assertEqual(count, 0)
+        self.assertEqual(index.lookup("203.0.113.1"), "")
+
+    def test_corrupt_state_never_crashes_scan_stages(self):
+        import time as _time
+        plain = make_plain("corrupt2")
+        # Pre-qualify stages (outside any try in main).
+        run_scan.annotate_source_success(
+            [plain], {"source_stats": {"unknown": "junk"}})
+        run_scan.annotate_source_success(
+            [plain],
+            {"source_stats": {"unknown": {"shown_plain": "junk"}}})
+        state = {"pool": [{"raw": plain.config.raw,
+                           "last_qualified": _time.time(),
+                           "evidence": {"gp_tested": "x"},
+                           "speed_mbps": "junk",
+                           "sustained_mbps": float("inf"),
+                           "tier": "junk"}],
+                 "evidence_cache": {"h:443": {"ts": "junk"}}}
+        run_scan.stamp_pool_evidence([plain], state)
+        self.assertNotEqual(plain.speed_mbps, float("inf"))
+        run_scan.update_pool(state, [])
+        self.assertIsInstance(state["pool"][0]["tier"], int)
+        run_scan.update_evidence_cache(state, [])
+        with self.assertRaises(TypeError):
+            run_scan.annotate_state([], state=None)
+        # update_state with corrupt counters/latency.
+        state = {"configs": {run_scan.config_hash(plain): {
+            "sent_count": "junk", "best_latency_ms": "junk",
+            "first_seen": "junk"}}}
+        run_scan.update_state(state, [plain])
+        entry = state["configs"][run_scan.config_hash(plain)]
+        self.assertEqual(entry["sent_count"], 1)
+        # inf timestamps prune instead of living forever.
+        state = {"configs": {"h": {"last_seen": float("inf")}}}
+        self.assertEqual(
+            run_scan.prune_state(state, 1_800_000_000), 1)
+
+    def test_parallel_and_fetch_past_deadline_submit_nothing(self):
+        import time as _time
+        calls = []
+        out = run_scan.parallel(
+            [1, 2], lambda x: calls.append(x), workers=2,
+            deadline=_time.time() - 1)
+        self.assertEqual(out, [])
+        _time.sleep(0.05)
+        self.assertEqual(calls, [])
+        tagged = run_scan.fetch_prioritized_links(
+            collect_fn=lambda *a, **k: calls.append(1),
+            log_fn=lambda _m: None, deadline=_time.time() - 1)
+        self.assertEqual(tagged, [])
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@ import hashlib
 import html
 import ipaddress
 import json
+import math
 import os
 import re
 import sys
@@ -56,7 +57,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-bot-quality-25"
+SCAN_VERSION = "2026-12-26-sources-26"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -255,6 +256,21 @@ EXTRA_TELEGRAM_CHANNELS = (
     "meliproxyy", "surfboardv2ray", "oneclickvpnkeys", "CAA_V2ray",
     "persianvpnhub", "mtproxy_lists", "VPNBaz", "free1_vpn",
     "V2ray1_Ng",
+    # Verified 2026-12-26 via t.me/s previews, actual scanner
+    # fetch of latest 150 messages (config links counted):
+    # prrofile_purple 742, VmessProtocol 381, v2rayngvpn 178,
+    # configV2rayNG 174, PrivateVPNs 142, DirectVPN 142 (no
+    # overlap with PrivateVPNs), abc_vpn_configs 116, CNTCafe 69
+    # (CNT-Cafe's channel; latest post 2026-11-28), EliV2ray 60,
+    # freeland8 34. Rejected after fetch-check: MsV2ray/beiten/
+    # vpnmasi (0 configs in 150 msgs), ServerNett 1, FOX_VPN66 2,
+    # DigiV2ray 3, FreeVlessVpn/vmessiran/Awlix_ir (<=13), and
+    # stale/preview-disabled v2rayng_fa2, V2rayNGvpni, God_CONFIG,
+    # iSegaro, mahsaamoon1, beta_v2ray, v2rayng_org,
+    # V2Ray_FreedomIran, V2RayOxygen, V2pedia, Shadowlinkserverr.
+    "prrofile_purple", "VmessProtocol", "v2rayngvpn",
+    "configV2rayNG", "PrivateVPNs", "DirectVPN",
+    "abc_vpn_configs", "CNTCafe", "EliV2ray", "freeland8",
 )
 TELEGRAM_MESSAGES_PER_CHANNEL = 150
 TELEGRAM_MAX_PAGES = 8       # ~20 messages/page -> 400 within ~20 pages
@@ -432,7 +448,8 @@ def fetch_telegram_channel(channel,
         })
         try:
             with open_fn(req, timeout=TELEGRAM_FETCH_TIMEOUT) as resp:
-                page_html = resp.read().decode("utf-8", "replace")
+                page_html = resp.read(16 * 1024 * 1024).decode(
+                    "utf-8", "replace")
         except urllib.error.HTTPError as exc:
             log_fn("Telegram channel %s: HTTP %s, skipping%s"
                    % (channel, exc.code,
@@ -488,9 +505,11 @@ def ordered_preset_sources():
     """[(priority, short_label, url_or_None, unique_source_id)].
 
     Every configured source is returned exactly once: CNT-Cafe,
-    3 primary + 7 extra Telegram channels, Alirewa top/full,
+    3 primary + 30 extra Telegram channels, Alirewa top/full,
     morpheus-lite, all 15 PRESET_SOURCES, the 20 PRESET_CONFIGS as
-    one direct source, and every remaining EXTRA_FREE_SOURCES entry.
+    one direct source, and every remaining EXTRA_FREE_SOURCES entry
+    (126 sources total: 92 subscription URLs + 33 Telegram
+    channels + 1 direct).
     """
     out = []
 
@@ -513,16 +532,39 @@ def ordered_preset_sources():
     out.append((3, "Van-direct", None, "Van-direct:direct"))
     add(4, "Alirewa-full", _extra_source("Alirewa/V2ray-Configs (full"))
     used = {url for _p, _l, url, _sid in out if url}
+    # Priority by short label for the 2026-12-26 expansion: small
+    # curated/tested/Iran-verified lists rank with morpheus-lite
+    # (2) or Van's subs (3) so their copy wins dedup and stage-1
+    # ordering over big-aggregator copies of the same config;
+    # big aggregators stay 4-5 and cannot crowd out curated ones
+    # (per-source stage-1 quotas also still apply).
+    label_priority = {
+        "CAA-iran-verified": 2, "morpheus-verified": 2,
+        "morpheus-verified-iran": 2, "morpheus-top": 2,
+        "lagzian-SS-Collector": 3, "PSG-mix": 3, "Matin-super": 3,
+        "morpheus-iran": 3, "Kolandone-lite": 3,
+        "CAA-all": 4, "MhdiTaheri-mix": 4, "Matin-all": 4,
+        "mohammadaz2": 4, "vorz1k": 4, "miladtahanian": 4,
+        "taheri79-mix": 4,
+        "Surfboard-mixed": 5, "kort0881-trojan": 5,
+    }
     for name, url in core.EXTRA_FREE_SOURCES:
         if url not in used:
             short = name.split("/")[0].split(" (")[0]
-            prio = 3 if ("barry-far" in name or "MahanKenway" in name) else 4 if "0xRadikal" in name else 5
+            if short in label_priority:
+                prio = label_priority[short]
+            elif "barry-far" in name or "MahanKenway" in name:
+                prio = 3
+            elif "0xRadikal" in name:
+                prio = 4
+            else:
+                prio = 5
             out.append((prio, short, url, _source_id(name, url)))
     return out
 
 
 FETCH_DEADLINE_SECONDS = 90
-FETCH_WORKERS = 32
+FETCH_WORKERS = 48  # 126 sources; deadline unchanged (90s)
 
 
 def fetch_prioritized_links(collect_fn=None, log_fn=None,
@@ -550,6 +592,10 @@ def fetch_prioritized_links(collect_fn=None, log_fn=None,
         return collect_fn([url], log=log_fn)
 
     fetched = [[] for _ in sources]
+    if deadline is not None and time.time() >= deadline:
+        log_fn("Fetch deadline hit; using 0/%d sources so far"
+               % len(sources))
+        return []
     pool = ThreadPoolExecutor(max_workers=FETCH_WORKERS)
     try:
         futures = {pool.submit(fetch_one, e): i
@@ -598,6 +644,20 @@ OTHER_SOURCE_BONUSES = {
     "Van-sub": 15,
     "Van-direct": 15,
     "Alirewa-full": 10,
+    # 2026-12-26 expansion (see EXTRA_FREE_SOURCES counts):
+    # Iran-verified/tested curated lists below CNT-Cafe/Alirewa
+    # top100 and Telegram, above generic aggregators (0).
+    "CAA-iran-verified": 35,
+    "morpheus-verified-iran": 30,
+    "morpheus-verified": 25,
+    "morpheus-top": 25,
+    "lagzian-SS-Collector": 20,
+    "Matin-super": 20,
+    "PSG-mix": 15,
+    "morpheus-iran": 15,
+    "CAA-all": 10,
+    "MhdiTaheri-mix": 10,
+    "Matin-all": 10,
 }
 
 # Cloudflare IPv4 ranges (public list) — a WS config whose server
@@ -3221,6 +3281,8 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
             iran_top100 = select_iran_top100()
             stats["iran_top100_selected"] = len(iran_top100)
             continue
+        if not time_left():
+            break
         batch = pool[speed_index:speed_index + batch_size]
         speed_index += len(batch)
         stats["batches"] += 1
@@ -3444,10 +3506,19 @@ def config_hash(res_or_raw):
 
 
 def _safe_float(value, default=0.0):
+    """Finite float or default. NaN/inf from a corrupt state or
+    previous payload must not survive: inf last_seen never prunes,
+    inf catalog totals crashed the anti-shrink gate's %d format,
+    and NaN comparisons silently disarmed it."""
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return default
+    return number if math.isfinite(number) else default
+
+
+def _safe_int(value, default=0):
+    return int(_safe_float(value, float(default)))
 
 
 def load_state(path):
@@ -3477,6 +3548,8 @@ def load_state(path):
 
 
 def save_state(path, state):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(state, fh, ensure_ascii=False, sort_keys=True)
@@ -3487,6 +3560,8 @@ def save_state(path, state):
 def prune_state(state, now_ts, max_age_days=STATE_MAX_AGE_DAYS):
     cutoff = now_ts - max_age_days * 86400
     configs = state.get("configs", {})
+    if not isinstance(configs, dict):
+        configs = {}
     kept = {h: e for h, e in configs.items()
             if isinstance(e, dict)
             and _safe_float(e.get("last_seen")) >= cutoff}
@@ -3507,15 +3582,19 @@ def annotate_state(clean, risky=None, state=None, now_ts=None):
     stats. A config is new when its hash was never sent before;
     improved when it was sent before but is now clean or Iran/
     home-reachable and was not before. Prunes stale entries."""
+    if state is None:
+        raise TypeError("annotate_state requires state")
     now_ts = time.time() if now_ts is None else now_ts
     pruned = prune_state(state, now_ts)
     known = state.get("configs", {})
+    if not isinstance(known, dict):
+        known = {}
     stats = {"known": len(known), "new": 0, "improved": 0,
              "pruned": pruned}
-    if state is None:
-        raise TypeError("annotate_state requires state")
     for res in list(clean) + list(risky or []):
         entry = known.get(config_hash(res))
+        if not isinstance(entry, dict):
+            entry = None
         res.is_new = entry is None
         res.state_improved = False
         if entry is None:
@@ -3535,9 +3614,15 @@ def annotate_source_success(results, state):
     shown/qualified in recent scans get a bounded ranking bonus
     (aggregate counts only, no hosts/credentials)."""
     stats = (state or {}).get("source_stats") or {}
+    if not isinstance(stats, dict):
+        stats = {}
     for res in results:
         entry = stats.get(source_id(res)) or {}
-        shown_plain = int(entry.get("shown_plain") or 0)
+        if not isinstance(entry, dict):
+            entry = {}
+        # Corrupt state must never kill the scan (this runs
+        # before qualification, outside any try in main()).
+        shown_plain = max(0, _safe_int(entry.get("shown_plain")))
         res.source_success_bonus = min(20.0, shown_plain * 4.0)
     return stats
 
@@ -3546,32 +3631,51 @@ def update_state(state, shown, now_ts=None):
     """Record configs actually shown in the sent message."""
     now_ts = time.time() if now_ts is None else now_ts
     configs = state.setdefault("configs", {})
+    if not isinstance(configs, dict):
+        configs = state["configs"] = {}
     for res in shown:
         h = config_hash(res)
         entry = configs.get(h) or {}
-        latency = res.latency_ms if res.latency_ms >= 0 else None
+        if not isinstance(entry, dict):
+            entry = {}
+        latency = _safe_float(getattr(res, "latency_ms", -1), -1.0)
+        latency = latency if latency >= 0 else None
         best = entry.get("best_latency_ms")
+        best = _safe_float(best, -1.0) if best is not None else None
+        if best is not None and best < 0:
+            best = None
         if latency is not None:
             best = latency if best is None else min(best, latency)
         entry.update(_status_flags(res))
-        entry["first_seen"] = entry.get("first_seen") or now_ts
+        entry["first_seen"] = _safe_float(
+            entry.get("first_seen")) or now_ts
         entry["last_seen"] = now_ts
         entry["best_latency_ms"] = best
-        entry["sent_count"] = int(entry.get("sent_count") or 0) + 1
+        entry["sent_count"] = max(
+            0, _safe_int(entry.get("sent_count"))) + 1
         configs[h] = entry
         history = state.setdefault("shown_history", [])
+        if not isinstance(history, list):
+            history = []
         history.append({"hash": server_credential_hash(res), "ts": now_ts})
         state["shown_history"] = history[-500:]
         # Aggregate source/pattern learning for next scans.
         source_stats = state.setdefault("source_stats", {})
+        if not isinstance(source_stats, dict):
+            source_stats = state["source_stats"] = {}
         sentry = source_stats.setdefault(source_id(res), {})
-        sentry["shown"] = int(sentry.get("shown") or 0) + 1
+        if not isinstance(sentry, dict):
+            sentry = source_stats[source_id(res)] = {}
+        sentry["shown"] = max(0, _safe_int(sentry.get("shown"))) + 1
         if pattern_tier(res.config) < 2:
             sentry["shown_plain"] = (
-                int(sentry.get("shown_plain") or 0) + 1)
+                max(0, _safe_int(sentry.get("shown_plain"))) + 1)
         pattern = config_pattern_class(res.config)
         patterns = sentry.setdefault("patterns", {})
-        patterns[pattern] = int(patterns.get(pattern) or 0) + 1
+        if not isinstance(patterns, dict):
+            patterns = sentry["patterns"] = {}
+        patterns[pattern] = max(
+            0, _safe_int(patterns.get(pattern))) + 1
         sentry["last_seen"] = now_ts
     prune_state(state, now_ts)
     return state
@@ -3582,9 +3686,13 @@ def prune_pool(state, now_ts=None):
     now_ts = time.time() if now_ts is None else now_ts
     cutoff = now_ts - POOL_TTL_HOURS * 3600
     pool = [e for e in (state.get("pool") or [])
-            if isinstance(e, dict) and e.get("raw")
+            if isinstance(e, dict)
+            and isinstance(e.get("raw"), str) and e["raw"].strip()
             and _safe_float(e.get("last_qualified")) >= cutoff]
     pool.sort(key=lambda e: -_safe_float(e.get("last_qualified")))
+    for entry in pool:
+        if "tier" in entry:
+            entry["tier"] = _safe_int(entry.get("tier"), 4)
     state["pool"] = pool[:POOL_MAX]
     return state["pool"]
 
@@ -3604,24 +3712,35 @@ def stamp_pool_evidence(results, state, now_ts=None):
     cutoff = now_ts - EVIDENCE_CACHE_HOURS * 3600
     by_hash = {config_hash(e["raw"]): e for e in prune_pool(state, now_ts)}
     cache = state.get("evidence_cache") or {}
+    if not isinstance(cache, dict):
+        cache = {}
     stamped = 0
     for res in results:
         entry = by_hash.get(config_hash(res))
         if entry:
             res.pool_member = True
             ev = entry.get("evidence") or {}
-            if float(entry.get("last_qualified") or 0) >= cutoff:
-                if int(ev.get("gp_tested") or 0) < 3:
+            if not isinstance(ev, dict):
+                ev = {}
+            if _safe_float(entry.get("last_qualified")) >= cutoff:
+                if _safe_int(ev.get("gp_tested")) < 3:
                     ev = {**ev, "gp_ok": 0, "gp_tested": 0}
                 for field in ("gp_ok", "gp_tested", "iran_ok",
                               "iran_tested", "tls_ok", "tls_tested",
                               "cho_ok", "cho_tested"):
-                    setattr(res, field, int(ev.get(field) or 0))
-                if entry.get("speed_mbps") is not None:
-                    res.speed_mbps = float(entry["speed_mbps"])
+                    setattr(res, field, max(0, _safe_int(ev.get(field))))
+                # Only stamp finite, non-negative speeds: a corrupt
+                # "junk"/inf value used to crash here (pre-qualify,
+                # outside any try) or poison ranking with inf.
+                speed = _safe_float(entry.get("speed_mbps"), -1.0)
+                if entry.get("speed_mbps") is not None and speed >= 0:
+                    res.speed_mbps = speed
                     res.speed_status = "ok"
-                if entry.get("sustained_mbps") is not None:
-                    res.sustained_mbps = float(entry["sustained_mbps"])
+                sustained = _safe_float(
+                    entry.get("sustained_mbps"), -1.0)
+                if entry.get("sustained_mbps") is not None \
+                        and sustained >= 0:
+                    res.sustained_mbps = sustained
                     res.youtube_ok = bool(entry.get("youtube_ok"))
                     res.https_ok = bool(entry.get("https_ok"))
                     res.usability_status = "ok"
@@ -3629,11 +3748,12 @@ def stamp_pool_evidence(results, state, now_ts=None):
             continue
         cached = cache.get("%s:%d" % (core.norm_host(res.config.host),
                                       res.config.port))
-        if cached and float(cached.get("ts") or 0) >= cutoff:
+        if isinstance(cached, dict) \
+                and _safe_float(cached.get("ts")) >= cutoff:
             for field in ("gp_ok", "gp_tested", "iran_ok",
                           "iran_tested", "tls_ok", "tls_tested",
                           "cho_ok", "cho_tested"):
-                setattr(res, field, int(cached.get(field) or 0))
+                setattr(res, field, max(0, _safe_int(cached.get(field))))
             stamped += 1
     return stamped
 
@@ -3660,23 +3780,27 @@ def update_pool(state, qualified, now_ts=None):
             "source": source_label(res),
             "pattern": config_pattern_class(res.config),
             "tier": pattern_tier(res.config),
-            "speed_mbps": (round(float(res.speed_mbps), 3)
-                           if getattr(res, "speed_mbps", -1) >= 0
+            "speed_mbps": (round(_safe_float(res.speed_mbps), 3)
+                           if _safe_float(
+                               getattr(res, "speed_mbps", -1), -1.0) >= 0
                            else None),
-            "sustained_mbps": (round(float(res.sustained_mbps), 3)
-                               if getattr(res, "sustained_mbps", -1) >= 0
+            "sustained_mbps": (round(_safe_float(res.sustained_mbps), 3)
+                               if _safe_float(
+                                   getattr(res, "sustained_mbps", -1),
+                                   -1.0) >= 0
                                else None),
             "youtube_ok": bool(getattr(res, "youtube_ok", False)),
             "https_ok": bool(getattr(res, "https_ok", False)),
-            "evidence": {f: int(getattr(res, f, 0) or 0) for f in
+            "evidence": {f: max(0, _safe_int(getattr(res, f, 0)))
+                         for f in
                          ("gp_ok", "gp_tested", "iran_ok",
                           "iran_tested", "tls_ok", "tls_tested",
                           "cho_ok", "cho_tested")},
         })
         by_hash[h] = entry
     pool = sorted(by_hash.values(),
-                  key=lambda e: (int(e.get("tier", 4)),
-                                 -float(e.get("last_qualified") or 0)))
+                  key=lambda e: (_safe_int(e.get("tier"), 4),
+                                 -_safe_float(e.get("last_qualified"))))
     state["pool"] = pool[:POOL_MAX]
     return state["pool"]
 
@@ -3684,18 +3808,27 @@ def update_pool(state, qualified, now_ts=None):
 def update_evidence_cache(state, results, now_ts=None):
     now_ts = time.time() if now_ts is None else now_ts
     cutoff = now_ts - EVIDENCE_CACHE_HOURS * 3600
-    cache = {k: v for k, v in (state.get("evidence_cache") or {}).items()
-             if isinstance(v, dict) and float(v.get("ts") or 0) >= cutoff}
+    raw_cache = state.get("evidence_cache") or {}
+    if not isinstance(raw_cache, dict):
+        raw_cache = {}
+    cache = {k: v for k, v in raw_cache.items()
+             if isinstance(v, dict)
+             and _safe_float(v.get("ts")) >= cutoff}
     for res in results:
         if not (getattr(res, "gp_tested", 0) or getattr(res, "iran_tested", 0)
                 or getattr(res, "cho_tested", 0)):
             continue
         cache["%s:%d" % (core.norm_host(res.config.host), res.config.port)] = {
             "ts": now_ts,
-            **{f: int(getattr(res, f, 0) or 0) for f in
+            **{f: max(0, _safe_int(getattr(res, f, 0))) for f in
                ("gp_ok", "gp_tested", "iran_ok", "iran_tested",
                 "tls_ok", "tls_tested", "cho_ok", "cho_tested")}}
-    state["evidence_cache"] = dict(list(cache.items())[-2000:])
+    # Cap by recency, not insertion order: state.json is saved
+    # with sort_keys, so [-2000:] kept alphabetically-last hosts
+    # and evicted just-refreshed entries.
+    freshest = sorted(cache.items(),
+                      key=lambda kv: -_safe_float(kv[1].get("ts")))
+    state["evidence_cache"] = dict(freshest[:2000])
     return state["evidence_cache"]
 
 
@@ -4010,7 +4143,8 @@ def build_latest_by_country_payload(items, generated_at=None,
             datetime.timezone.utc).isoformat(timespec="seconds")
     by_country = select_by_country(items)
     countries = {}
-    for code in sorted(by_country, key=lambda c: -len(by_country[c])):
+    for code in sorted(by_country,
+                       key=lambda c: (-len(by_country[c]), c)):
         _cc, name_fa, country_flag, _dn = country_display(code, 1)
         country_items = _payload_items(by_country[code],
                                        limit=len(by_country[code]))
@@ -4133,6 +4267,7 @@ class IpCountryIndex:
     """Bisect lookup over RIR allocation ranges."""
 
     def __init__(self, ranges):
+        self._lookup_cache = {}
         self.by_version = {}
         for version in (4, 6):
             rows = sorted(r for r in ranges if r[3] == version)
@@ -4150,8 +4285,14 @@ class IpCountryIndex:
                 [r[0] for r in rows], rows, prefix_max_end)
 
     def lookup(self, ip_text):
+        # Thousands of configs share host IPs; the backward scan
+        # over nested allocations is the expensive part, so cache
+        # per address (bounded: one entry per distinct host IP).
+        key = str(ip_text).strip()
+        if key in self._lookup_cache:
+            return self._lookup_cache[key]
         try:
-            addr = ipaddress.ip_address(str(ip_text).strip())
+            addr = ipaddress.ip_address(key)
         except ValueError:
             return ""
         starts, rows, prefix_max_end = self.by_version.get(
@@ -4168,23 +4309,47 @@ class IpCountryIndex:
                 if best_span is None or span < best_span:
                     best, best_span = cc, span
             j -= 1
+        if len(self._lookup_cache) < 200000:
+            self._lookup_cache[key] = best
         return best
 
 
-def fetch_ip_country_index(opener=None, timeout=20):
+def fetch_ip_country_index(opener=None, timeout=20, deadline=None):
     opener = opener or urllib.request.urlopen
+    if deadline is not None:
+        # The geo stage deadline must bound this fetch too: it
+        # used to run a flat 20s-per-file (per-recv, unbounded
+        # body) before the DNS deadline was even consulted,
+        # eating the TCP stage's absolute deadline.
+        timeout = min(timeout, deadline - time.time())
+        if timeout <= 0:
+            return IpCountryIndex([]), 0
 
     def grab(url):
         try:
             with opener(url, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", "replace")
+                return resp.read(64 * 1024 * 1024).decode(
+                    "utf-8", "replace")
         except Exception:
             return ""
 
     ranges = []
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        for text in pool.map(grab, RIR_DELEGATED_URLS):
-            ranges.extend(parse_rir_delegated(text))
+    pool = ThreadPoolExecutor(max_workers=5)
+    try:
+        futures = [pool.submit(grab, url) for url in RIR_DELEGATED_URLS]
+        wait = None
+        if deadline is not None:
+            wait = max(0.0, deadline - time.time())
+        try:
+            for fut in as_completed(futures, timeout=wait):
+                try:
+                    ranges.extend(parse_rir_delegated(fut.result()))
+                except Exception:
+                    pass
+        except Exception:
+            pass  # partial RIR data beats missing the deadline
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return IpCountryIndex(ranges), len(ranges)
 
 
@@ -4198,7 +4363,7 @@ def classify_config_countries(configs, state=None, deadline=None,
     """
     log_fn = log_fn or log
     if index is None:
-        index, range_count = fetch_ip_country_index()
+        index, range_count = fetch_ip_country_index(deadline=deadline)
         log_fn("Geo: %d RIR allocation ranges loaded" % range_count)
     cache = {}
     if isinstance(state, dict) \
@@ -4208,6 +4373,7 @@ def classify_config_countries(configs, state=None, deadline=None,
                  if _norm_country_code(v)}
     result = {}
     domains = {}
+    used_cache = set()
     for cfg in configs:
         host = _domain_of(cfg.host)
         if not host:
@@ -4216,6 +4382,7 @@ def classify_config_countries(configs, state=None, deadline=None,
             result[id(cfg)] = index.lookup(host)
         elif host in cache:
             result[id(cfg)] = cache[host]
+            used_cache.add(host)
         else:
             domains.setdefault(host, []).append(cfg)
 
@@ -4233,27 +4400,48 @@ def classify_config_countries(configs, state=None, deadline=None,
         return host, ""
 
     resolved = 0
-    if domains:
+    if domains and (deadline is None or time.time() < deadline):
         timeout = None
         if deadline is not None:
             timeout = max(0.0, deadline - time.time())
         pool = ThreadPoolExecutor(max_workers=200)
         try:
-            for host, cc in pool.map(resolve, list(domains),
-                                     timeout=timeout):
-                if cc:
-                    cache[host] = cc
-                    resolved += 1
-                for cfg in domains[host]:
-                    result[id(cfg)] = cc
-        except Exception:
-            for host, cfgs in domains.items():
-                for cfg in cfgs:
-                    result.setdefault(id(cfg), cache.get(host, ""))
+            # as_completed, not pool.map: map yields in submission
+            # order, so one slow domain at the front blocked every
+            # completed resolution behind it and the deadline
+            # discarded all of them (and their cache entries).
+            futures = {pool.submit(resolve, host): host
+                       for host in domains}
+            try:
+                for fut in as_completed(futures, timeout=timeout):
+                    try:
+                        host, cc = fut.result()
+                    except Exception:
+                        continue
+                    if cc:
+                        cache[host] = cc
+                        used_cache.add(host)
+                        resolved += 1
+                    for cfg in domains[host]:
+                        result[id(cfg)] = cc
+            except Exception:
+                pass  # deadline: keep whatever completed
         finally:
-            pool.shutdown(wait=False)
+            pool.shutdown(wait=False, cancel_futures=True)
+    for host, cfgs in domains.items():
+        for cfg in cfgs:
+            result.setdefault(id(cfg), cache.get(host, ""))
     if isinstance(state, dict):
-        state["geo_cache"] = dict(list(cache.items())[-30000:])
+        # Keep entries used/resolved this run first: state.json
+        # is saved sort_keys, so [-30000:] evicted alphabetically
+        # -first domains even when they were just used, while
+        # keeping never-used ones.
+        kept = {h: cache[h] for h in used_cache if h in cache}
+        for host, cc in cache.items():
+            if len(kept) >= 30000:
+                break
+            kept.setdefault(host, cc)
+        state["geo_cache"] = kept
     known = sum(1 for v in result.values() if v)
     log_fn("Geo: country for %d/%d configs (%d domains resolved, "
            "%d cached)" % (known, len(configs), resolved, len(cache)))
@@ -4302,7 +4490,7 @@ def build_all_catalog_payload(configs, results_by_cfg_id, geo_map,
             getattr(cfg, "source_priority", 5),
             cfg, flag_digit, type_key, source))
     countries = {}
-    for code in sorted(groups, key=lambda c: -len(groups[c])):
+    for code in sorted(groups, key=lambda c: (-len(groups[c]), c)):
         rows = sorted(groups[code],
                       key=lambda r: (r[0], r[1], r[2], r[3], r[4]))
         _cc, name_fa, country_flag, _dn = country_display(
@@ -4368,6 +4556,65 @@ def format_latest_top10_text(payload):
     return chr(10).join(lines) + chr(10)
 
 
+def select_embedded_indices(links, flags, types, cap=300,
+                            per_type_reserve=30):
+    """Indices for the embedded per-country slice (cap per country).
+
+    Alive plain first, but every non-plain type present in the
+    country reserves slots: previously 300 alive-plain configs
+    filled the whole slice and the Reality/gRPC country+type
+    subscriptions were empty even though type_counts advertised
+    thousands. Reserve is at most half the slice, shared across
+    the non-plain types present; unused reserve backfills with
+    alive plain, so a plain-only country still embeds `cap`."""
+    def flag(i):
+        return flags[i] if i < len(flags) else "0"
+
+    def typ(i):
+        return types[i] if i < len(types) else "9"
+
+    def flag_rank(i):
+        return 0 if flag(i) == "2" else 1 if flag(i) == "1" else 2
+
+    valid = [i for i in range(len(links)) if str(links[i]).strip()]
+    if len(valid) <= cap:
+        return sorted(valid, key=lambda i: (
+            flag_rank(i), 0 if typ(i) == "0" else 1, i))
+    by_type = {}
+    for i in valid:
+        by_type.setdefault(typ(i), []).append(i)
+    non_plain = [t for t in sorted(by_type) if t != "0"]
+    per = 0
+    if non_plain and cap > 1:
+        per = min(per_type_reserve, max(1, (cap // 2) // len(non_plain)))
+    reserve = sum(min(per, len(by_type[t])) for t in non_plain)
+    picked, seen = [], set()
+
+    def take(idxs, limit):
+        for i in idxs:
+            if len(picked) >= limit:
+                return
+            if i not in seen:
+                seen.add(i)
+                picked.append(i)
+
+    # Alive plain, leaving room for the type reserve.
+    take([i for i in valid if flag(i) == "2" and typ(i) == "0"],
+         cap - reserve)
+    # Best (alive, then TCP, then catalog order) of each
+    # non-plain type, Reality/gRPC included.
+    for t in non_plain:
+        best = sorted(by_type[t], key=lambda i: (flag_rank(i), i))
+        already = sum(1 for i in picked if typ(i) == t)
+        take(best, min(cap, len(picked) + max(0, per - already)))
+    # Backfill by overall priority: alive plain remainder, alive
+    # others, TCP-only, then untested in catalog order.
+    take(sorted(valid, key=lambda i: (
+        flag_rank(i), 0 if typ(i) == "0" else 1, i)), cap)
+    return sorted(picked, key=lambda i: (
+        flag_rank(i), 0 if typ(i) == "0" else 1, i))
+
+
 def write_latest_top10(top10, paths, generated_at=None, funnel=None,
                        selection_mode=None, qualified_pool=None,
                        speed_pool_results=None, catalog_payload=None):
@@ -4389,16 +4636,22 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     # Fallback by-country payloads carry counts/items but no
     # total/alive_total; derive them instead of publishing 0
     # (which also disarmed the catalog anti-shrink gate).
-    payload["catalog_total"] = by_country.get("total") or sum(
-        int(v or 0) for v in payload["country_counts"].values())
+    payload["catalog_total"] = _safe_int(
+        by_country.get("total")) or sum(
+        max(0, _safe_int(v))
+        for v in payload["country_counts"].values())
     payload["catalog_alive_total"] = by_country.get("alive_total")
     if payload["catalog_alive_total"] is None:
         payload["catalog_alive_total"] = sum(
-            int(e.get("alive_count") or 0)
+            max(0, _safe_int(e.get("alive_count")))
             if e.get("alive_count") is not None else
-            sum(1 for i in e.get("items") or [] if i.get("alive"))
+            sum(1 for i in e.get("items") or []
+                if isinstance(i, dict) and i.get("alive"))
             for e in (by_country.get("countries") or {}).values()
             if isinstance(e, dict))
+    else:
+        payload["catalog_alive_total"] = max(
+            0, _safe_int(payload["catalog_alive_total"]))
     payload["type_counts"] = by_country.get("type_counts", {})
     # Embed a capped, type-diverse slice of catalog links per
     # country: latest_by_country.json is not committed by the
@@ -4409,10 +4662,16 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     for code, entry in (by_country.get("countries") or {}).items():
         if not isinstance(entry, dict):
             continue
-        links = [x for x in str(entry.get("links") or "").split("\n") if x]
+        # Keep blank interior lines: filtering them would shift
+        # flags/types onto the wrong configs (worker.js relies on
+        # index alignment). Only trailing blanks are dropped.
+        links = str(entry.get("links") or "").split("\n")
+        while links and not links[-1].strip():
+            links.pop()
         flags = str(entry.get("flags") or "")
         types = str(entry.get("types") or "")
-        if not links and entry.get("items"):
+        if not any(x.strip() for x in links) and entry.get("items"):
+            links, flags, types = [], "", ""
             # Fallback payload shape: synthesize links/flags/types
             # from items so embedded subs are not silently empty.
             _type_by_transport = {"ws": "2", "httpupgrade": "2",
@@ -4432,41 +4691,7 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
                     types += _type_by_transport.get(
                         _item.get("transport"),
                         _type_by_protocol.get(_item.get("protocol"), "9"))
-        def _flag(i):
-            return flags[i] if i < len(flags) else "0"
-        def _type(i):
-            return types[i] if i < len(types) else "9"
-        picked = []
-        seen_pick = set()
-        def _take(idxs):
-            for i in idxs:
-                if len(picked) >= 300:
-                    return
-                if i not in seen_pick:
-                    seen_pick.add(i); picked.append(i)
-        # Alive plain first, then alive others, then TCP-only:
-        # plain-first must not be diluted by type round-robin.
-        _take([i for i in range(len(links))
-               if _flag(i) == "2" and _type(i) == "0"])
-        _take([i for i in range(len(links)) if _flag(i) == "2"])
-        _take([i for i in range(len(links)) if _flag(i) == "1"])
-        # Remaining slots: per-type round-robin so Reality/gRPC
-        # subs are never empty when the catalog has them.
-        by_type = {}
-        for i in range(len(links)):
-            if i not in seen_pick:
-                by_type.setdefault(_type(i), []).append(i)
-        while len(picked) < min(300, len(links)):
-            progressed = False
-            for idxs in by_type.values():
-                if idxs and len(picked) < 300:
-                    i = idxs.pop(0)
-                    seen_pick.add(i); picked.append(i); progressed = True
-            if not progressed:
-                break
-        picked.sort(key=lambda i: (
-            0 if _flag(i) == "2" else 1 if _flag(i) == "1" else 2,
-            0 if _type(i) == "0" else 1, i))
+        picked = select_embedded_indices(links, flags, types)
         embedded[code] = {
             **{k: entry.get(k) for k in
                ("code", "name_fa", "flag", "count", "alive_count")},
@@ -4547,10 +4772,15 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
             directory, LATEST_BY_COUNTRY_JSON)
         speed_pool_path = os.path.join(
             directory, LATEST_SPEED_POOL_JSON)
-        for target, text in ((json_path, json_text),
-                             (txt_path, txt_text),
+        # latest_top10.json last: it is the commit marker the
+        # schedule guard and anti-shrink gate read (generated_at /
+        # scan_version / catalog totals). Writing it first meant a
+        # crash mid-write left a fresh guard timestamp over stale
+        # txt/by-country files, skipping the next ~20h of scans.
+        for target, text in ((txt_path, txt_text),
                              (by_country_path, by_country_text),
-                             (speed_pool_path, speed_pool_text)):
+                             (speed_pool_path, speed_pool_text),
+                             (json_path, json_text)):
             tmp = target + ".tmp"
             with open(tmp, "w", encoding="utf-8", newline="") as fh:
                 fh.write(text)
@@ -4672,6 +4902,12 @@ def parallel(items, fn, workers, deadline):
     out = []
     if not items:
         return out
+    if deadline is not None and time.time() >= deadline:
+        # Do not even submit: with 77k TCP probes queued past the
+        # deadline, workers still started probing (and DNS
+        # resolving) in the background during later stages.
+        log("Deadline guard hit; stopping this stage early.")
+        return out
     pool = ThreadPoolExecutor(max_workers=max(1, int(workers)))
     try:
         futures = {pool.submit(fn, it): it for it in items}
@@ -4775,35 +5011,96 @@ def catalog_gate_reason(previous, catalog):
     """Why a new catalog must not overwrite the previous one, or
     None. A partial fetch / tunnel-stage / geo failure must not
     replace a good catalog and then lock in for ~20h via the
-    daily guard. Checks total, tunnel-alive and geo-known counts
-    (geo failure alone leaves total unchanged while collapsing
-    every country into "??"). Manual --force bypasses this gate
-    in main(), so a permanently shrunk source set can recover.
+    daily guard. Checks total, tunnel-alive, geo-known and
+    distinct-country counts (geo failure alone leaves total
+    unchanged while collapsing every country into "??").
+    Manual --force bypasses this gate in main(), so a
+    permanently shrunk source set can recover.
+
+    Totals are derived from whichever shape each side carries:
+    the previous latest_top10.json may predate catalog_total /
+    catalog_alive_total (only country_counts + embedded
+    countries), and reading only the explicit fields silently
+    disarmed the gate for exactly that file.
     """
     if not isinstance(previous, dict) or not isinstance(catalog, dict):
         return None
-    def _num(mapping, key):
-        return _safe_float(mapping.get(key))
-    prev_total = _num(previous, "catalog_total")
-    new_total = _num(catalog, "total")
+
+    def counts_of(mapping):
+        for key in ("country_counts", "counts"):
+            value = mapping.get(key)
+            if isinstance(value, dict) and value:
+                return {str(k): max(0.0, _safe_float(v))
+                        for k, v in value.items()}
+        countries = mapping.get("countries")
+        if isinstance(countries, dict) and countries:
+            out = {}
+            for code, entry in countries.items():
+                if isinstance(entry, dict):
+                    out[str(code)] = max(
+                        0.0, _safe_float(entry.get("count")))
+            return out or None
+        return None
+
+    def total_of(mapping, counts, *keys):
+        for key in keys:
+            value = _safe_float(mapping.get(key))
+            if value > 0:
+                return value
+        return sum(counts.values()) if counts else 0.0
+
+    def alive_of(mapping, *keys):
+        for key in keys:
+            value = _safe_float(mapping.get(key))
+            if value > 0:
+                return value
+        alive_counts = mapping.get("alive_counts")
+        if isinstance(alive_counts, dict) and alive_counts:
+            return sum(max(0.0, _safe_float(v))
+                       for v in alive_counts.values())
+        countries = mapping.get("countries")
+        if isinstance(countries, dict):
+            return sum(max(0.0, _safe_float(e.get("alive_count")))
+                       for e in countries.values()
+                       if isinstance(e, dict))
+        return 0.0
+
+    prev_counts = counts_of(previous)
+    new_counts = counts_of(catalog)
+    prev_total = total_of(previous, prev_counts,
+                          "catalog_total", "total")
+    new_total = total_of(catalog, new_counts, "total", "catalog_total")
     if prev_total >= 100 and new_total < prev_total * 0.5:
         return ("total %d < 50%% of previous %d"
                 % (new_total, prev_total))
-    prev_alive = _num(previous, "catalog_alive_total")
-    new_alive = _num(catalog, "alive_total")
+    prev_alive = alive_of(previous, "catalog_alive_total",
+                          "alive_total")
+    new_alive = alive_of(catalog, "alive_total",
+                         "catalog_alive_total")
     if prev_alive >= 50 and new_alive < prev_alive * 0.25:
         return ("alive %d < 25%% of previous %d"
                 % (new_alive, prev_alive))
-    prev_counts = previous.get("country_counts")
-    new_counts = catalog.get("counts")
-    if isinstance(prev_counts, dict) and isinstance(new_counts, dict):
-        prev_known = prev_total - _safe_float(prev_counts.get("??"))
-        new_known = new_total - _safe_float(new_counts.get("??"))
-        if prev_known >= 100 and new_known < prev_known * 0.5:
-            return ("geo-known %d < 50%% of previous %d"
-                    % (new_known, prev_known))
+    if prev_counts:
+        prev_known = prev_total - prev_counts.get("??", 0.0)
+        if prev_known >= 100:
+            if not new_counts:
+                return ("geo-known 0 < 50%% of previous %d "
+                        "(no country counts)" % prev_known)
+            new_known = new_total - new_counts.get("??", 0.0)
+            if new_known < prev_known * 0.5:
+                return ("geo-known %d < 50%% of previous %d"
+                        % (new_known, prev_known))
+        prev_countries = sum(
+            1 for code, n in prev_counts.items()
+            if code != "??" and n > 0)
+        if prev_countries >= 20:
+            new_countries = sum(
+                1 for code, n in (new_counts or {}).items()
+                if code != "??" and n > 0)
+            if new_countries < prev_countries * 0.5:
+                return ("countries %d < 50%% of previous %d"
+                        % (new_countries, prev_countries))
     return None
-
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
@@ -4996,7 +5293,10 @@ def main(argv=None):
 
     def iran_batch(batch):
         nonlocal iran_nodes
-        remaining = deadline - time.time()
+        # Keep the save/telegram reserve: probing used to be
+        # allowed to run right up to the hard deadline,
+        # leaving no time to write the 77k catalog.
+        remaining = deadline - IRAN_RESERVE_SECONDS - time.time()
         if remaining <= 5:
             return {"checked": 0, "reachable": 0, "unreachable": 0,
                     "unknown": len(batch), "nodes": 0,
@@ -5015,7 +5315,10 @@ def main(argv=None):
             nodes=iran_nodes)
 
     def globalping_batch(batch):
-        remaining = deadline - time.time()
+        # Keep the save/telegram reserve: probing used to be
+        # allowed to run right up to the hard deadline,
+        # leaving no time to write the 77k catalog.
+        remaining = deadline - IRAN_RESERVE_SECONDS - time.time()
         if remaining <= 5:
             return {"checked": 0, "reachable": 0, "unreachable": 0,
                     "unknown": len(batch), "rate_limited": False}
@@ -5025,7 +5328,10 @@ def main(argv=None):
             max_checks=len(batch), candidates=batch, reset=False)
 
     def cho_batch(batch):
-        remaining = deadline - time.time()
+        # Keep the save/telegram reserve: probing used to be
+        # allowed to run right up to the hard deadline,
+        # leaving no time to write the 77k catalog.
+        remaining = deadline - IRAN_RESERVE_SECONDS - time.time()
         if remaining <= 5:
             return {"checked": 0, "reachable": 0, "unreachable": 0,
                     "unknown": len(batch), "rate_limited": False}
@@ -5034,7 +5340,10 @@ def main(argv=None):
                 CHECKHOST_ONE_DEADLINE_SECONDS, remaining))
 
     def tls_batch(batch):
-        remaining = deadline - time.time()
+        # Keep the save/telegram reserve: probing used to be
+        # allowed to run right up to the hard deadline,
+        # leaving no time to write the 77k catalog.
+        remaining = deadline - IRAN_RESERVE_SECONDS - time.time()
         if remaining <= 5:
             return {"checked": 0, "reachable": 0, "unreachable": 0,
                     "unknown": len(batch), "rate_limited": False}

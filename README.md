@@ -418,3 +418,29 @@ the whole speed pool (host/port only, no credentials) from the
 user's Iran internet with progress + live sorted results, results
 stored per hashed user id in Durable Object; «۵۰ تای برتر اینترنت
 من» sends his 50 lowest-ping configs, each with «ارسال تکی» button.
+
+## 2026-12-26 source expansion (92 subs + 33 Telegram channels)
+
+Fetch-verified (HTTP 200, decoded/parsed, counts only) and added
+20 subscription sources: CAA-Family iran-verified (457) + all
+(2839), lagzian SS-Collector tested-all (226), itsyebekhe PSG mix
+(292), MhdiTaheri mix (1820), MatinGhanbari super (200) + all
+(3957, 356 plain-shape), mohammadaz2 (282), Kolandone lite (40),
+vorz1k supreme 1-3 (89+85+64), morpheusadam verified (460) /
+verified-iran (62) / top (30) / iran (2645), Surfboard TGParse
+mixed (7616), miladtahanian (282), taheri79 mix (151), kort0881
+clean trojan (2161, 733 plain-shape). Curated/tested lists get
+priority 2-3 + source bonus so their copy wins dedup over
+big-aggregator copies; big aggregators stay priority 4-5.
+Added 10 Telegram channels verified via t.me/s latest-150 fetch:
+prrofile_purple (742 configs), VmessProtocol (381), v2rayngvpn
+(178), configV2rayNG (174), PrivateVPNs (142), DirectVPN (142),
+abc_vpn_configs (116), CNTCafe (69), EliV2ray (60), freeland8
+(34). Totals: 126 sources (92 subscription URLs + 33 Telegram
+channels + 1 direct), no duplicate URLs/channels (test-enforced).
+Fetch deadline unchanged at 90s; FETCH_WORKERS 32 -> 48 so the
+extra sources fit inside it. Rejected after fetch-check: 404s
+(yebekhe mix, lagzian IranConfigCollector), 0-config
+(ndsphonemy), oversized aggregators (Leon406 21k, mirrorrepomagic
+30k, Argh94 13.5k), stale youfoundamin, and Telegram channels
+with 0-13 configs in 150 messages or disabled preview.

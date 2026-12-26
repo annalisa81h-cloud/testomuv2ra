@@ -216,6 +216,62 @@ EXTRA_FREE_SOURCES = (
     ("MahanKenway/vmess", "https://raw.githubusercontent.com/MahanKenway/Freedom-V2Ray/main/configs/vmess.txt"),
     ("MahanKenway/mix_sub", "https://raw.githubusercontent.com/MahanKenway/Freedom-V2Ray/main/configs/mix_sub.txt"),
     ("patterniha/base64", "https://raw.githubusercontent.com/patterniha/Free-Configs/main/configs_base64.txt"),
+    # Verified 2026-12-26 (HTTP 200, decoded + parsed, counts only):
+    # CAA iran-verified 457 (repo claims Iran-connectivity tested,
+    # refreshed 3-hourly), CAA all 2839, lagzian tested-all 226,
+    # PSG mix 292 (82 Telegram channels), MhdiTaheri mix 1820,
+    # MatinGhanbari super 200 / all 3957 (356 plain-shape),
+    # mohammadaz2 282, Kolandone lite 40, vorz1k 89+85+64,
+    # morpheus verified 460 / verified-iran 62 / top 30 / iran
+    # 2645, Surfboard TGParse mixed 7616, miladtahanian 282,
+    # taheri79 mix 151, kort0881 clean trojan 2161 (733 plain).
+    # Small curated/tested lists get priority 2-3 in run_scan so
+    # their copy wins dedup over big-aggregator copies; the big
+    # aggregators stay priority 4-5. Rejected after fetch-check:
+    # yebekhe mix (404), lagzian IranConfigCollector (404),
+    # ndsphonemy mobile (0 configs), Leon406 vless (21k/7.7MB),
+    # mirrorrepomagic EbraSha (30k/6.7MB), Argh94 (13.5k vless),
+    # youfoundamin mixed_iran (stale: Actions banned upstream).
+    ("CAA-iran-verified (CAA-Family/CAA_V2ray)",
+     "https://raw.githubusercontent.com/CAA-Family/CAA_V2ray/main/splitted/iran-verified.txt"),
+    ("CAA-all (CAA-Family/CAA_V2ray)",
+     "https://raw.githubusercontent.com/CAA-Family/CAA_V2ray/main/All-Configs"),
+    ("lagzian-SS-Collector (tested all)",
+     "https://raw.githubusercontent.com/lagzian/SS-Collector/main/configs/subscription-all.b64"),
+    ("PSG-mix (itsyebekhe/PSG)",
+     "https://raw.githubusercontent.com/itsyebekhe/PSG/main/subscriptions/xray/mix"),
+    ("MhdiTaheri-mix (MhdiTaheri/V2rayCollector)",
+     "https://raw.githubusercontent.com/MhdiTaheri/V2rayCollector/main/sub/mix"),
+    ("Matin-super (MatinGhanbari/v2ray-configs)",
+     "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/super-sub.txt"),
+    ("Matin-all (MatinGhanbari/v2ray-configs)",
+     "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/all_sub.txt"),
+    ("mohammadaz2/v2rayConfigsForYou",
+     "https://raw.githubusercontent.com/mohammadaz2/v2rayConfigsForYou/main/configs.txt"),
+    ("Kolandone-lite (Kolandone/v2raycollector)",
+     "https://raw.githubusercontent.com/Kolandone/v2raycollector/main/config_lite.txt"),
+    ("vorz1k/supreme-1",
+     "https://raw.githubusercontent.com/vorz1k/v2box/main/supreme_vpns_1.txt"),
+    ("vorz1k/supreme-2",
+     "https://raw.githubusercontent.com/vorz1k/v2box/main/supreme_vpns_2.txt"),
+    ("vorz1k/supreme-3",
+     "https://raw.githubusercontent.com/vorz1k/v2box/main/supreme_vpns_3.txt"),
+    ("morpheus-verified (morpheusadam/v2ray-config)",
+     "https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/verified.txt"),
+    ("morpheus-verified-iran (morpheusadam/v2ray-config)",
+     "https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/verified-iran.txt"),
+    ("morpheus-top (morpheusadam/v2ray-config)",
+     "https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/top.txt"),
+    ("morpheus-iran (morpheusadam/v2ray-config)",
+     "https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/iran.txt"),
+    ("Surfboard-mixed (Surfboardv2ray/TGParse)",
+     "https://raw.githubusercontent.com/Surfboardv2ray/TGParse/main/splitted/mixed"),
+    ("miladtahanian/V2RayCFGDumper",
+     "https://raw.githubusercontent.com/miladtahanian/V2RayCFGDumper/refs/heads/main/sub.txt"),
+    ("taheri79-mix (taheri79/V2rayCollector)",
+     "https://raw.githubusercontent.com/taheri79/V2rayCollector/main/sub/base64/mix"),
+    ("kort0881-trojan (kort0881/vpn-vless-configs-russia)",
+     "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/data/githubmirror/clean/trojan.txt"),
 )
 FREE_SOURCES_SAFETY_NOTE = (
     "Free public configs run through unknown servers: node operators can "
@@ -594,8 +650,17 @@ def _config_quality_score(cfg):
     """
     params = {str(k).lower(): v for k, v in (cfg.params or {}).items()}
     vmess = {str(k).lower(): v for k, v in (cfg.vmess or {}).items()}
-    score = len(params) + len(vmess)
+    # Cap the parameter-count term: an uncapped count let a
+    # junk-parameter WS/Reality copy (50+ params) outscore the
+    # plain copy's bonus and survive endpoint dedup instead.
+    score = min(len(params) + len(vmess), 12)
     security = str(params.get("security") or vmess.get("tls") or "").lower()
+    # Mirror run_scan.config_security aliases (security=1 / tls=true
+    # is plain TLS there, so it must be plain here too).
+    if security in ("1", "true", "yes"):
+        security = "tls"
+    elif security in ("0", "false", "no", "none"):
+        security = ""
     if security in ("reality", "tls"):
         score += 4
     for key in ("sni", "host", "path", "pbk", "flow", "servicename"):
@@ -604,15 +669,18 @@ def _config_quality_score(cfg):
     if cfg.name:
         score += 1
     if cfg.protocol == "vmess":
-        transport = str(vmess.get("net") or "tcp").lower()
+        transport = str(vmess.get("net") or vmess.get("network")
+                        or "tcp").lower()
         header = str(vmess.get("type") or "").lower()
         sni = str(vmess.get("sni") or vmess.get("host") or "")
     else:
-        transport = str(params.get("type") or "tcp").lower()
+        transport = str(params.get("type") or params.get("network")
+                        or params.get("net") or "tcp").lower()
         header = str(params.get("headertype") or "").lower()
         sni = str(params.get("sni") or params.get("peer") or "")
-    if transport == "raw":
-        transport = "tcp"
+    transport = {"raw": "tcp", "websocket": "ws",
+                 "splithttp": "xhttp",
+                 "http-upgrade": "httpupgrade"}.get(transport, transport)
     host = norm_host(cfg.host)
     sni = norm_host(sni)
     tls_ok = (security == "tls"
@@ -628,7 +696,9 @@ def _config_quality_score(cfg):
                                    or sni.endswith("." + host)
                                    or host.endswith("." + sni))) \
                 or (is_ip and not sni):
-            score += 30
+            # Dominant, not additive-small: no amount of extra
+            # parameters on a non-plain copy may outweigh plain.
+            score += 1000
     return score
 
 
@@ -645,7 +715,7 @@ def dedup_configs_with_stats(configs, max_per_host_port=3):
     stats = {"input": len(configs), "exact_removed": 0,
              "normalized_removed": 0, "endpoint_removed": 0,
              "per_host_removed": 0, "output": 0, "per_protocol": {}}
-    seen_raw, seen_norm, seen_endpoint = set(), set(), {}
+    seen_raw, seen_norm, seen_endpoint = set(), {}, {}
     kept = []  # list of [cfg, endpoint_key]
     for cfg in configs:
         if cfg.raw in seen_raw:
@@ -655,8 +725,15 @@ def dedup_configs_with_stats(configs, max_per_host_port=3):
         norm_key = normalized_config_key(cfg)
         if norm_key in seen_norm:
             stats["normalized_removed"] += 1
+            # Same normalised config: keep the best-formed copy
+            # (e.g. the named one) in the original slot. The
+            # endpoint key is identical for normalised copies.
+            slot = seen_norm[norm_key]
+            if normalized_config_key(kept[slot][0]) == norm_key \
+                    and _config_quality_score(cfg) > \
+                    _config_quality_score(kept[slot][0]):
+                kept[slot][0] = cfg
             continue
-        seen_norm.add(norm_key)
         endpoint_key = cfg.dedup_key()
         if endpoint_key in seen_endpoint:
             stats["endpoint_removed"] += 1
@@ -664,20 +741,42 @@ def dedup_configs_with_stats(configs, max_per_host_port=3):
             if _config_quality_score(cfg) > \
                     _config_quality_score(kept[slot][0]):
                 kept[slot][0] = cfg  # keep best-formed copy, same slot
+            # A later copy identical to the winner is a normalised
+            # duplicate of that slot, not a new endpoint.
+            seen_norm[norm_key] = slot
             continue
         seen_endpoint[endpoint_key] = len(kept)
+        seen_norm[norm_key] = len(kept)
         kept.append([cfg, endpoint_key])
 
     out = []
     if max_per_host_port and int(max_per_host_port) > 0:
-        per_host = Counter()
-        for cfg, _key in kept:
-            host_key = (norm_host(cfg.host), cfg.port)
-            if per_host[host_key] >= int(max_per_host_port):
+        # Plain-first within the cap: first-come selection let
+        # curated-source Reality copies fill a host:port's slots
+        # and dropped the plain copy of the same server arriving
+        # from a lower-priority source. Keep the best copies per
+        # host:port (quality, then input order = source priority
+        # as prepare_prioritized sorted it), preserving the
+        # survivors' input order.
+        cap = int(max_per_host_port)
+        by_host = {}
+        for idx, (cfg, _key) in enumerate(kept):
+            by_host.setdefault((norm_host(cfg.host), cfg.port),
+                               []).append(idx)
+        survivors = set()
+        for idxs in by_host.values():
+            if len(idxs) <= cap:
+                survivors.update(idxs)
+            else:
+                ranked = sorted(
+                    idxs,
+                    key=lambda i: (-_config_quality_score(kept[i][0]), i))
+                survivors.update(ranked[:cap])
+        for idx, (cfg, _key) in enumerate(kept):
+            if idx in survivors:
+                out.append(cfg)
+            else:
                 stats["per_host_removed"] += 1
-                continue
-            per_host[host_key] += 1
-            out.append(cfg)
     else:
         out = [cfg for cfg, _key in kept]
     stats["output"] = len(out)
@@ -738,7 +837,11 @@ USER_AGENT = {"User-Agent": "MuseWarpHunter/9.0"}
 def fetch_text(url, timeout=10):
     req = urllib.request.Request(url, headers=USER_AGENT)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", "replace")
+        # Bounded read: the socket timeout is per-recv, so a
+        # slow-drip / endless body could hold a fetch worker (and
+        # grow memory) far past the fetch deadline. 128MB is far
+        # above any real config list (~15MB for ~77k configs).
+        return resp.read(128 * 1024 * 1024).decode("utf-8", "replace")
 
 
 def _github_repo_parts(url):

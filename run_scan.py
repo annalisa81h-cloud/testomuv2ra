@@ -53,7 +53,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-fast-alive-18"
+SCAN_VERSION = "2026-12-26-daily-guard-19"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -4253,12 +4253,23 @@ def main(argv=None):
         "SING_BOX_PATH", DEFAULT_CORE_PATH))
     ap.add_argument("--state-file", default=os.path.join(
         BASE, STATE_FILENAME))
-    ap.add_argument("--guard-minutes", type=int, default=0,
+    # Guard is ON by default: the deployed workflow still runs
+    # hourly at minute 0 and does not pass --guard-minutes, and
+    # its concurrency group queues (not cancels) overlapping
+    # runs, so a scheduled/cron-job.org run queued behind a
+    # manual run used to redo the whole scan right after it.
+    # schedule_guard_skip expands this to ~20h (daily catalog);
+    # a SCAN_VERSION bump or --force always runs.
+    ap.add_argument("--guard-minutes", type=int, default=50,
                     help="skip if a current-version scan completed "
                          "within this many minutes (schedule dedupe)")
+    ap.add_argument("--force", action="store_true",
+                    help="run even if the daily guard would skip")
     args = ap.parse_args(argv)
-    if schedule_guard_skip(os.path.join(BASE, LATEST_TOP10_JSON),
-                           args.guard_minutes):
+    forced = args.force or os.environ.get("SCAN_FORCE") == "1"
+    if not forced and schedule_guard_skip(
+            os.path.join(BASE, LATEST_TOP10_JSON),
+            args.guard_minutes):
         log("Schedule guard: recent scan already completed; "
             "skipping duplicate run.")
         print(json.dumps({"ok": True, "skipped": "schedule_guard"}))

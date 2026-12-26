@@ -173,6 +173,12 @@ assert.match(
     <a href="https://t.me/proxy?server=new.example&port=8443&secret=dd${"22".repeat(16)}">dup</a>`;
   const links = extractProxyLinks(html, "iRoProxy");
   assert.equal(links.length, 2);
+  // Real t.me/s pages double-encode hrefs (&amp;amp;port=...).
+  const doubleEncoded = extractProxyLinks(
+    `<a href="https://t.me/proxy?server=d.example&amp;amp;port=8880&amp;amp;secret=${eeSecret}">d</a>`,
+    "lazzzyturtle");
+  assert.equal(doubleEncoded.length, 1);
+  assert.equal(doubleEncoded[0].port, 8880);
   assert.equal(links[0].server, "new.example"); // newest first
   assert.equal(links[1].sni, "example.com");
   const balanced = balancedProxyCandidates(

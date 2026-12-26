@@ -29,7 +29,7 @@ const CALLBACK_DATA = "top10";
 const BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر";
 const PROXY_BUTTON_TEXT = "پروکسی";
 const PROXY_CHANNELS = ["lazzzyturtle", "iMTProto", "proxy_teIegram", "iRoProxy"];
-const PROXY_CANDIDATE_LIMIT = 20;
+const PROXY_CANDIDATE_LIMIT = 40;
 const PROXY_CACHE_TTL_MS = 10 * 60 * 1000;
 let proxyCache = null;
 
@@ -143,9 +143,18 @@ async function telegram(env, method, payload, fetchImpl = fetch) {
 
 
 export function decodeHtmlEntities(value) {
-  return String(value || "")
-    .replaceAll("&amp;", "&").replaceAll("&#38;", "&")
-    .replaceAll("&quot;", '"').replaceAll("&#39;", "'");
+  // t.me/s pages double-encode proxy hrefs (&amp;amp;port=...), so
+  // decode repeatedly until stable; a single pass leaves "amp;port"
+  // parameter names and extraction finds zero proxies.
+  let text = String(value || "");
+  for (let i = 0; i < 3; i += 1) {
+    const next = text
+      .replaceAll("&amp;", "&").replaceAll("&#38;", "&")
+      .replaceAll("&quot;", '"').replaceAll("&#39;", "'");
+    if (next === text) break;
+    text = next;
+  }
+  return text;
 }
 
 export function fakeTlsSni(secret) {
@@ -258,8 +267,10 @@ async function globalpingMeasurement(fetchImpl, body, deadline) {
   return null;
 }
 
-function globalpingBody(proxy, tls = false) {
-  const location = { country: "IR", tags: ["eyeball-network"], limit: 3 };
+function globalpingBody(proxy, tls = false, eyeball = true) {
+  const location = eyeball
+    ? { country: "IR", tags: ["eyeball-network"], limit: 3 }
+    : { country: "IR", limit: 3 };
   if (tls) {
     const request = { method: "HEAD", path: "/" };
     if (proxy.sni) request.host = proxy.sni;
@@ -277,19 +288,35 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch) {
   let rateLimited = false;
   const tested = [];
   // Batches of 5 creations, paced; only server/port/SNI are sent.
+  const passCount = () => tested.filter((p) => p.tcp && p.tcp.ok >= 2 && p.tcp.ok * 2 >= p.tcp.tested).length;
   for (let i = 0; i < candidates.length && !rateLimited; i += 5) {
+    if (passCount() >= 14) break; // enough confirmed; spare probe budget
     const batch = candidates.slice(i, i + 5);
     const outcomes = await Promise.all(batch.map(async (proxy, j) => {
       await sleep(j * 300);
       try {
         const tcp = await globalpingMeasurement(fetchImpl, globalpingBody(proxy), deadline);
-        return { ...proxy, tcp };
+        return { ...proxy, tcp, iranScope: tcp ? "eyeball" : null };
       } catch (e) {
         if (e.rateLimited) rateLimited = true;
         return { ...proxy, tcp: null };
       }
     }));
     tested.push(...outcomes);
+  }
+  // Probe-unavailable (tcp null) is not "filtered": retry those once
+  // with any Iran probe (datacenter included) and label the scope.
+  if (!rateLimited && passCount() < 10) {
+    const unknown = tested.filter((p) => !p.tcp).slice(0, 10);
+    for (let i = 0; i < unknown.length && !rateLimited; i += 5) {
+      await Promise.all(unknown.slice(i, i + 5).map(async (proxy, j) => {
+        await sleep(j * 300);
+        try {
+          proxy.tcp = await globalpingMeasurement(fetchImpl, globalpingBody(proxy, false, false), deadline);
+          if (proxy.tcp) proxy.iranScope = "any";
+        } catch (e) { if (e.rateLimited) rateLimited = true; }
+      }));
+    }
   }
   const passing = tested.filter((p) => p.tcp && p.tcp.ok >= 2 && p.tcp.ok * 2 >= p.tcp.tested);
   // Fake-TLS (ee) proxies: extra TLS/SNI handshake evidence, top 10.
@@ -318,21 +345,22 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch) {
     if (!selected.includes(p)) selected.push(p);
   }
   selected.sort((a, b) => b.score - a.score);
-  return { selected: selected.slice(0, 10), tested: tested.length, passing: passing.length, rateLimited };
+  return { selected: selected.slice(0, 10), tested: tested.length, passing: passing.length, rateLimited,
+           unavailable: tested.filter((p) => !p.tcp).length };
 }
 
 export function formatProxyMessages(result) {
   const items = result.selected || [];
   if (!items.length) {
-    return [result.rateLimited
-      ? "تست پروکسی از ایران موقتاً محدود شده؛ چند دقیقه دیگه دوباره دکمه پروکسی رو بزن."
+    return [result.rateLimited || result.unavailable
+      ? "تست پروکسی از ایران موقتاً در دسترس نیست؛ چند دقیقه دیگه دوباره دکمه پروکسی رو بزن."
       : "از آخرین پروکسی‌های کانال‌ها هیچ‌کدوم از پروب‌های ایران تأیید نشدن. بعداً دوباره امتحان کن."];
   }
   const messages = [`🔌 <b>${items.length} پروکسی تأییدشده از ایران</b>\nروی هر لینک بزن تا در تلگرام وصل بشه:`];
   items.forEach((p, i) => {
     const latency = p.tcp?.latency != null ? ` — ${Math.round(p.tcp.latency)}ms` : "";
     const tls = p.tls?.tested ? ` — TLS ${p.tls.ok}/${p.tls.tested}` : "";
-    messages.push(`<b>${i + 1}.</b> 🇮🇷✅ ${p.tcp.ok}/${p.tcp.tested} پروب ایران${latency}${tls} — @${escapeHtml(p.channel)}\n<a href="${escapeHtml(p.link)}">اتصال پروکسی ${i + 1}</a>`);
+    messages.push(`<b>${i + 1}.</b> 🇮🇷✅ ${p.tcp.ok}/${p.tcp.tested} ${p.iranScope === "any" ? "پروب ایران" : "پروب خانگی ایران"}${latency}${tls} — @${escapeHtml(p.channel)}\n<a href="${escapeHtml(p.link)}">اتصال پروکسی ${i + 1}</a>`);
   });
   if (items.length < 10) messages.push(`فقط ${items.length} پروکسی از تست ایران رد شدن؛ با پروکسی فیلترشده پرش نکردم.`);
   return messages;
@@ -360,7 +388,7 @@ async function sendProxies(env, chatId, fetchImpl) {
   try {
     let result;
     const useCache = fetchImpl === fetch;
-    if (useCache && proxyCache && Date.now() - proxyCache.at < PROXY_CACHE_TTL_MS) {
+    if (useCache && proxyCache && Date.now() - proxyCache.at < (proxyCache.ttl ?? PROXY_CACHE_TTL_MS)) {
       result = proxyCache.result;
     } else {
       const byChannel = await fetchChannelProxies(fetchImpl);
@@ -368,7 +396,7 @@ async function sendProxies(env, chatId, fetchImpl) {
       result = candidates.length
         ? await testProxiesFromIran(candidates, fetchImpl)
         : { selected: [], tested: 0, passing: 0, rateLimited: false };
-      if (useCache) proxyCache = { at: Date.now(), result };
+      if (useCache) proxyCache = { at: Date.now(), result, ttl: result.selected.length ? PROXY_CACHE_TTL_MS : 60000 };
     }
     for (const text of formatProxyMessages(result)) {
       await telegram(env, "sendMessage", {

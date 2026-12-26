@@ -638,14 +638,27 @@ export function typeMoreKeyboard(type, offset, total) {
 
 export const WORKER_BASE_URL =
   "https://iran-config-scanner-bot.annalisa81h.workers.dev";
-// GitHub-hosted subs (raw file in the scanner repo): staged
-// rollout, DE only until میلاد confirms v2rayNG imports it.
-// Everything else stays on the Worker /sub/* fallback; adding a
-// country/type later is one entry here + GITHUB_SUB_COUNTRIES in
-// run_scan.py.
-export const GITHUB_SUB_PATHS = { DE: "subs/country/DE.txt" };
+// GitHub-hosted subs (raw files in the scanner repo): میلاد
+// confirmed the DE file imports in v2rayNG, so all/alive, every
+// country, every type and every country+type sub live on GitHub.
+// Only the personal mine/<token> sub stays on this Worker.
+export function githubSubPath(path) {
+  const p = String(path);
+  if (p === "all" || p === "alive") return `subs/${p}.txt`;
+  let m = p.match(/^type\/([a-z0-9]+)$/);
+  if (m && CONFIG_TYPES.some(([k]) => k === m[1]))
+    return `subs/type/${m[1]}.txt`;
+  m = p.match(/^([A-Z]{2}|\?\?)(?:\/([a-z0-9]+))?$/);
+  if (m) {
+    const name = m[1] === "??" ? "unknown" : m[1];
+    if (!m[2]) return `subs/country/${name}.txt`;
+    if (CONFIG_TYPES.some(([k]) => k === m[2]))
+      return `subs/country-type/${name}-${m[2]}.txt`;
+  }
+  return "";
+}
 export function githubSubUrl(env, path) {
-  const rel = GITHUB_SUB_PATHS[String(path)];
+  const rel = githubSubPath(path);
   if (!rel) return "";
   const owner = env?.GITHUB_OWNER || "annalisa81h-cloud";
   const repo = env?.GITHUB_REPO || "testomuv2ra";
@@ -2435,6 +2448,15 @@ async function sendCountry(env, chatId, code, fetchImpl, offset = 0, userId = nu
     const messages = formatCountryMessages(payload, code, offset);
     if (offset === 0 && items.length && messages.length) {
       messages[0] += `\n🔗 لینک ساب این کشور (کپی کن توی برنامه‌ت):\n<code>${escapeHtml(subUrl(env, code))}</code>`;
+      const typeCounts = {};
+      for (const it of all) {
+        const t = it.type && CATALOG_TYPE_KEYS.includes(it.type) ? it.type : configType(it);
+        typeCounts[t] = (typeCounts[t] || 0) + 1;
+      }
+      const combined = CONFIG_TYPES.filter(([k]) => typeCounts[k])
+        .map(([k, label]) => `${label} (${typeCounts[k]}):\n<code>${escapeHtml(subUrl(env, `${code}/${k}`))}</code>`);
+      if (combined.length)
+        messages[0] += `\n\n🧩 ساب‌های جدا بر اساس نوع:\n` + combined.join("\n");
     }
     const { failed } = await sendMessageList(
       env, chatId, messages, fetchImpl, async (i) => {

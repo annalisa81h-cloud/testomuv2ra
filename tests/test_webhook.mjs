@@ -771,13 +771,19 @@ console.log("type filter tests passed");
   const decoded = Buffer.from(subscriptionBody(items.slice(0, 2)), "base64")
     .toString("utf8");
   assert.ok(decoded.includes("de.example.com"));
-  // DE sub is GitHub-hosted (staged test); others stay on Worker.
-  assert.equal(subUrl({}, "DE"),
-    "https://raw.githubusercontent.com/annalisa81h-cloud/testomuv2ra/main/subs/country/DE.txt");
-  assert.equal(subUrl({}, "FI"),
-    "https://iran-config-scanner-bot.annalisa81h.workers.dev/sub/FI");
-  assert.equal(subUrl({}, "all"),
-    "https://iran-config-scanner-bot.annalisa81h.workers.dev/sub/all");
+  // All subs are GitHub-hosted; only mine/<token> stays on Worker.
+  const gh = "https://raw.githubusercontent.com/annalisa81h-cloud/testomuv2ra/main";
+  assert.equal(subUrl({}, "DE"), `${gh}/subs/country/DE.txt`);
+  assert.equal(subUrl({}, "FI"), `${gh}/subs/country/FI.txt`);
+  assert.equal(subUrl({}, "??"), `${gh}/subs/country/unknown.txt`);
+  assert.equal(subUrl({}, "all"), `${gh}/subs/all.txt`);
+  assert.equal(subUrl({}, "alive"), `${gh}/subs/alive.txt`);
+  for (const t of ["plain","reality","ws","grpc","xhttp","trojan",
+                   "vmess","ss","hysteria2","other"])
+    assert.equal(subUrl({}, `type/${t}`), `${gh}/subs/type/${t}.txt`);
+  assert.equal(subUrl({}, "DE/reality"),
+    `${gh}/subs/country-type/DE-reality.txt`);
+  assert.match(subUrl({}, "mine/abc"), /workers\.dev\/sub\/mine\/abc$/);
   // Endpoint shape with mocked catalog (GitHub contents fetch).
   const catalog = { generated_at: "2026-12-26T00:00:00Z", total: 4,
     type_keys: ["plain","reality","ws","grpc","xhttp","trojan","vmess","ss","hysteria2","other"],
@@ -1086,8 +1092,8 @@ console.log("country pagination tests passed");
   assert.equal(await testSessionToken({}, uh, exp), "");
   assert.equal(await verifyPersonalSubToken({}, `${uh}.${exp}.${"0".repeat(64)}`), null);
   assert.equal(await verifyTestSessionToken({}, `${uh}.${exp}.${"0".repeat(64)}`), null);
-  // subUrl encodes the unknown-country code; route accepts it.
-  assert.match(subUrl({}, "??"), /\/sub\/%3F%3F$/);
+  // Unknown-country sub is the GitHub unknown.txt file.
+  assert.match(subUrl({}, "??"), /subs\/country\/unknown\.txt$/);
   const qqCatalog = { generated_at: "g", total: 1, countries: {
     "??": { code: "??", name_fa: "نامشخص", flag: "", count: 1, alive_count: 1,
       links: "vless://66666666-6666-4666-8666-666666666666@qq.example.com:443#q", flags: "2", types: "1" } } };

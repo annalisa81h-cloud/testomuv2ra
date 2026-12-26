@@ -4699,10 +4699,10 @@ def select_embedded_indices(links, flags, types, cap=300,
 # --- GitHub-hosted subscriptions (میلاد test, 2026-12-27) ---
 # Cloudflare /sub/* imports kept failing in v2rayNG, so subs move
 # to raw.githubusercontent.com files committed in this repo.
-# Rollout is staged: only DE is published/linked until میلاد
-# confirms the GitHub sub imports; then add codes/types here and
-# in worker.js subUrl() (generator already builds every file).
-GITHUB_SUB_COUNTRIES = ("DE",)
+# میلاد confirmed the DE GitHub sub imports in v2rayNG
+# (2026-12-27), so every sub is published this way: all, alive,
+# each country, each type, and each country+type combination.
+# Only the personal (mine/) sub stays on the Worker.
 _SUB_UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 _SUB_KEEP_PARAMS = {
@@ -4861,8 +4861,9 @@ def subscription_body(configs):
 def build_github_sub_files(payload):
     """{relative path: base64 body} for every sub, from the
     embedded catalog slice + alive pool in latest_top10 payload
-    (same configs/counts the Worker /sub/* served). Publishing is
-    staged via GITHUB_SUB_COUNTRIES; building all is free."""
+    (same configs/counts the Worker /sub/* served). Every country,
+    type and country+type file is built, empty ones included, so
+    no bot sub link ever 404s."""
     countries = payload.get("countries") or {}
     rows = []  # (code, type_key, alive, config)
     for code, entry in countries.items():
@@ -4894,53 +4895,58 @@ def build_github_sub_files(payload):
         "subs/all.txt": subscription_body([r[3] for r in rows]),
         "subs/alive.txt": subscription_body(alive_configs),
     }
+    codes_by_name = {}
     for code in countries:
         name = code if re.fullmatch(r"[A-Z]{2}", str(code)) else "unknown"
+        codes_by_name.setdefault(name, set()).add(code)
+    for name, codes in codes_by_name.items():
         files["subs/country/%s.txt" % name] = subscription_body(
-            [r[3] for r in rows if r[0] == code])
+            [r[3] for r in rows if r[0] in codes])
         for type_key in CATALOG_TYPE_KEYS:
-            body = subscription_body(
-                [r[3] for r in rows if r[0] == code and r[1] == type_key])
-            if body:
-                files["subs/country-type/%s-%s.txt" % (name, type_key)] = body
+            files["subs/country-type/%s-%s.txt" % (name, type_key)] = \
+                subscription_body([r[3] for r in rows
+                                   if r[0] in codes and r[1] == type_key])
     for type_key in CATALOG_TYPE_KEYS:
         files["subs/type/%s.txt" % type_key] = subscription_body(
             [r[3] for r in rows if r[1] == type_key])
-    return {k: v for k, v in files.items() if v}
+    return files
 
 
 def write_github_sub_files(payload, directory):
-    """Write staged GitHub sub files under directory; return counts.
-    Only GITHUB_SUB_COUNTRIES country files are written for now."""
+    """Write every GitHub sub file under directory; return counts.
+    Stale sub files from a previous catalog are removed so a
+    vanished country/type never keeps serving old configs."""
     files = build_github_sub_files(payload)
     written = {}
     for rel, body in files.items():
-        if rel.startswith("subs/country/"):
-            code = rel[len("subs/country/"):-4]
-            if code not in GITHUB_SUB_COUNTRIES:
-                continue
-        elif rel != "subs/country/DE.txt":
-            # Staged rollout: DE country sub only until confirmed.
-            continue
         target = os.path.join(directory, rel)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         tmp = target + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="") as fh:
-            fh.write(body + "\n")
+            fh.write(body + "\n" if body else "")
         os.replace(tmp, target)
-        written[rel] = len(base64.b64decode(body).decode().splitlines())
+        written[rel] = (len(base64.b64decode(body).decode().splitlines())
+                        if body else 0)
+    subs_dir = os.path.join(directory, "subs")
+    for root, _dirs, names in os.walk(subs_dir):
+        for name in names:
+            if not name.endswith(".txt"):
+                continue
+            rel = os.path.relpath(os.path.join(root, name), directory)
+            if rel.replace(os.sep, "/") not in files:
+                os.remove(os.path.join(root, name))
     return written
 
 
 def publish_github_subs(directory=BASE):
-    """In GitHub Actions, commit+push staged subs ourselves: the
+    """In GitHub Actions, commit+push all subs ourselves: the
     deployed workflow's commit list cannot be edited via the
     GitHub App (no Workflows permission) and only adds
     state/latest_top10. actions/checkout persists push credentials.
     Never fatal: a failed publish leaves the previous sub in place."""
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return False
-    paths = ["subs/country/%s.txt" % c for c in GITHUB_SUB_COUNTRIES]
+    paths = ["subs"]
     try:
         def git(*args):
             return subprocess.run(

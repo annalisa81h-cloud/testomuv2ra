@@ -470,16 +470,18 @@ console.log("test-target tests passed");
     (_, i) => mkItem(i, i >= 8));
   const pool = { generated_at: "2026-12-26T00:00:00Z", count: 12,
                  items: poolItems };
-  assert.deepEqual(sortTop50Items(poolItems).slice(0, 4).map((i) => i.id),
+  // 50 list = Iran-qualified + usable ONLY; no speed-pool filler.
+  assert.deepEqual(sortTop50Items(poolItems).map((i) => i.id),
     ["cfg8", "cfg9", "cfg10", "cfg11"]);
   const msgs = formatTop50Messages(pool);
-  assert.equal(msgs.length, 1 + 3); // header + chunks of 5/5/2
-  assert.match(msgs[0], /12 کانفیگ.*4 تا ✅ ایران/);
+  assert.equal(msgs.length, 2); // header + one chunk of 4
+  assert.match(msgs[0], /4 کانفیگ تأییدشده ایران/);
+  assert.match(msgs[0], /انباشته/);
   assert.match(msgs[1], /✅ ایران/);
   assert.match(msgs[1], /🇩🇪 آلمان DE — 88ms — 42\.00 Mbps/);
   assert.match(msgs[1], /<code>vless:\/\/uuid-8@/);
-  assert.match(msgs[3], /فقط تست سرعت/);
-  assert.equal((msgs[1].match(/<code>/g) || []).length, 5);
+  assert.doesNotMatch(msgs.join(" "), /uuid-0@/);
+  assert.equal((msgs[1].match(/<code>/g) || []).length, 4);
   assert.equal(parseSingleCallback("single:cfg3"), "cfg3");
   assert.equal(parseSingleCallback("single:bad id!"), null);
   const entries = [{ item: poolItems[2], ms: 55 },
@@ -616,15 +618,15 @@ console.log("test-target tests passed");
   assert.match(bodies()[0].text, /uuid-5/);
   assert.doesNotMatch(bodies()[0].text, /uuid-2/);
 
-  // /top50 end-to-end: header + 3 chunks.
+  // /top50 end-to-end: header + 1 chunk (qualified only).
   sent.length = 0;
   const top50 = await handleUpdate({
     message: { text: "۵۰ کانفیگ", chat: { id: 123 }, from: { id: 456 } },
   }, userEnv, userFetch);
   assert.equal(top50.action, "top50");
-  assert.equal(top50.count, 12);
+  assert.equal(top50.count, 4);
   assert.equal(top50.qualified, 4);
-  assert.equal(bodies().length, 4);
+  assert.equal(bodies().length, 2);
 
   // Test page: RTL dark UI, progress, concurrency/timeout, identity.
   const page = testPageHtml();

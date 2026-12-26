@@ -280,6 +280,13 @@ class Result:
     speed_bytes: int = 0
     speed_seconds: float = 0
     speed_status: str = "unknown"  # ok / failed / unknown
+    sustained_mbps: float = -1  # 3MB sustained download through tunnel
+    sustained_bytes: int = 0
+    sustained_seconds: float = 0
+    youtube_ok: bool = False  # youtube.com reachable through tunnel
+    youtube_status: int = 0
+    https_ok: bool = False  # general HTTPS (google generate_204)
+    usability_status: str = "unknown"  # ok / failed / unknown
     reason: str = ""
     stage: int = 0  # furthest funnel stage reached / rejected at (1-3)
 
@@ -1873,6 +1880,60 @@ class TunnelTester:
             result.speed_seconds = float(measured["seconds"])
             result.speed_mbps = float(measured["mbps"])
             result.speed_status = "ok"
+            return result
+        except Exception:
+            return result
+        finally:
+            self._stop_core(proc, tmp_path)
+
+    def measure_usability(self, result, max_bytes=3 * 1024 * 1024,
+                          timeout=15):
+        """Real-usability test in ONE core session: sustained 3MB
+        download + YouTube + general HTTPS reachability through the
+        tunnel. 256KB bursts proved meaningless (configs pinged but
+        YouTube never loaded, speeds collapsed)."""
+        proc = tmp_path = None
+        result.sustained_mbps = -1
+        result.sustained_bytes = 0
+        result.sustained_seconds = 0
+        result.youtube_ok = False
+        result.youtube_status = 0
+        result.https_ok = False
+        result.usability_status = "failed"
+        try:
+            proc, port, tmp_path = self._start_core(result.config)
+            try:
+                measured = http_download_via_socks(
+                    port, "speed.cloudflare.com",
+                    "/__down?bytes=%d" % max_bytes, use_tls=True,
+                    timeout=timeout, max_bytes=max_bytes)
+                if measured["status"] == 200 and measured["bytes"] > 0:
+                    result.sustained_bytes = int(measured["bytes"])
+                    result.sustained_seconds = float(measured["seconds"])
+                    result.sustained_mbps = float(measured["mbps"])
+            except Exception:
+                pass
+            for host, path, attr in (
+                    ("www.youtube.com", "/generate_204", "youtube"),
+                    ("www.google.com", "/generate_204", "https")):
+                try:
+                    status, _h, _b = http_get_via_socks_full(
+                        port, host, path, use_tls=True, timeout=8)
+                except Exception:
+                    status = 0
+                if attr == "youtube":
+                    result.youtube_status = int(status or 0)
+                    result.youtube_ok = status in (200, 204, 301, 302)
+                else:
+                    result.https_ok = status in (200, 204, 301, 302)
+            if result.sustained_mbps >= 0:
+                result.usability_status = "ok"
+                # Sustained figure replaces the burst figure as the
+                # speed of record for ranking/display.
+                result.speed_mbps = result.sustained_mbps
+                result.speed_bytes = result.sustained_bytes
+                result.speed_seconds = result.sustained_seconds
+                result.speed_status = "ok"
             return result
         except Exception:
             return result

@@ -961,7 +961,7 @@ class RollingPoolTests(unittest.TestCase):
         plain = make_plain("pool-plain", iran="home", speed=30)
         state = {"version": 1, "configs": {}, "pool": [
             {"raw": "vless://old@old.example.com:443?security=tls&type=tcp&sni=old.example.com#old",
-             "last_qualified": now - 72 * 3600, "tier": 0}]}
+             "last_qualified": now - 100 * 3600, "tier": 0}]}
         pool = run_scan.update_pool(state, [plain], now_ts=now)
         self.assertEqual(len(pool), 1)  # expired dropped, new merged
         tagged = run_scan.pool_tagged_links(state, now_ts=now + 3600)
@@ -996,9 +996,8 @@ class QuantityFixTests(unittest.TestCase):
         self.assertTrue(run_scan.is_plain_tcp_tls(r.config))
 
     def test_probe_batch_no_empty_loop(self):
-        # Regression: candidates already GP-tested must not be
-        # re-selected for check-host (dc runs only when GP has not
-        # answered), which caused 51,917 no-op probe batches.
+        # Weak GP evidence (1/3) may be corroborated by check-host;
+        # the no-progress guard stops empty-batch spinning.
         pool = [make_plain(f"p-{i}", iran="unknown", speed=10)
                 for i in range(5)]
         for r in pool:
@@ -1008,7 +1007,7 @@ class QuantityFixTests(unittest.TestCase):
             pool, set(), {(r.config.host.lower(), r.config.port)
                           for r in pool},
             dc_budget=20, gp_budget=0, limit=15)
-        self.assertEqual(batch, [])
+        self.assertEqual(len(batch), 5)
 
 
 class CheckHostOneTests(unittest.TestCase):
@@ -1154,7 +1153,11 @@ class ExactPipelineTests(unittest.TestCase):
                     "unreachable": 0, "unknown": 0,
                     "rate_limited": False}
         def iran_fn(batch):
-            raise AssertionError("gp evidence enough")
+            for r in batch:
+                r.iran_ok, r.iran_tested = 3, 3
+            return {"checked": len(batch), "reachable": len(batch),
+                    "unreachable": 0, "unknown": 0, "nodes": 3,
+                    "rate_limited": False}
         _t, stats = run_scan.qualify_candidates(
             cands, speed_fn, iran_fn, gp_fn, target=10,
             batch_size=60, probe_batch_size=15,
@@ -1163,7 +1166,72 @@ class ExactPipelineTests(unittest.TestCase):
         self.assertEqual(len(speed_seen), 150)
         self.assertEqual(stats["speed_tested"], 150)
         self.assertEqual(stats["speed_passed"], 150)
-        self.assertEqual(stats["iran_top100_selected"], 100)
-        self.assertLessEqual(len(set(iran_seen)), 100)
-        self.assertEqual(stats["iran_top100_tested"], 100)
-        self.assertEqual(stats["iran_passed"], 100)
+        self.assertEqual(stats["iran_top100_selected"], 150)
+        self.assertLessEqual(len(set(iran_seen)), 150)
+        self.assertEqual(stats["iran_top100_tested"], 150)
+        self.assertEqual(stats["iran_passed"], 150)
+
+
+class UsabilityQualityTests(unittest.TestCase):
+    def test_quality_band_youtube_and_sustained(self):
+        good = make_plain("good", speed=20)
+        good.sustained_mbps = 8; good.youtube_ok = True
+        good.usability_status = "ok"
+        slow = make_plain("slow", speed=20)
+        slow.sustained_mbps = 0.5; slow.youtube_ok = False
+        slow.usability_status = "ok"
+        self.assertEqual(run_scan.quality_band(good), 0)
+        self.assertEqual(run_scan.quality_band(slow), 3)
+        self.assertEqual(run_scan.effective_speed(slow), 0.5)
+
+    def test_deep_phase_before_iran_and_stats(self):
+        cands = []
+        for i in range(6):
+            r = make_plain(f"deep-{i}", speed=-1, host=f"d{i}.example.com")
+            r.speed_status = "unknown"; cands.append(r)
+        events = []
+        def speed_fn(batch, retry=False):
+            events.append("speed")
+            for r in batch:
+                r.speed_status = "ok"; r.speed_mbps = 10
+        def usability_fn(batch):
+            events.append("deep")
+            for r in batch:
+                r.sustained_mbps = 6; r.youtube_ok = True
+                r.usability_status = "ok"; r.speed_mbps = 6
+        def gp_fn(batch):
+            events.append("iran")
+            for r in batch:
+                r.gp_ok, r.gp_tested = 2, 2
+            return {"checked": len(batch), "reachable": len(batch),
+                    "unreachable": 0, "unknown": 0, "rate_limited": False}
+        _t, stats = run_scan.qualify_candidates(
+            cands, speed_fn, lambda b: (_ for _ in ()).throw(
+                AssertionError("dc not needed")), gp_fn,
+            usability_fn=usability_fn, target=3,
+            log_fn=lambda *_: None)
+        self.assertLess(events.index("deep"), events.index("iran"))
+        self.assertEqual(stats["deep_youtube_ok"], 6)
+        self.assertEqual(stats["deep_ge5"], 6)
+
+    def test_probe_loop_no_progress_breaks(self):
+        cands = []
+        for i in range(4):
+            r = make_plain(f"loop-{i}", speed=10, host=f"l{i}.example.com")
+            cands.append(r)
+        calls = []
+        def gp_fn(batch):
+            calls.append(len(batch))
+            return {"checked": 0, "reachable": 0, "unreachable": 0,
+                    "unknown": len(batch), "rate_limited": True}
+        _t, stats = run_scan.qualify_candidates(
+            cands, lambda b, retry=False: None,
+            lambda b: {"checked": 0, "reachable": 0, "unreachable": 0,
+                       "unknown": len(b), "nodes": 0,
+                       "rate_limited": True},
+            gp_fn, cho_fn=lambda b: {"checked": 0, "reachable": 0,
+                                     "unreachable": 0,
+                                     "unknown": len(b),
+                                     "rate_limited": True},
+            target=3, log_fn=lambda *_: None)
+        self.assertLess(stats["probe_batches"], 5)

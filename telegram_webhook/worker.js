@@ -146,9 +146,7 @@ export function formatTop10Messages(payload) {
     `🏆 <b>${items.length} کانفیگ برتر</b>\nآخرین اسکن: <code>${escapeHtml(generated)}</code>${fallbackNote}`,
   ];
   for (const item of items) {
-    const speed = item.speed_mbps == null
-      ? "سرعت نامشخص"
-      : `${Number(item.speed_mbps).toFixed(2)} Mbps`;
+    const speed = speedText(item);
     const latency = item.latency_ms == null
       ? "?ms"
       : `${Math.round(Number(item.latency_ms))}ms`;
@@ -180,17 +178,42 @@ export function isIranQualified(item) {
     || /_ok$/.test(String(item?.iran_status || ""));
 }
 
+export function effectiveSpeed(item) {
+  const sustained = Number(item?.sustained_mbps);
+  if (Number.isFinite(sustained) && sustained >= 0) return sustained;
+  const speed = Number(item?.speed_mbps);
+  return Number.isFinite(speed) && speed >= 0 ? speed : -1;
+}
+export function qualityBand(item) {
+  if (Number.isFinite(Number(item?.quality_band))) {
+    return Number(item.quality_band);
+  }
+  const speed = effectiveSpeed(item);
+  if (item?.usability_status === "ok" && !item?.youtube_ok) return 3;
+  if (item?.youtube_ok && speed >= 5) return 0;
+  if (item?.youtube_ok && speed >= 2) return 1;
+  if (speed >= 5) return 1;
+  return 2;
+}
+export function isUsableQualified(item) {
+  // میلاد: the 50 must ALL be Iran-qualified + usable speed/
+  // YouTube. Speed-pool filler is only for his browser ping test.
+  return isIranQualified(item) && qualityBand(item) < 3
+    && (effectiveSpeed(item) >= 2 || item?.youtube_ok);
+}
 export function sortTop50Items(items) {
-  const list = Array.isArray(items) ? [...items] : [];
-  // Stable partition: Iran-qualified first, original (plain-first /
-  // rank) order preserved inside each group.
-  return [...list.filter(isIranQualified),
-          ...list.filter((i) => !isIranQualified(i))];
+  const list = (Array.isArray(items) ? [...items] : [])
+    .filter(isUsableQualified);
+  return list.sort((a, b) =>
+    (qualityBand(a) - qualityBand(b))
+    || (effectiveSpeed(b) - effectiveSpeed(a)));
 }
 
 function speedText(item) {
-  return item?.speed_mbps == null
-    ? "سرعت نامشخص" : `${Number(item.speed_mbps).toFixed(2)} Mbps`;
+  const speed = effectiveSpeed(item);
+  const yt = item?.youtube_ok ? " — ▶️ یوتیوب ✅"
+    : item?.usability_status === "ok" ? " — ▶️ یوتیوب ❌" : "";
+  return (speed < 0 ? "سرعت نامشخص" : `${speed.toFixed(2)} Mbps`) + yt;
 }
 function pingText(ms) {
   return ms == null ? "?ms" : `${Math.round(Number(ms))}ms`;
@@ -203,7 +226,7 @@ function countryText(item) {
 
 export function formatConfigEntry(item, index, myMs = null) {
   const label = isIranQualified(item)
-    ? "✅ ایران" : "⚡ فقط تست سرعت (ایران تأیید نشده)";
+    ? "✅ ایران" : "⚡ تست سرعت";
   const country = countryText(item);
   const mine = myMs == null ? "" : ` — پینگ اینترنت تو: ${pingText(myMs)}`;
   return `<b>${index + 1}. ${escapeHtml(item.display_name || item.name || "کانفیگ")}</b>\n` +
@@ -219,10 +242,13 @@ export function formatTop50Messages(payload) {
   if (!items.length) {
     return ["فعلاً کانفیگی در آخرین اسکن پیدا نشده. بعد از اسکن بعدی دوباره دکمه «۵۰ کانفیگ» رو بزن."];
   }
-  const qualified = items.filter(isIranQualified).length;
+  const qualified = items.length;
   const messages = [
-    `🏆 <b>${items.length} کانفیگ</b> (${qualified} تا ✅ ایران، ` +
-    `${items.length - qualified} تا فقط تست سرعت)\n` +
+    `🏆 <b>${items.length} کانفیگ تأییدشده ایران</b> ` +
+    `(پینگ ایران + سرعت/یوتیوب قابل استفاده)` +
+    (items.length < 50
+      ? `\nفعلاً ${items.length} تا تأیید شده؛ بقیه در اسکن‌های بعدی انباشته می‌شن و با کانفیگ تأییدنشده پر نمی‌کنم.`
+      : "") + `\n` +
     `آخرین اسکن: <code>${escapeHtml(payload.generated_at || "نامشخص")}</code>`,
   ];
   for (let i = 0; i < items.length; i += CONFIG_CHUNK_SIZE) {

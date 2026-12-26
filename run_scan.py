@@ -53,7 +53,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-top50-speedpool-14"
+SCAN_VERSION = "2026-12-26-usability-15"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -88,7 +88,7 @@ SPEED_RETRY_CAP = 300
 SPEED_DEADLINE_SECONDS = 180
 DEADLINE_SECONDS = 22 * 60  # workflow timeout is 25 min
 TOP_N = 10
-IRAN_TOP100 = 100       # Iran ping only on 100 best speed-passed
+IRAN_TOP100 = 200       # Iran ping on 200 best speed-passed (reach 50 qualified)
 IRAN_RESERVE_SECONDS = 7 * 60
 IRAN_TOP_N = 5          # Iran-source section shown first in Telegram
 # Stage-1 tunnel slots reserved for Iran sources (CNT-Cafe,
@@ -127,17 +127,26 @@ UDP_PROTOCOLS = ("hysteria2", "tuic", "wireguard")
 # Iran has only a small probe pool, so concurrency/creation rate
 # are deliberately low. NOTE: per-location limit and the global
 # limit are mutually exclusive in the API; sending both is a 400.
-GLOBALPING_MAX = 70
-GLOBALPING_BATCH_SIZE = 20
-GLOBALPING_PROBES = 3  # 2/3 majority; more candidates per budget
-GLOBALPING_TLS_MAX = 15
+GLOBALPING_MAX = 100
+GLOBALPING_BATCH_SIZE = 25
+GLOBALPING_PROBES = 2  # 2/2 unanimous; 100 candidates within 250/hr
+GLOBALPING_TLS_MAX = 10
 GLOBALPING_TLS_PROBES = 3
 TOP_MAX_NON_PLAIN = 10    # no hard cap: plain first, tier-2 fills to 10
-POOL_TTL_HOURS = 36       # rolling qualified pool lifetime
+POOL_TTL_HOURS = 72       # accumulate qualified toward 50       # rolling qualified pool lifetime
 POOL_MAX = 500
 SPEED_POOL_MAX = 500      # speed-passed pool for bot self-test
 TOP50_N = 50              # configs delivered by «۵۰ کانفیگ» button
 MIN_SPEED_MBPS = 0.5      # drop very slow when alternatives exist
+# Real-usability deep test (2026-12-26: 4/7 pinged, none loaded
+# YouTube, speeds low): top candidates get a 3MB sustained
+# download + YouTube/HTTPS reachability through the tunnel.
+# 256KB burst speed no longer decides the shown lists.
+DEEP_TEST_MAX = 300
+DEEP_TEST_BYTES = 3 * 1024 * 1024
+DEEP_WORKERS = 30
+PREFERRED_SPEED_MBPS = 5.0   # sustained; preferred for shown lists
+FLOOR_SPEED_MBPS = 2.0       # sustained floor when alternatives exist
 EVIDENCE_CACHE_HOURS = 12
 TOP_MAX_REALITY_TCP = 2
 TOP_MAX_REALITY = 2       # any Reality transport
@@ -2203,16 +2212,14 @@ def sort_usable(results):
     return sorted(results, key=lambda r: (
         combined_iran_rank(r),
         pattern_tier(r.config),
-        # Speed quality: among plain TLS with similar Iran
-        # evidence, measured foreign speed ranks strongly
-        # (میلاد: pinged but speeds were low); strong evidence
-        # still beats weak evidence regardless of speed.
+        # Strong Iran evidence beats weak regardless of speed;
+        # within similar evidence, real-usability quality
+        # (YouTube + sustained speed) ranks heavily.
         -round(evidence_score(r) / 30.0),
-        -(r.speed_mbps if getattr(r, "speed_mbps", -1) >= 0 else -1)
-        if pattern_tier(r.config) < 2 else 0,
-        -evidence_score(r),
+        quality_band(r),
         -iran_reachability_score(r.config),
-        -(r.speed_mbps if getattr(r, "speed_mbps", -1) >= 0 else -1),
+        -effective_speed(r),
+        -evidence_score(r),
         r.latency_ms if r.latency_ms >= 0 else 1e9,
         -candidate_score(r),
         min(source_priority(r), 5)))
@@ -2411,6 +2418,39 @@ def evidence_score(res):
     return score
 
 
+def effective_speed(res):
+    """Sustained speed when measured, else burst speed."""
+    sustained = getattr(res, "sustained_mbps", -1)
+    if sustained is not None and sustained >= 0:
+        return float(sustained)
+    speed = getattr(res, "speed_mbps", -1)
+    return float(speed) if speed is not None and speed >= 0 else -1.0
+
+
+def quality_band(res):
+    """0 = YouTube ok + sustained >=5Mbps, 1 = YouTube ok +
+    >=2Mbps, 2 = usable/unknown, 3 = proven bad (YouTube failed
+    in deep test or sustained <2Mbps). Shown lists prefer lower."""
+    speed = effective_speed(res)
+    deep = getattr(res, "usability_status", "unknown") == "ok"
+    if deep and not getattr(res, "youtube_ok", False):
+        return 3
+    if 0 <= speed < FLOOR_SPEED_MBPS and deep:
+        return 3
+    if getattr(res, "youtube_ok", False) and speed >= PREFERRED_SPEED_MBPS:
+        return 0
+    if getattr(res, "youtube_ok", False) and speed >= FLOOR_SPEED_MBPS:
+        return 1
+    if deep and speed >= PREFERRED_SPEED_MBPS:
+        return 1
+    return 2
+
+
+def quality_key(res):
+    """Sort key: quality band, then sustained speed heavily."""
+    return (quality_band(res), -effective_speed(res))
+
+
 def has_strong_iran_evidence(res):
     # TLS contradiction: handshake tested from Iran eyeball probes
     # and never completed -> TCP openness is not enough.
@@ -2469,6 +2509,15 @@ def select_strict_top(items, limit=TOP_N):
     items = list(items)
     qualified = [r for r in items if is_strictly_qualified(r)]
     if qualified:
+        # Quality gate: proven-bad (YouTube failed / sustained
+        # <2Mbps) only fills when fewer than `limit` better
+        # qualified configs exist.
+        good_q = [r for r in qualified if quality_band(r) < 3]
+        if len(good_q) >= min(limit, 5):
+            qualified = good_q
+        preferred = [r for r in qualified if quality_band(r) <= 1]
+        if len(preferred) >= limit:
+            qualified = preferred
         shown, _hidden = select_top(
             qualified, limit=limit, max_non_plain=TOP_MAX_NON_PLAIN)
         return shown, max(0, len(items) - len(shown)), "qualified", len(qualified)
@@ -2540,10 +2589,10 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
          if r.config.protocol not in UDP_PROTOCOLS
          and getattr(r, "speed_status", "") == "ok"
          and not has_strong_iran_evidence(r)],
-        key=lambda r: (pattern_tier(r.config), country_need(r),
-                       -evidence_score(r),
+        key=lambda r: (pattern_tier(r.config), quality_band(r),
+                       country_need(r), -evidence_score(r),
                        -iran_reachability_score(r.config),
-                       -(r.speed_mbps or 0), -candidate_score(r),
+                       -effective_speed(r), -candidate_score(r),
                        r.latency_ms if r.latency_ms >= 0 else 1e9))
     for res in ordered:
         key = host_port_key(res)
@@ -2555,7 +2604,6 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
         # whole deadline after the first probe batch (51,917
         # no-op batches, only 30 speed-tested of 600 pool).
         needs_dc = (dc_budget > 0 and key not in dc_tested
-                    and key not in gp_tested
                     and globalping_status(res) != "fail")
         needs_gp = gp_budget > 0 and key not in gp_tested
         needs_cho = cho_budget > 0 and key not in cho_tested
@@ -2575,6 +2623,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                        globalping_max=GLOBALPING_MAX,
                        probe_batch_size=GLOBALPING_BATCH_SIZE,
                        retry_cap=SPEED_RETRY_CAP,
+                       usability_fn=None,
                        plain_target=QUALIFICATION_PLAIN_TARGET,
                        deadline=None, clock=None, log_fn=None):
     """Iteratively qualify configs until `target` or budgets end.
@@ -2664,6 +2713,8 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         "exclusion_reasons": {}, "iran_probed": 0,
         "iran_top100_selected": 0, "iran_top100_tested": 0,
         "iran_passed": 0, "speed_passed": 0,
+        "deep_tested": 0, "deep_youtube_ok": 0,
+        "deep_ge5": 0, "deep_ge2": 0,
     }
     dc_spent = gp_spent = tls_spent = cho_spent = 0
     retries = speed_index = 0
@@ -2761,8 +2812,10 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         ordered = sorted(
             [r for r in pool if r.speed_status == "ok"
              and r.config.protocol not in UDP_PROTOCOLS],
-            key=lambda r: (pattern_tier(r.config), country_need(r),
-                           -(r.speed_mbps or 0), -candidate_score(r),
+            key=lambda r: (pattern_tier(r.config), quality_band(r),
+                           0 if source_label(r).startswith("TG:") else 1,
+                           country_need(r), -effective_speed(r),
+                           -candidate_score(r),
                            r.latency_ms if r.latency_ms >= 0 else 1e9))
         out, seen = [], set()
         for r in ordered:
@@ -2773,6 +2826,47 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
             if len(out) >= IRAN_TOP100:
                 break
         return out
+
+    deep_done = [False]
+
+    def run_deep_phase():
+        """Sustained-speed + YouTube test on the best speed-passed
+        candidates before Iran probing, so probe budget and shown
+        lists go to configs that can actually load video."""
+        if deep_done[0] or usability_fn is None:
+            return
+        deep_done[0] = True
+        candidates = sorted(
+            [r for r in pool if r.speed_status == "ok"
+             and getattr(r, "usability_status", "unknown") != "ok"],
+            key=lambda r: (pattern_tier(r.config),
+                           0 if source_label(r).startswith("TG:") else 1,
+                           -effective_speed(r), -candidate_score(r),
+                           r.latency_ms if r.latency_ms >= 0 else 1e9))
+        seen, batch = set(), []
+        for r in candidates:
+            key = host_port_key(r)
+            if key in seen:
+                continue
+            seen.add(key); batch.append(r)
+            if len(batch) >= DEEP_TEST_MAX:
+                break
+        if batch and time_left():
+            usability_fn(batch)
+        stats["deep_tested"] = sum(
+            1 for r in pool
+            if getattr(r, "usability_status", "unknown") == "ok")
+        stats["deep_youtube_ok"] = sum(
+            1 for r in pool if getattr(r, "youtube_ok", False))
+        stats["deep_ge5"] = sum(
+            1 for r in pool if effective_speed(r) >= PREFERRED_SPEED_MBPS
+            and getattr(r, "usability_status", "unknown") == "ok")
+        stats["deep_ge2"] = sum(
+            1 for r in pool if effective_speed(r) >= FLOOR_SPEED_MBPS
+            and getattr(r, "usability_status", "unknown") == "ok")
+        log_fn("Deep usability: tested=%d youtube_ok=%d ge5=%d ge2=%d"
+               % (stats["deep_tested"], stats["deep_youtube_ok"],
+                  stats["deep_ge5"], stats["deep_ge2"]))
 
     while time_left():
         dc_budget = 0 if stats["iran_rate_limited"] else max(
@@ -2787,6 +2881,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
             probe_batch_size, cho_tested=cho_tested,
             cho_budget=cho_budget) if speed_phase_done else []
         if batch:
+            _spent_before = (dc_spent, gp_spent, tls_spent, cho_spent)
             stats["batches"] += 1
             stats["probe_batches"] += 1
             # Globalping (Iranian home/eyeball probes) first: it is
@@ -2880,7 +2975,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                     r for r in batch
                     if host_port_key(r) not in dc_tested
                     and not has_strong_iran_evidence(r)
-                    and not (getattr(r, "gp_tested", 0) or 0)]
+                    and globalping_status(r) != "fail"]
                 dc_batch = dc_batch[:dc_budget]
                 if dc_batch and time_left():
                     result = iran_fn(dc_batch) or {}
@@ -2939,12 +3034,19 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                    stats["plain_qualified"], plain_target,
                    stats["gp_checked"], stats["iran_checked"],
                    stats["gp_errors"]))
+            if (dc_spent, gp_spent, tls_spent, cho_spent) == _spent_before:
+                # No provider could test this batch (budgets spent /
+                # all already answered): break instead of spinning
+                # tens of thousands of empty probe batches.
+                log_fn("Probe stage exhausted; stopping qualification")
+                break
             continue
 
         if speed_phase_done:
             break
         if speed_index >= len(pool):
             speed_phase_done = True
+            run_deep_phase()
             iran_top100 = select_iran_top100()
             stats["iran_top100_selected"] = len(iran_top100)
             log_fn("Foreign speed done: speed_ok=%d; Iran ping on top %d"
@@ -2965,6 +3067,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
             speed_index += 1
         if speed_index >= len(pool):
             speed_phase_done = True
+            run_deep_phase()
             iran_top100 = select_iran_top100()
             stats["iran_top100_selected"] = len(iran_top100)
             continue
@@ -3347,6 +3450,11 @@ def stamp_pool_evidence(results, state, now_ts=None):
                 if entry.get("speed_mbps") is not None:
                     res.speed_mbps = float(entry["speed_mbps"])
                     res.speed_status = "ok"
+                if entry.get("sustained_mbps") is not None:
+                    res.sustained_mbps = float(entry["sustained_mbps"])
+                    res.youtube_ok = bool(entry.get("youtube_ok"))
+                    res.https_ok = bool(entry.get("https_ok"))
+                    res.usability_status = "ok"
                 stamped += 1
             continue
         cached = cache.get("%s:%d" % (res.config.host.lower(),
@@ -3382,6 +3490,11 @@ def update_pool(state, qualified, now_ts=None):
             "speed_mbps": (round(float(res.speed_mbps), 3)
                            if getattr(res, "speed_mbps", -1) >= 0
                            else None),
+            "sustained_mbps": (round(float(res.sustained_mbps), 3)
+                               if getattr(res, "sustained_mbps", -1) >= 0
+                               else None),
+            "youtube_ok": bool(getattr(res, "youtube_ok", False)),
+            "https_ok": bool(getattr(res, "https_ok", False)),
             "evidence": {f: int(getattr(res, f, 0) or 0) for f in
                          ("gp_ok", "gp_tested", "iran_ok",
                           "iran_tested", "tls_ok", "tls_tested",
@@ -3539,6 +3652,14 @@ def _payload_items(results, limit=TOP_N):
                               if getattr(res, "speed_seconds", 0)
                               else None),
             "speed_status": getattr(res, "speed_status", "unknown"),
+            "sustained_mbps": (round(float(res.sustained_mbps), 3)
+                               if getattr(res, "sustained_mbps", -1) >= 0
+                               else None),
+            "youtube_ok": bool(getattr(res, "youtube_ok", False)),
+            "https_ok": bool(getattr(res, "https_ok", False)),
+            "usability_status": getattr(
+                res, "usability_status", "unknown"),
+            "quality_band": quality_band(res),
             "qualified": is_strictly_qualified(res),
             "iran_qualified": is_strictly_qualified(res),
             "fallback": not is_strictly_qualified(res),
@@ -3552,11 +3673,11 @@ def _payload_items(results, limit=TOP_N):
 def _speed_pool_rank(res):
     """Speed-pool order: Iran-qualified first, plain TLS first,
     Telegram-channel configs next, then foreign speed strongly."""
-    speed = res.speed_mbps if getattr(res, "speed_mbps", -1) >= 0 else -1
     return (0 if is_strictly_qualified(res) else 1,
+            quality_band(res),
             pattern_tier(res.config),
             0 if source_label(res).startswith("TG:") else 1,
-            -speed,
+            -effective_speed(res),
             res.latency_ms if res.latency_ms >= 0 else 1e9,
             -candidate_score(res))
 
@@ -3573,8 +3694,8 @@ def select_speed_pool(results, limit=SPEED_POOL_MAX):
                   and (getattr(r, "speed_status", "") == "ok"
                        or is_strictly_qualified(r))]
     fast = [r for r in candidates
-            if (getattr(r, "speed_mbps", -1) or -1) >= MIN_SPEED_MBPS
-            or is_strictly_qualified(r)]
+            if effective_speed(r) >= FLOOR_SPEED_MBPS
+            or (is_strictly_qualified(r) and quality_band(r) < 3)]
     if len(fast) >= min(limit, 50):
         candidates = fast
     ranked = sorted(candidates, key=_speed_pool_rank)
@@ -3591,6 +3712,22 @@ def select_speed_pool(results, limit=SPEED_POOL_MAX):
             break
         if source_label(res).startswith("TG:"):
             take(res)
+    # First 50 (the delivered list) must not be one pattern:
+    # cap any single pattern class at 20 of the first 50.
+    pattern_counts = {}
+    for res in list(selected):
+        pc = config_pattern_class(res.config)
+        pattern_counts[pc] = pattern_counts.get(pc, 0) + 1
+    for res in ranked:
+        if len(selected) >= min(limit, TOP50_N):
+            break
+        pc = config_pattern_class(res.config)
+        if pattern_counts.get(pc, 0) >= 20:
+            continue
+        before = len(selected)
+        take(res)
+        if len(selected) > before:
+            pattern_counts[pc] = pattern_counts.get(pc, 0) + 1
     for res in ranked:
         if len(selected) >= limit:
             break
@@ -4106,6 +4243,17 @@ def main(argv=None):
                          else SPEED_TIMEOUT)),
             SPEED_WORKERS, batch_deadline)
 
+    def usability_batch(batch):
+        remaining = deadline - time.time()
+        if remaining <= IRAN_RESERVE_SECONDS:
+            return
+        batch_deadline = min(
+            deadline - IRAN_RESERVE_SECONDS, time.time() + 240)
+        parallel(batch,
+                 lambda r: speed_tester.measure_usability(
+                     r, max_bytes=DEEP_TEST_BYTES, timeout=15),
+                 DEEP_WORKERS, batch_deadline)
+
     def iran_batch(batch):
         nonlocal iran_nodes
         remaining = deadline - time.time()
@@ -4159,6 +4307,7 @@ def main(argv=None):
         finalists, qualification = qualify_candidates(
             usable, speed_batch, iran_batch, globalping_batch,
             tls_fn=tls_batch, cho_fn=cho_batch, deadline=deadline,
+            usability_fn=usability_batch,
             globalping_max=gp_max)
     finally:
         speed_tester.kill_all()
@@ -4179,6 +4328,8 @@ def main(argv=None):
     funnel["iran_top100_tested"] = qualification.get("iran_top100_tested", 0)
     funnel["iran_passed"] = qualification.get("iran_passed", 0)
     funnel["speed_passed"] = qualification.get("speed_passed", qualification["speed_ok"])
+    for _k in ("deep_tested", "deep_youtube_ok", "deep_ge5", "deep_ge2"):
+        funnel[_k] = qualification.get(_k, 0)
     funnel["speed_tested"] = qualification["speed_tested"]
     funnel["speed_ok"] = qualification["speed_ok"]
     funnel["speed_failed"] = qualification["speed_failed"]

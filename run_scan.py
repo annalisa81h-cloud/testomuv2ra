@@ -53,7 +53,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-strong-iran-2"
+SCAN_VERSION = "2026-12-26-domain-tls-pattern-3"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -125,7 +125,7 @@ GLOBALPING_BATCH_SIZE = 10
 GLOBALPING_PROBES = 5
 GLOBALPING_TLS_MAX = 15
 GLOBALPING_TLS_PROBES = 3
-TOP_MAX_REALITY_TCP = 4
+TOP_MAX_REALITY_TCP = 2
 GLOBALPING_WORKERS = 3
 GLOBALPING_DEADLINE_SECONDS = 120
 GLOBALPING_POLL_TIMEOUT = 35    # per measurement, create + polling
@@ -671,28 +671,86 @@ def is_cloudflare_fronted(cfg):
     return any(not _same_domain_family(host, d) for d in presented)
 
 
+def config_alpn(cfg):
+    raw = urllib.parse.unquote(_cfg_param(cfg, "alpn"))
+    return {part.strip().lower() for part in raw.split(",") if part.strip()}
+
+
+def _sni_matches_host(cfg):
+    host = _domain_of(cfg.host)
+    sni = _domain_of(_cfg_param(cfg, "sni"))
+    return bool(host and sni and not _is_ip(host)
+                and not _is_ip(sni)
+                and (sni == host or sni.endswith("." + host)
+                     or host.endswith("." + sni)))
+
+
+def is_domain_tcp_tls(cfg):
+    """Known-good shape on the user's ISP: VLESS/Trojan over plain
+    TCP+TLS on 443 to a domain whose SNI matches that domain.
+    This looks like ordinary HTTPS and avoids Reality-to-IP with a
+    borrowed SNI, which repeatedly failed for the user."""
+    return bool(cfg.protocol in ("vless", "trojan")
+                and config_transport(cfg) == "tcp"
+                and config_security(cfg) == "tls"
+                and cfg.port == 443
+                and _sni_matches_host(cfg))
+
+
+def config_pattern_class(cfg):
+    """Coarse protocol/transport class for pool quotas/diversity."""
+    transport = config_transport(cfg)
+    security = config_security(cfg)
+    if is_domain_tcp_tls(cfg):
+        return "domain_tcp_tls"
+    if security == "reality" and transport == "tcp":
+        return "reality_tcp"
+    if transport in ("ws", "httpupgrade", "xhttp", "grpc") and (
+            security in ("tls", "reality")
+            or cfg.protocol == "trojan"):
+        return "tls_transport"
+    if cfg.protocol == "trojan" or security == "tls":
+        return "tls_other"
+    if cfg.protocol == "ss":
+        return "ss"
+    return "other"
+
+
 def iran_reachability_score(cfg):
     """Transport score: higher = likelier to pass Iran ISP DPI.
 
-    Field result 2026-12-26: a top-10 dominated by VLESS Reality
-    TCP (8/10) gave zero working configs on the user's ISP even
-    though Iran TCP probes connected. Reality TCP is therefore no
-    longer treated as best; TLS transports that look like ordinary
-    HTTPS to a domain (WS/gRPC/HTTPUpgrade/XHTTP, Trojan) rank
-    ahead, SS is a diverse middle option, Reality TCP remains
-    eligible but capped in the final list."""
+    Field results 2026-12-26: Reality TCP to IP addresses with
+    borrowed SNI repeatedly failed on the user's ISP, while plain
+    VLESS TCP+TLS on 443 to a domain with matching SNI and
+    h2/http1.1 ALPN worked. That exact shape therefore ranks
+    first; other TLS transports remain good diverse alternatives,
+    SS is a middle option, and Reality TCP is heavily penalised
+    and capped in the final list."""
     transport = config_transport(cfg)
     security = config_security(cfg)
     tls_like = security in ("tls", "reality") or cfg.protocol == "trojan"
+    host = _domain_of(cfg.host)
+    sni = _domain_of(_cfg_param(cfg, "sni"))
     score = 0
-    if transport in ("ws", "httpupgrade", "xhttp", "grpc") and tls_like:
-        score += 70
+    if is_domain_tcp_tls(cfg):
+        score += 130
+        alpn = config_alpn(cfg)
+        if {"h2", "http/1.1"}.issubset(alpn):
+            score += 30
+        elif alpn & {"h2", "http/1.1"}:
+            score += 12
+        if not _cfg_param(cfg, "flow"):
+            score += 5
+        if not _cfg_param(cfg, "fp", "fingerprint"):
+            score += 5
+    elif transport in ("ws", "httpupgrade", "xhttp", "grpc") and tls_like:
+        score += 75
     elif cfg.protocol == "trojan":
-        score += 55
+        score += 60
     elif security == "tls":
-        score += 50
+        score += 55
     elif security == "reality":
-        score += 20
+        score -= 25
     elif cfg.protocol == "hysteria2":
         score += 25
     elif cfg.protocol in ("vless", "vmess"):
@@ -715,12 +773,21 @@ def iran_reachability_score(cfg):
             score -= 15
     if is_cloudflare_fronted(cfg):
         score -= 20
-    # A real domain SNI/Host looks more like normal HTTPS than a
-    # bare IP with no presented name.
-    presented = _domain_of(_cfg_param(cfg, "sni")) or _domain_of(
-        _cfg_param(cfg, "host"))
+    presented = sni or _domain_of(_cfg_param(cfg, "host"))
     if tls_like and presented and not _is_ip(presented):
         score += 10
+    # The observed failing shape: Reality to a bare IP presenting
+    # an unrelated borrowed SNI, usually with xtls-rprx-vision.
+    if security == "reality":
+        if _is_ip(host):
+            score -= 45
+        if sni and not _sni_matches_host(cfg):
+            score -= 35
+        if _cfg_param(cfg, "flow"):
+            score -= 15
+    elif security == "tls" and _is_ip(host) and sni \
+            and not _sni_matches_host(cfg):
+        score -= 20
     return score
 
 def candidate_score(res):
@@ -910,22 +977,48 @@ def _round_robin_by_source(ordered, cap, max_per_source=None):
 
 
 def select_finalists(candidates, cap=FINALIST_CAP):
-    """Speed-test finalists with one-per-source representation first.
+    """Finalist pool with source + protocol-pattern representation.
 
-    Working configs are ordered by Iran-friendly quality, then
-    round-robined by unique source so finalist slots are not all
-    consumed by one large list. Remaining slots follow quality.
-    """
+    Domain TCP+TLS configs (the user's known-good shape) reserve
+    up to 45% of the pool, other TLS transports/Trojan/SS reserve
+    the next share, and Reality TCP is initially limited to about
+    a quarter of the pool. Within every class, selection is
+    round-robin by source. Unused reservations are filled by
+    overall quality, so no slot is wasted when a class is scarce.
+    This prevents speed/Iran-probe budgets being spent almost
+    entirely on Reality-to-IP configs before domain TLS configs
+    are even tested."""
+    if cap <= 0:
+        return []
     ordered = order_finalists(candidates)
-    selected = _round_robin_by_source(ordered, cap)
-    chosen = {id(r) for r in selected}
+    selected, chosen = [], set()
+
+    def take_many(items, limit):
+        for res in items:
+            if len(selected) >= min(cap, limit):
+                break
+            if id(res) not in chosen:
+                selected.append(res)
+                chosen.add(id(res))
+
+    classes = {}
     for res in ordered:
-        if len(selected) >= cap:
-            break
-        if id(res) not in chosen:
-            selected.append(res)
-            chosen.add(id(res))
-    return selected
+        classes.setdefault(config_pattern_class(res.config),
+                           []).append(res)
+    # Reserve known-good domain TLS first (all of them if scarce).
+    take_many(_round_robin_by_source(
+        classes.get("domain_tcp_tls", []), cap),
+        max(1, int(cap * 0.45 + 0.999)))
+    # Then diverse non-Reality alternatives.
+    alternatives = [r for r in ordered
+                    if config_pattern_class(r.config)
+                    in ("tls_transport", "tls_other", "ss")]
+    take_many(_round_robin_by_source(alternatives, cap),
+              max(len(selected), int(cap * 0.75 + 0.999)))
+    # Source representation across everything, then quality fill.
+    take_many(_round_robin_by_source(ordered, cap), cap)
+    take_many(ordered, cap)
+    return [r for r in ordered if id(r) in chosen]
 
 # ---------------------------------------------------------------------------
 # Iran reachability via check-host.net Iranian nodes
@@ -1846,15 +1939,17 @@ def sort_usable(results):
 
     1) Iran reachability evidence (home-network ok, then datacenter
        ok, then unknown, then failed signals)
-    2) measured download speed through the tunnel, descending
-    3) tunnel latency, ascending
-    4) Iran-friendly source/transport/freshness score
+    2) protocol pattern score (domain TCP+TLS first)
+    3) measured download speed through the tunnel, descending
+    4) tunnel latency, ascending
+    5) Iran-friendly source/freshness score
 
     Muse endpoint status, Muse launch country, clean/risky and
     hosting flags are deliberately ignored.
     """
     return sorted(results, key=lambda r: (
         combined_iran_rank(r),
+        -iran_reachability_score(r.config),
         -(r.speed_mbps if getattr(r, "speed_mbps", -1) >= 0 else -1),
         r.latency_ms if r.latency_ms >= 0 else 1e9,
         -candidate_score(r),
@@ -2050,7 +2145,8 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
          and getattr(r, "speed_mbps", -1) > 0
          and r.config.protocol not in UDP_PROTOCOLS
          and not has_strong_iran_evidence(r)],
-        key=lambda r: (-(r.speed_mbps or 0), -candidate_score(r),
+        key=lambda r: (-iran_reachability_score(r.config),
+                       -(r.speed_mbps or 0), -candidate_score(r),
                        r.latency_ms if r.latency_ms >= 0 else 1e9))
     for res in ordered:
         key = host_port_key(res)

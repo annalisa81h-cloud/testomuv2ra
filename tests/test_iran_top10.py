@@ -528,6 +528,59 @@ class IranTop10Tests(unittest.TestCase):
             sum(1 for r in shown if run_scan.is_reality_tcp(r)),
             run_scan.TOP_MAX_REALITY_TCP)
 
+    def test_domain_tcp_tls_pattern_scores_above_reality_ip(self):
+        good = make_result("domain-tls", iran="home", speed=10,
+                           host="node.example.net")
+        good.config.params = {
+            "security": "tls", "type": "tcp",
+            "sni": "node.example.net",
+            "alpn": "h2,http/1.1"}
+        reality = make_result("reality-ip", iran="home", speed=100,
+                              host="203.0.113.20")
+        reality.config.params = {
+            "security": "reality", "type": "tcp",
+            "sni": "www.example.com", "flow": "xtls-rprx-vision",
+            "fp": "chrome"}
+        self.assertTrue(run_scan.is_domain_tcp_tls(good.config))
+        self.assertEqual(run_scan.config_pattern_class(good.config),
+                         "domain_tcp_tls")
+        self.assertGreater(
+            run_scan.iran_reachability_score(good.config),
+            run_scan.iran_reachability_score(reality.config) + 100)
+        ranked = run_scan.sort_usable([reality, good])
+        self.assertEqual(ranked[0].config.name, "domain-tls")
+
+    def test_finalist_pool_reserves_domain_tls(self):
+        reality = []
+        for i in range(100):
+            r = make_result(f"pool-reality-{i}", latency=10 + i,
+                            host=f"203.0.113.{i + 1}",
+                            source_id=f"big-{i % 5}",
+                            source_label=f"big-{i % 5}")
+            r.config.params = {
+                "security": "reality", "type": "tcp",
+                "sni": "www.example.com",
+                "flow": "xtls-rprx-vision", "fp": "chrome"}
+            reality.append(r)
+        domain_tls = []
+        for i in range(20):
+            r = make_result(f"pool-domain-{i}", latency=900 + i,
+                            host=f"node{i}.example.net",
+                            source_id=f"small-{i}",
+                            source_label=f"small-{i}")
+            r.config.params = {
+                "security": "tls", "type": "tcp",
+                "sni": f"node{i}.example.net",
+                "alpn": "h2,http/1.1"}
+            domain_tls.append(r)
+        finalists = run_scan.select_finalists(
+            reality + domain_tls, cap=40)
+        classes = [run_scan.config_pattern_class(r.config)
+                   for r in finalists]
+        self.assertEqual(len(finalists), 40)
+        self.assertGreaterEqual(classes.count("domain_tcp_tls"), 18)
+        self.assertLessEqual(classes.count("reality_tcp"), 22)
+
     def test_globalping_body_has_no_conflicting_global_limit(self):
         body = run_scan._globalping_body("example.com", 443, 2)
         self.assertNotIn("limit", body)

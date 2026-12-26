@@ -328,3 +328,9 @@ TCP. Qualification now requires majority Iran eyeball evidence
 handshake success (Globalping HTTPS measurement, host/port/SNI
 only). Reality TCP is capped at 4 of the top 10 when alternatives
 exist; TLS WS/gRPC/HTTPUpgrade/XHTTP and Trojan rank ahead.
+
+Known-good configs on the user's ISP were plain VLESS TCP+TLS on
+443 to a domain with matching SNI and h2/http1.1 ALPN. That shape
+now ranks first and reserves up to 45% of the finalist pool;
+Reality-to-IP with borrowed SNI is penalised and Reality TCP is
+capped at 2 of the top 10 when alternatives exist.

@@ -2018,5 +2018,28 @@ class Sources126QaTests(unittest.TestCase):
                 "not_speed_tested_budget"), 3)
 
 
+class GithubSubTest(unittest.TestCase):
+    def test_de_sub_base64_one_per_line(self):
+        payload = {"countries": {"DE": {
+            "links": "\n".join([
+                "vless://11111111-1111-4111-8111-111111111111@a.example.com:443?type=tcp&security=tls&sni=a.example.com#اسم",
+                "vless://broken",
+                "vless://11111111-1111-4111-8111-111111111111@a.example.com:443?type=tcp&security=tls&sni=a.example.com#dup",
+            ]), "flags": "200", "types": "000"}},
+            "alive_pool": []}
+        files = run_scan.build_github_sub_files(payload)
+        body = files["subs/country/DE.txt"]
+        lines = base64.b64decode(body).decode().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].endswith("#config-1"))
+        self.assertNotIn("اسم", lines[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            written = run_scan.write_github_sub_files(payload, tmp)
+            self.assertEqual(written, {"subs/country/DE.txt": 1})
+            self.assertTrue(os.path.exists(
+                os.path.join(tmp, "subs/country/DE.txt")))
+
+
 if __name__ == "__main__":
     unittest.main()
+

@@ -638,7 +638,23 @@ export function typeMoreKeyboard(type, offset, total) {
 
 export const WORKER_BASE_URL =
   "https://iran-config-scanner-bot.annalisa81h.workers.dev";
+// GitHub-hosted subs (raw file in the scanner repo): staged
+// rollout, DE only until میلاد confirms v2rayNG imports it.
+// Everything else stays on the Worker /sub/* fallback; adding a
+// country/type later is one entry here + GITHUB_SUB_COUNTRIES in
+// run_scan.py.
+export const GITHUB_SUB_PATHS = { DE: "subs/country/DE.txt" };
+export function githubSubUrl(env, path) {
+  const rel = GITHUB_SUB_PATHS[String(path)];
+  if (!rel) return "";
+  const owner = env?.GITHUB_OWNER || "annalisa81h-cloud";
+  const repo = env?.GITHUB_REPO || "testomuv2ra";
+  const branch = env?.GITHUB_BRANCH || "main";
+  return `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${rel}`;
+}
 export function subUrl(env, path) {
+  const github = githubSubUrl(env, path);
+  if (github) return github;
   const base = String(env?.WORKER_URL || WORKER_BASE_URL).replace(/\/+$/, "");
   const encoded = String(path).split("/")
     .map(encodeURIComponent).join("/");

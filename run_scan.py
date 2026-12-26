@@ -31,6 +31,7 @@ import argparse
 import base64
 import bisect
 import socket
+import subprocess
 import datetime
 import gzip
 import hashlib
@@ -58,7 +59,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-sources-126-qa"
+SCAN_VERSION = "2026-12-27-github-sub-de-test"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -4694,6 +4695,278 @@ def select_embedded_indices(links, flags, types, cap=300,
         flag_rank(i), 0 if typ(i) == "0" else 1, i))
 
 
+
+# --- GitHub-hosted subscriptions (میلاد test, 2026-12-27) ---
+# Cloudflare /sub/* imports kept failing in v2rayNG, so subs move
+# to raw.githubusercontent.com files committed in this repo.
+# Rollout is staged: only DE is published/linked until میلاد
+# confirms the GitHub sub imports; then add codes/types here and
+# in worker.js subUrl() (generator already builds every file).
+GITHUB_SUB_COUNTRIES = ("DE",)
+_SUB_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+_SUB_KEEP_PARAMS = {
+    "type", "security", "sni", "host", "path", "serviceName", "flow",
+    "fp", "alpn", "pbk", "sid", "encryption", "allowInsecure",
+    "insecure", "headerType", "seed", "mode", "obfs",
+    "obfs-password", "ports", "upmbps", "downmbps"}
+_SUB_FP = {"chrome", "firefox", "safari", "ios", "android", "edge",
+           "360", "qq", "random", "randomized"}
+_SUB_SS_METHODS = {
+    "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
+    "xchacha20-ietf-poly1305", "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305"}
+
+
+def _b64url_encode_text(text):
+    return base64.urlsafe_b64encode(
+        text.encode()).decode().rstrip("=")
+
+
+def _b64_decode_text(text):
+    x = str(text).replace("-", "+").replace("_", "/")
+    x += "=" * ((4 - len(x) % 4) % 4)
+    return base64.b64decode(x, validate=False).decode()
+
+
+def sanitize_config_for_sub(raw):
+    """Mirror worker.js sanitizeConfigForSub: v2rayNG-safe config
+    or "" (unique ASCII name is added by subscription_lines)."""
+    cfg = str(raw or "").strip()
+    if not cfg or len(cfg) > 8192 or re.search(r"[\x00-\x1f\x7f]", cfg):
+        return ""
+    if "://" not in cfg:
+        return ""
+    scheme = cfg.split("://", 1)[0].lower()
+    if scheme == "hy2":
+        scheme = "hysteria2"
+    if scheme not in ("vless", "vmess", "trojan", "ss", "hysteria2"):
+        return ""
+    cfg = scheme + cfg[cfg.index("://"):]
+    if scheme == "vmess":
+        try:
+            j = json.loads(_b64_decode_text(cfg[8:].split("#")[0]))
+            port = int(j.get("port"))
+            if not j.get("add") or not _SUB_UUID_RE.match(
+                    str(j.get("id") or "")) or not 1 <= port <= 65535:
+                return ""
+            net = str(j.get("net") or "tcp").lower()
+            if net not in ("tcp", "ws", "grpc", "http", "h2",
+                           "quic", "kcp"):
+                return ""
+            try:
+                aid = str(int(j.get("aid") or 0))
+            except (TypeError, ValueError):
+                aid = "0"
+            clean = {"v": "2", "ps": "config", "add": str(j["add"]),
+                     "port": str(port), "id": str(j["id"]), "aid": aid,
+                     "scy": str(j.get("scy") or "auto"), "net": net,
+                     "type": str(j.get("type") or "none"),
+                     "host": str(j.get("host") or ""),
+                     "path": str(j.get("path") or ""),
+                     "tls": str(j.get("tls") or ""),
+                     "sni": str(j.get("sni") or ""),
+                     "alpn": str(j.get("alpn") or ""),
+                     "fp": str(j.get("fp") or "")}
+            if clean["fp"] and clean["fp"] not in _SUB_FP:
+                clean["fp"] = ""
+            return "vmess://" + _b64url_encode_text(
+                json.dumps(clean, separators=(",", ":")))
+        except Exception:
+            return ""
+    try:
+        u = urllib.parse.urlsplit(cfg)
+        port = u.port
+    except Exception:
+        return ""
+    if not u.hostname or not u.username or not port \
+            or not 1 <= port <= 65535:
+        return ""
+    username = urllib.parse.unquote(u.username)
+    if scheme == "vless" and not _SUB_UUID_RE.match(username):
+        return ""
+    if scheme == "ss":
+        params0 = urllib.parse.parse_qsl(u.query, keep_blank_values=True)
+        if any(k == "plugin" for k, _v in params0):
+            return ""
+        try:
+            dec = _b64_decode_text(username)
+            if dec.split(":")[0].lower() not in _SUB_SS_METHODS:
+                return ""
+            username = _b64url_encode_text(dec)
+        except Exception:
+            return ""
+    params = [(k, v) for k, v in urllib.parse.parse_qsl(
+        u.query, keep_blank_values=True) if k in _SUB_KEEP_PARAMS]
+    pdict = dict(params)
+    enc = pdict.get("encryption")
+    if enc and enc != "none":
+        return ""
+    typ = (pdict.get("type") or "").lower()
+    if typ == "raw":
+        params = [(k, "tcp" if k == "type" else v) for k, v in params]
+    elif typ and typ not in ("tcp", "ws", "grpc", "httpupgrade",
+                             "xhttp", "http", "h2", "quic", "kcp"):
+        return ""
+    sec = (pdict.get("security") or "").lower()
+    if sec and sec not in ("none", "tls", "reality"):
+        return ""
+    fp = (pdict.get("fp") or "").lower()
+    if fp and fp not in _SUB_FP:
+        params = [(k, v) for k, v in params if k != "fp"]
+    flow = pdict.get("flow") or ""
+    if flow and flow != "xtls-rprx-vision":
+        params = [(k, v) for k, v in params if k != "flow"]
+    if scheme == "vless" and "encryption" not in pdict:
+        params.append(("encryption", "none"))
+    host = u.hostname
+    if ":" in host and not host.startswith("["):
+        host = "[%s]" % host
+    netloc = "%s@%s:%d" % (urllib.parse.quote(username, safe=""),
+                           host, port)
+    if u.password and scheme != "ss":
+        netloc = "%s:%s@%s:%d" % (
+            urllib.parse.quote(username, safe=""),
+            urllib.parse.quote(urllib.parse.unquote(u.password), safe=""),
+            host, port)
+    out = urllib.parse.urlunsplit((
+        scheme, netloc, u.path or "",
+        urllib.parse.urlencode(params), ""))
+    if re.search(r"[^\x00-\x7f]| ", out):
+        return ""
+    return out
+
+
+def subscription_lines(configs):
+    """Sanitized, deduped, one config per line, unique ASCII names."""
+    seen, lines = set(), []
+    for raw in configs or []:
+        cfg = sanitize_config_for_sub(raw)
+        if not cfg or cfg in seen:
+            continue
+        seen.add(cfg)
+        lines.append("%s#config-%d" % (cfg, len(lines) + 1))
+    return lines
+
+
+def subscription_body(configs):
+    """Standard base64 sub: one config per line inside, LF endings."""
+    lines = subscription_lines(configs)
+    if not lines:
+        return ""
+    return base64.b64encode(
+        ("\n".join(lines) + "\n").encode()).decode()
+
+
+def build_github_sub_files(payload):
+    """{relative path: base64 body} for every sub, from the
+    embedded catalog slice + alive pool in latest_top10 payload
+    (same configs/counts the Worker /sub/* served). Publishing is
+    staged via GITHUB_SUB_COUNTRIES; building all is free."""
+    countries = payload.get("countries") or {}
+    rows = []  # (code, type_key, alive, config)
+    for code, entry in countries.items():
+        if not isinstance(entry, dict):
+            continue
+        links = str(entry.get("links") or "").split("\n")
+        flags = str(entry.get("flags") or "")
+        types = str(entry.get("types") or "")
+        for i, link in enumerate(links):
+            if not link.strip():
+                continue
+            t = types[i] if i < len(types) else "9"
+            try:
+                type_key = CATALOG_TYPE_KEYS[int(t)]
+            except (ValueError, IndexError):
+                type_key = "other"
+            rows.append((code, type_key,
+                         i < len(flags) and flags[i] == "2", link))
+        for item in entry.get("items") or []:
+            if isinstance(item, dict) and item.get("config"):
+                rows.append((code, item.get("type") or "other",
+                             bool(item.get("alive")), item["config"]))
+    alive_configs = [str(i["config"]) for i in
+                     payload.get("alive_pool") or []
+                     if isinstance(i, dict) and i.get("config")]
+    if not alive_configs:
+        alive_configs = [r[3] for r in rows if r[2]]
+    files = {
+        "subs/all.txt": subscription_body([r[3] for r in rows]),
+        "subs/alive.txt": subscription_body(alive_configs),
+    }
+    for code in countries:
+        name = code if re.fullmatch(r"[A-Z]{2}", str(code)) else "unknown"
+        files["subs/country/%s.txt" % name] = subscription_body(
+            [r[3] for r in rows if r[0] == code])
+        for type_key in CATALOG_TYPE_KEYS:
+            body = subscription_body(
+                [r[3] for r in rows if r[0] == code and r[1] == type_key])
+            if body:
+                files["subs/country-type/%s-%s.txt" % (name, type_key)] = body
+    for type_key in CATALOG_TYPE_KEYS:
+        files["subs/type/%s.txt" % type_key] = subscription_body(
+            [r[3] for r in rows if r[1] == type_key])
+    return {k: v for k, v in files.items() if v}
+
+
+def write_github_sub_files(payload, directory):
+    """Write staged GitHub sub files under directory; return counts.
+    Only GITHUB_SUB_COUNTRIES country files are written for now."""
+    files = build_github_sub_files(payload)
+    written = {}
+    for rel, body in files.items():
+        if rel.startswith("subs/country/"):
+            code = rel[len("subs/country/"):-4]
+            if code not in GITHUB_SUB_COUNTRIES:
+                continue
+        elif rel != "subs/country/DE.txt":
+            # Staged rollout: DE country sub only until confirmed.
+            continue
+        target = os.path.join(directory, rel)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        tmp = target + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            fh.write(body + "\n")
+        os.replace(tmp, target)
+        written[rel] = len(base64.b64decode(body).decode().splitlines())
+    return written
+
+
+def publish_github_subs(directory=BASE):
+    """In GitHub Actions, commit+push staged subs ourselves: the
+    deployed workflow's commit list cannot be edited via the
+    GitHub App (no Workflows permission) and only adds
+    state/latest_top10. actions/checkout persists push credentials.
+    Never fatal: a failed publish leaves the previous sub in place."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return False
+    paths = ["subs/country/%s.txt" % c for c in GITHUB_SUB_COUNTRIES]
+    try:
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", directory, *args],
+                capture_output=True, text=True, timeout=120)
+        git("config", "user.name", "github-actions[bot]")
+        git("config", "user.email",
+            "41898282+github-actions[bot]@users.noreply.github.com")
+        if git("add", "--", *paths).returncode != 0:
+            return False
+        if git("diff", "--cached", "--quiet").returncode == 0:
+            log("GitHub subs unchanged")
+            return True
+        if git("commit", "-m",
+               "Update GitHub subscription files [skip ci]").returncode:
+            return False
+        branch = os.environ.get("GITHUB_REF_NAME") or "main"
+        git("pull", "--rebase", "origin", branch)
+        ok = git("push", "origin", "HEAD:%s" % branch).returncode == 0
+        log("GitHub subs publish: %s" % ("ok" if ok else "failed"))
+        return ok
+    except Exception as exc:
+        log("GitHub subs publish failed (%s)" % type(exc).__name__)
+        return False
+
+
 def write_latest_top10(top10, paths, generated_at=None, funnel=None,
                        selection_mode=None, qualified_pool=None,
                        speed_pool_results=None, catalog_payload=None):
@@ -4864,6 +5137,11 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
             with open(tmp, "w", encoding="utf-8", newline="") as fh:
                 fh.write(text)
             os.replace(tmp, target)
+        try:
+            payload["github_subs"] = write_github_sub_files(
+                payload, directory)
+        except Exception:
+            payload["github_subs"] = {}
     return payload
 
 
@@ -5578,6 +5856,7 @@ def main(argv=None):
         qualified_pool=usable,
         speed_pool_results=usable,
         catalog_payload=catalog)
+    publish_github_subs(BASE)
     funnel["country_counts"] = latest_payload.get("country_counts", {})
     log("Country counts: %s" % (funnel["country_counts"],))
 

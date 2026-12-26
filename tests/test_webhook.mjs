@@ -771,8 +771,13 @@ console.log("type filter tests passed");
   const decoded = Buffer.from(subscriptionBody(items.slice(0, 2)), "base64")
     .toString("utf8");
   assert.ok(decoded.includes("de.example.com"));
+  // DE sub is GitHub-hosted (staged test); others stay on Worker.
   assert.equal(subUrl({}, "DE"),
-    "https://iran-config-scanner-bot.annalisa81h.workers.dev/sub/DE");
+    "https://raw.githubusercontent.com/annalisa81h-cloud/testomuv2ra/main/subs/country/DE.txt");
+  assert.equal(subUrl({}, "FI"),
+    "https://iran-config-scanner-bot.annalisa81h.workers.dev/sub/FI");
+  assert.equal(subUrl({}, "all"),
+    "https://iran-config-scanner-bot.annalisa81h.workers.dev/sub/all");
   // Endpoint shape with mocked catalog (GitHub contents fetch).
   const catalog = { generated_at: "2026-12-26T00:00:00Z", total: 4,
     type_keys: ["plain","reality","ws","grpc","xhttp","trojan","vmess","ss","hysteria2","other"],

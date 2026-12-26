@@ -151,10 +151,20 @@ const startResult = await handleUpdate({
   },
 }, env, fakeFetch);
 assert.equal(startResult.action, "start");
-assert.equal(calls.length, 1);
-assert.ok(calls[0].url.includes("sendMessage"));
+// /start registers chat menu commands + menu button, then sends keyboard.
+assert.ok(calls.some((c) => c.url.includes("setMyCommands")));
+assert.ok(calls.some((c) => c.url.includes("setChatMenuButton")));
 {
-  const body = JSON.parse(calls[0].options.body);
+  const cmdCall = calls.find((c) => c.url.includes("setMyCommands"));
+  const cmds = JSON.parse(cmdCall.options.body).commands
+    .map((c) => c.command);
+  assert.deepEqual(cmds, ["test", "mine", "top50", "configs",
+    "countries", "types", "proxy", "status", "start"]);
+  const menuCall = calls.find((c) => c.url.includes("setChatMenuButton"));
+  assert.equal(JSON.parse(menuCall.options.body).menu_button.type,
+    "commands");
+  const sendCall = calls.find((c) => c.url.includes("sendMessage"));
+  const body = JSON.parse(sendCall.options.body);
   assert.match(body.text, /دکمه‌های پایین صفحه/);
   const kbTest = body.reply_markup.keyboard.flat()
     .find((b) => b.text === "تست از اینترنت من");
@@ -942,7 +952,8 @@ console.log("session-token/catalog-fallback tests passed");
   const start = await handleUpdate({ message: {
     text: "/start", chat: { id: 7 }, from: { id: 42 } } }, envF, flowFetch);
   assert.equal(start.action, "start");
-  const kb = JSON.parse(sent[0].options.body).reply_markup;
+  const kb = JSON.parse(sent.find((c) => c.url.includes("sendMessage"))
+    .options.body).reply_markup;
   const testBtn = kb.keyboard.flat().find((b) => b.text === "تست از اینترنت من");
   assert.ok(testBtn.web_app?.url, "bottom test button must be web_app");
   const token = new URL(testBtn.web_app.url).searchParams.get("t");

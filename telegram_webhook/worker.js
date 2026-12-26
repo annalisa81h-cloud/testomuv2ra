@@ -56,6 +56,33 @@ const PROXY_STALE_MS = 6.5 * 60 * 60 * 1000;
 // deploy; the Durable Object is the durable store afterwards.
 const SEED_PROXIES = null;
 
+// Chat menu button (four-square area) command list. Registered
+// via setMyCommands + setChatMenuButton on /start so the menu
+// always shows every feature even if the bottom keyboard hides.
+export const BOT_COMMANDS = [
+  { command: "test", description: "📶 تست از اینترنت من" },
+  { command: "mine", description: "🏆 کانفیگ‌های قبول‌شده اینترنت من" },
+  { command: "top50", description: "۵۰ کانفیگ برتر" },
+  { command: "configs", description: "۱۰ کانفیگ برتر" },
+  { command: "countries", description: "🌍 کانفیگ بر اساس کشور" },
+  { command: "types", description: "نوع کانفیگ (Reality/TCP/…)" },
+  { command: "proxy", description: "پروکسی تلگرام" },
+  { command: "status", description: "وضعیت اسکنر" },
+  { command: "start", description: "شروع و دکمه‌ها" },
+];
+
+export async function setupBotMenu(env, fetchImpl = fetch, chatId = null) {
+  try {
+    await telegram(env, "setMyCommands",
+      { commands: BOT_COMMANDS }, fetchImpl);
+    await telegram(env, "setChatMenuButton", {
+      ...(chatId ? { chat_id: chatId } : {}),
+      menu_button: { type: "commands" },
+    }, fetchImpl);
+    return true;
+  } catch { return false; }
+}
+
 export function inlineKeyboard() {
   // Kept so inline buttons on old hourly messages still work after
   // the webhook is deployed.
@@ -1702,16 +1729,18 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
+    await setupBotMenu(env, fetchImpl, chatId);
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "برای کانفیگ یا پروکسی، دکمه‌های پایین صفحه رو بزن:",
+      text: "برای کانفیگ یا پروکسی، دکمه‌های پایین صفحه یا منوی کنار کادر پیام رو بزن:",
       reply_markup: await replyKeyboardForUser(env, userId),
     }, fetchImpl);
     return { ok: true, action: "start" };
   }
 
   // Bottom reply-keyboard button: Telegram sends its label as text.
-  if (message?.text?.trim() === BUTTON_TEXT) {
+  if (message?.text?.trim() === BUTTON_TEXT ||
+      /^\/configs(?:@\w+)?(?:\s|$)/.test(message?.text || "")) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
@@ -1727,7 +1756,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
   }
 
   if (message?.text?.trim() === MYTOP50_BUTTON_TEXT ||
-      /^\/mytop50(?:@\w+)?(?:\s|$)/.test(message?.text || "")) {
+      /^\/(?:mytop50|mine)(?:@\w+)?(?:\s|$)/.test(message?.text || "")) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };

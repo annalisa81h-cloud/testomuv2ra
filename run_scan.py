@@ -55,7 +55,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-plain-first-22"
+SCAN_VERSION = "2026-12-26-final-23"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -4304,10 +4304,10 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
             by_type.setdefault(types[i] if i < len(types) else "9",
                                []).append(i)
         picked = []
-        while len(picked) < min(100, len(links)):
+        while len(picked) < min(300, len(links)):
             progressed = False
             for idxs in by_type.values():
-                if idxs and len(picked) < 100:
+                if idxs and len(picked) < 300:
                     picked.append(idxs.pop(0)); progressed = True
             if not progressed:
                 break

@@ -398,3 +398,23 @@ country lists accumulate across scans. Sources expanded to 64
 (barry-far Sub9-17, MahanKenway trojan/vless/ss, 0xRadikal trojan +
 per-country files); Telegram channels read 100 messages. Optional
 GLOBALPING_TOKEN secret raises Globalping budget 70 -> 120.
+
+## 2026-12-26 top-50 + speed pool + self-test upgrade
+
+Latest field result: 7 configs, 4 pinged, speeds low; bot self-test
+only 1 pinged. Changes: 13 verified Iranian Telegram channels added
+(MTproxy22_v2ray, FarazV2ray, FreakConfig, axproxy, meliproxyy,
+surfboardv2ray, oneclickvpnkeys, CAA_V2ray, persianvpnhub,
+mtproxy_lists, VPNBaz, free1_vpn, V2ray1_Ng; 23 TG channels, 96
+sources total), Telegram configs prioritized (source bonus + 40%
+speed-pool quota), foreign speed ranks strongly among plain TLS,
+very slow (<0.5 Mbps) dropped when alternatives exist.
+Scanner writes latest_speed_pool.json (up to 500 speed-passed,
+plain/Telegram first, stable id + iran_qualified) and embeds it in
+latest_top10.json as speed_pool (workflow commit list unchanged).
+Bot: «۵۰ کانفیگ» sends up to 50 (Iran-qualified first, then
+speed-passed labeled); «تست از اینترنت من» pretty RTL page pings
+the whole speed pool (host/port only, no credentials) from the
+user's Iran internet with progress + live sorted results, results
+stored per hashed user id in Durable Object; «۵۰ تای برتر اینترنت
+من» sends his 50 lowest-ping configs, each with «ارسال تکی» button.

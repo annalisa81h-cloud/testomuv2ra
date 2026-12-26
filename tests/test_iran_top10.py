@@ -235,13 +235,13 @@ class IranTop10Tests(unittest.TestCase):
 
     def test_all_configured_sources_present_once(self):
         sources = run_scan.ordered_preset_sources()
-        self.assertEqual(len(sources), 83)
-        self.assertEqual(len({sid for *_rest, sid in sources}), 83)
+        self.assertEqual(len(sources), 96)
+        self.assertEqual(len({sid for *_rest, sid in sources}), 96)
         labels = [label for _p, label, _url, _sid in sources]
         self.assertEqual(labels.count("Van-sub"), 15)
         self.assertEqual(labels.count("Van-direct"), 1)
         self.assertEqual(
-            sum(1 for label in labels if label.startswith("TG:")), 10)
+            sum(1 for label in labels if label.startswith("TG:")), 23)
         self.assertEqual(len(core.PRESET_SOURCES), 15)
         self.assertEqual(len(core.PRESET_CONFIGS), 20)
         self.assertEqual(len(core.EXTRA_FREE_SOURCES), 57)
@@ -907,6 +907,49 @@ class IranTop10Tests(unittest.TestCase):
         self.assertEqual(by_country["counts"]["DE"], 1)
         self.assertEqual(payload["country_counts"]["DE"], 1)
 
+
+class SpeedPoolTests(unittest.TestCase):
+    def test_speed_pool_qualified_plain_telegram_first(self):
+        plain_tg = make_plain("plain-tg", iran="home", speed=5,
+                              source_label="TG:SomeChannel")
+        plain_fast = make_plain("plain-fast", speed=50)
+        reality_fast = make_result("reality-fast", speed=100)
+        slow = make_plain("slow", speed=0.1)
+        pool = run_scan.select_speed_pool(
+            [reality_fast, slow, plain_fast, plain_tg], limit=10)
+        names = [r.config.name for r in pool]
+        self.assertEqual(names[0], "plain-tg")  # qualified first
+        self.assertLess(names.index("plain-fast"),
+                        names.index("reality-fast"))
+        payload = run_scan.build_latest_speed_pool_payload(
+            [reality_fast, plain_fast, plain_tg])
+        self.assertEqual(payload["count"], 3)
+        self.assertEqual(payload["qualified_count"], 1)
+        self.assertEqual(payload["telegram_count"], 1)
+        self.assertTrue(all(i["id"] for i in payload["items"]))
+        self.assertTrue(payload["items"][0]["iran_qualified"])
+
+    def test_speed_pool_telegram_quota_and_limit(self):
+        items = [make_plain("tg%d" % i, speed=1 + i,
+                            source_label="TG:Chan%d" % i)
+                 for i in range(10)]
+        items += [make_plain("web%d" % i, speed=100 - i)
+                  for i in range(10)]
+        pool = run_scan.select_speed_pool(items, limit=10)
+        self.assertEqual(len(pool), 10)
+        tg = [r for r in pool
+              if r.config.source_label.startswith("TG:")]
+        self.assertGreaterEqual(len(tg), 4)
+
+    def test_write_latest_embeds_speed_pool(self):
+        plain = make_plain("embed", iran="home", speed=9)
+        with tempfile.TemporaryDirectory() as td:
+            payload = run_scan.write_latest_top10(
+                [plain], [td], speed_pool_results=[plain])
+            self.assertEqual(payload["speed_pool_count"], 1)
+            self.assertEqual(len(payload["speed_pool"]), 1)
+            self.assertTrue(os.path.isfile(
+                os.path.join(td, "latest_speed_pool.json")))
 
 if __name__ == "__main__":
     unittest.main()

@@ -53,7 +53,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-iran-throughput-13"
+SCAN_VERSION = "2026-12-26-top50-speedpool-14"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -75,7 +75,7 @@ STAGE1_DEADLINE_SECONDS = 10 * 60
 FINALIST_CAP = 60       # legacy first-batch size / compatibility
 QUALIFICATION_POOL_CAP = 100000  # ALL foreign-passed configs
 QUALIFICATION_BATCH_SIZE = 120  # speed-test batch size
-QUALIFICATION_TARGET = 80  # qualified pool for top10+countries
+QUALIFICATION_TARGET = 120  # qualified pool for top50+countries
 QUALIFICATION_PLAIN_TARGET = 40  # plain qualified before stopping
 QUALIFICATION_RESERVE_SECONDS = 10 * 60
 SOURCE_STAGE1_MIN = 40  # reserved tunnel slots per source, if alive
@@ -134,7 +134,10 @@ GLOBALPING_TLS_MAX = 15
 GLOBALPING_TLS_PROBES = 3
 TOP_MAX_NON_PLAIN = 10    # no hard cap: plain first, tier-2 fills to 10
 POOL_TTL_HOURS = 36       # rolling qualified pool lifetime
-POOL_MAX = 300
+POOL_MAX = 500
+SPEED_POOL_MAX = 500      # speed-passed pool for bot self-test
+TOP50_N = 50              # configs delivered by «۵۰ کانفیگ» button
+MIN_SPEED_MBPS = 0.5      # drop very slow when alternatives exist
 EVIDENCE_CACHE_HOURS = 12
 TOP_MAX_REALITY_TCP = 2
 TOP_MAX_REALITY = 2       # any Reality transport
@@ -172,6 +175,7 @@ STATE_MAX_AGE_DAYS = 7
 STATE_TOP_ALWAYS = 3   # legacy state helper compatibility
 LATEST_TOP10_JSON = "latest_top10.json"
 LATEST_BY_COUNTRY_JSON = "latest_by_country.json"
+LATEST_SPEED_POOL_JSON = "latest_speed_pool.json"
 # Country selection buckets (exit-IP country). Up to 10 strictly
 # qualified plain-first configs each; never padded with weak ones.
 COUNTRY_CODES = ("US", "GB", "DE", "FR", "FI", "NL",
@@ -233,6 +237,11 @@ TELEGRAM_CHANNELS = ("ConfigX2ray", "SOSkeyNET", "IranProxyPlus")
 EXTRA_TELEGRAM_CHANNELS = (
     "v2ray_outlineir", "free4allVPN", "VlessConfig",
     "configV2rayForFree", "proxystore11", "DailyV2RY", "foxrayiran",
+    # Verified 2026-12-26 via t.me/s previews (config links counted):
+    "MTproxy22_v2ray", "FarazV2ray", "FreakConfig", "axproxy",
+    "meliproxyy", "surfboardv2ray", "oneclickvpnkeys", "CAA_V2ray",
+    "persianvpnhub", "mtproxy_lists", "VPNBaz", "free1_vpn",
+    "V2ray1_Ng",
 )
 TELEGRAM_MESSAGES_PER_CHANNEL = 400
 TELEGRAM_MAX_PAGES = 30       # ~20 messages/page -> 400 within ~20 pages
@@ -484,7 +493,7 @@ def ordered_preset_sources():
     add(1, "Alirewa-top100", _extra_source("Alirewa/V2ray-Configs (top"))
     for channel in EXTRA_TELEGRAM_CHANNELS:
         url = "https://t.me/s/" + channel
-        out.append((2, "TG:" + channel, url, _source_id("TG", url)))
+        out.append((1, "TG:" + channel, url, _source_id("TG", url)))
     add(2, "morpheus-lite", _extra_source("morpheusadam"))
     for url in core.PRESET_SOURCES:
         out.append((3, "Van-sub", url, _source_id("Van-sub", url)))
@@ -548,8 +557,8 @@ IRAN_SOURCE_BONUSES = {
     "CNT-Cafe": 50,        # tested from Iranian residential IP
     "Alirewa-top100": 40,  # curated Iran-audience top list
 }
-TELEGRAM_SOURCE_BONUS = 45  # Van's fresh, Iran-audience channels
-EXTRA_TELEGRAM_SOURCE_BONUS = 35  # extra channels, below Van's
+TELEGRAM_SOURCE_BONUS = 75  # Telegram channels first (میلاد request)
+EXTRA_TELEGRAM_SOURCE_BONUS = 65  # extra Iranian channels, near-primary
 OTHER_SOURCE_BONUSES = {
     "morpheus-lite": 20,
     "Van-sub": 15,
@@ -2194,6 +2203,13 @@ def sort_usable(results):
     return sorted(results, key=lambda r: (
         combined_iran_rank(r),
         pattern_tier(r.config),
+        # Speed quality: among plain TLS with similar Iran
+        # evidence, measured foreign speed ranks strongly
+        # (میلاد: pinged but speeds were low); strong evidence
+        # still beats weak evidence regardless of speed.
+        -round(evidence_score(r) / 30.0),
+        -(r.speed_mbps if getattr(r, "speed_mbps", -1) >= 0 else -1)
+        if pattern_tier(r.config) < 2 else 0,
         -evidence_score(r),
         -iran_reachability_score(r.config),
         -(r.speed_mbps if getattr(r, "speed_mbps", -1) >= 0 else -1),
@@ -3468,6 +3484,11 @@ def iran_status_label(res):
     return "unknown"
 
 
+def config_id(raw):
+    """Short stable id for bot callbacks/self-test (hash only)."""
+    return hashlib.sha256(str(raw or "").encode()).hexdigest()[:16]
+
+
 def _payload_items(results, limit=TOP_N):
     items = []
     for rank, res in enumerate(list(results)[:limit], 1):
@@ -3478,6 +3499,7 @@ def _payload_items(results, limit=TOP_N):
             country_display(res.country, rank)
         items.append({
             "rank": rank,
+            "id": config_id(res.config.raw),
             "name": display_name,
             "display_name": display_name,
             "original_name": config_name(res),
@@ -3518,11 +3540,83 @@ def _payload_items(results, limit=TOP_N):
                               else None),
             "speed_status": getattr(res, "speed_status", "unknown"),
             "qualified": is_strictly_qualified(res),
+            "iran_qualified": is_strictly_qualified(res),
             "fallback": not is_strictly_qualified(res),
             "source": source_label(res),
             "source_id": source_id(res),
         })
     return items
+
+
+
+def _speed_pool_rank(res):
+    """Speed-pool order: Iran-qualified first, plain TLS first,
+    Telegram-channel configs next, then foreign speed strongly."""
+    speed = res.speed_mbps if getattr(res, "speed_mbps", -1) >= 0 else -1
+    return (0 if is_strictly_qualified(res) else 1,
+            pattern_tier(res.config),
+            0 if source_label(res).startswith("TG:") else 1,
+            -speed,
+            res.latency_ms if res.latency_ms >= 0 else 1e9,
+            -candidate_score(res))
+
+
+def select_speed_pool(results, limit=SPEED_POOL_MAX):
+    """Up to `limit` speed-passed (or Iran-qualified) configs.
+
+    Telegram-channel configs reserve up to 40% of slots when
+    available (میلاد: prioritize channel configs); very slow
+    configs (<MIN_SPEED_MBPS) drop out when enough faster
+    alternatives exist. Deduped by config id / host:port."""
+    candidates = [r for r in results
+                  if getattr(r, "tunnel_ok", False)
+                  and (getattr(r, "speed_status", "") == "ok"
+                       or is_strictly_qualified(r))]
+    fast = [r for r in candidates
+            if (getattr(r, "speed_mbps", -1) or -1) >= MIN_SPEED_MBPS
+            or is_strictly_qualified(r)]
+    if len(fast) >= min(limit, 50):
+        candidates = fast
+    ranked = sorted(candidates, key=_speed_pool_rank)
+    selected, seen = [], set()
+    def take(res):
+        key = config_id(res.config.raw)
+        hp = host_port_key(res)
+        if key in seen or hp in seen:
+            return
+        seen.add(key); seen.add(hp); selected.append(res)
+    tg_quota = int(limit * 0.4)
+    for res in ranked:
+        if len(selected) >= tg_quota:
+            break
+        if source_label(res).startswith("TG:"):
+            take(res)
+    for res in ranked:
+        if len(selected) >= limit:
+            break
+        take(res)
+    return sorted(selected, key=_speed_pool_rank)
+
+
+def build_latest_speed_pool_payload(results, generated_at=None,
+                                    funnel=None):
+    if generated_at is None:
+        generated_at = datetime.datetime.now(
+            datetime.timezone.utc).isoformat(timespec="seconds")
+    pool = select_speed_pool(results)
+    items = _payload_items(pool, limit=SPEED_POOL_MAX)
+    return {
+        "version": 1,
+        "generated_at": generated_at,
+        "scan_version": SCAN_VERSION,
+        "criteria": "speed_passed_plain_first_telegram_priority",
+        "count": len(items),
+        "qualified_count": sum(1 for i in items if i["iran_qualified"]),
+        "telegram_count": sum(
+            1 for i in items if str(i.get("source", "")).startswith("TG:")),
+        "items": items,
+        "funnel": dict(funnel or {}),
+    }
 
 
 def build_latest_top10_payload(top10, generated_at=None, funnel=None,
@@ -3615,7 +3709,8 @@ def format_latest_top10_text(payload):
 
 
 def write_latest_top10(top10, paths, generated_at=None, funnel=None,
-                       selection_mode=None, qualified_pool=None):
+                       selection_mode=None, qualified_pool=None,
+                       speed_pool_results=None):
     """Write latest_top10.json/.txt to every path in `paths`.
 
     `paths` may contain directories or explicit .json paths. JSON
@@ -3636,6 +3731,19 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     by_country_text = json.dumps(
         by_country, ensure_ascii=False, indent=2) + chr(10)
     txt_text = format_latest_top10_text(payload)
+    speed_pool = build_latest_speed_pool_payload(
+        speed_pool_results if speed_pool_results is not None
+        else (qualified_pool if qualified_pool is not None else top10),
+        generated_at=payload["generated_at"], funnel=funnel)
+    # Embedded copy: workflow commit list cannot be updated via
+    # GitHub App (no Workflows permission), so speed pool rides
+    # inside latest_top10.json which is committed every scan.
+    payload["speed_pool"] = speed_pool["items"]
+    payload["speed_pool_count"] = speed_pool["count"]
+    payload["speed_pool_qualified"] = speed_pool["qualified_count"]
+    json_text = json.dumps(payload, ensure_ascii=False, indent=2) + chr(10)
+    speed_pool_text = json.dumps(
+        speed_pool, ensure_ascii=False, indent=2) + chr(10)
     for path in paths:
         if path.endswith(".json"):
             json_path = path
@@ -3647,9 +3755,12 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
         os.makedirs(directory, exist_ok=True)
         by_country_path = os.path.join(
             directory, LATEST_BY_COUNTRY_JSON)
+        speed_pool_path = os.path.join(
+            directory, LATEST_SPEED_POOL_JSON)
         for target, text in ((json_path, json_text),
                              (txt_path, txt_text),
-                             (by_country_path, by_country_text)):
+                             (by_country_path, by_country_text),
+                             (speed_pool_path, speed_pool_text)):
             tmp = target + ".tmp"
             with open(tmp, "w", encoding="utf-8", newline="") as fh:
                 fh.write(text)
@@ -3674,8 +3785,14 @@ def top10_reply_keyboard():
     """
     return {
         "keyboard": [[{"text": TOP10_BUTTON_TEXT},
-                      {"text": PROXY_BUTTON_TEXT}],
-                     [{"text": COUNTRIES_BUTTON_TEXT}]],
+                      {"text": "۵۰ کانفیگ"}],
+                     [{"text": PROXY_BUTTON_TEXT},
+                      {"text": COUNTRIES_BUTTON_TEXT}],
+                     [{"text": "تست از اینترنت من",
+                       "web_app": {"url":
+                           "https://iran-config-scanner-bot"
+                           ".annalisa81h.workers.dev/test"}},
+                      {"text": "۵۰ تای برتر اینترنت من"}]],
         "resize_keyboard": True,
         "is_persistent": True,
     }
@@ -4134,7 +4251,8 @@ def main(argv=None):
         [BASE, output_dir],
         generated_at=generated_at, funnel=funnel,
         selection_mode=selection_mode,
-        qualified_pool=finalists if finalists else usable)
+        qualified_pool=finalists if finalists else usable,
+        speed_pool_results=usable)
     funnel["country_counts"] = latest_payload.get("country_counts", {})
     log("Country counts: %s" % (funnel["country_counts"],))
 

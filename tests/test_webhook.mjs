@@ -22,11 +22,23 @@ import {
   formatStatusMessage,
   publicStatus,
   ProxyStore,
+  formatTop50Messages,
+  formatMyTop50Messages,
+  myTop50ChunkKeyboard,
+  parseSingleCallback,
+  sortTop50Items,
+  validateTelegramInitData,
+  hashUserId,
+  fetchSpeedPool,
+  handleTestReport,
+  testPageHtml,
 } from "../telegram_webhook/worker.js";
+import { createHmac } from "node:crypto";
 
 assert.equal(inlineKeyboard().inline_keyboard[0][0].callback_data, "top10");
 assert.deepEqual(replyKeyboard(), {
   keyboard: [[{ text: "دریافت ۱۰ کانفیگ برتر" }, { text: "پروکسی" }],
+             [{ text: "۵۰ کانفیگ" }, { text: "۵۰ تای برتر اینترنت من" }],
              [{ text: "کشورها" },
               { text: "تست از اینترنت من",
                 web_app: { url: "https://iran-config-scanner-bot.annalisa81h.workers.dev/test" } }]],
@@ -421,16 +433,207 @@ console.log("precomputed proxy tests passed");
 }
 console.log("countries/feedback/status tests passed");
 
-// Browser community-test targets: host/port/pattern only, no credentials.
+// Browser community-test targets: id/host/port/pattern/name/speed
+// only, no credentials or config links; whole pool up to 500.
 {
   const targets = extractTestTargets({ items: [
-    { config: "vless://uuid-secret@example.com:9443?security=tls#x",
-      pattern: "plain_domain_sni", display_name: "فنلاند 1" },
+    { id: "abc123", config: "vless://uuid-secret@example.com:9443?security=tls#x",
+      pattern: "plain_domain_sni", display_name: "فنلاند 1", speed_mbps: 42.5 },
     { config: "vless://uuid@192.168.1.1:443#lan", pattern: "other" },
     { config: "not a url", pattern: "other" },
   ]});
   assert.equal(targets.length, 1);
-  assert.deepEqual(targets[0], { host: "example.com", port: 9443,
-    pattern: "plain_domain_sni", name: "فنلاند 1" });
+  assert.deepEqual(targets[0], { id: "abc123", host: "example.com", port: 9443,
+    pattern: "plain_domain_sni", name: "فنلاند 1", speed_mbps: 42.5 });
   assert.ok(!JSON.stringify(targets).includes("uuid-secret"));
+  assert.ok(!JSON.stringify(targets).includes("vless://"));
+  const many = extractTestTargets({ items: Array.from({ length: 600 },
+    (_, i) => ({ id: `id${i}`, config: `vless://u@h${i}.example.com:443#x`,
+                 pattern: "ss", display_name: `c${i}`, speed_mbps: 10 })) });
+  assert.equal(many.length, 500);
 }
+console.log("test-target tests passed");
+
+// --- 50 configs / my top 50 / single / initData / per-user store ---
+{
+  const mkItem = (i, qualified) => ({
+    rank: i + 1, id: `cfg${i}`,
+    config: `vless://uuid-${i}@host${i}.example.com:443#x`,
+    display_name: `کانفیگ ${i}`, country_code: "DE",
+    country_name_fa: "آلمان", country_flag: "🇩🇪",
+    pattern: "plain_domain_sni", speed_mbps: 50 - i, latency_ms: 80 + i,
+    iran_status: qualified ? "iran_home_ok" : "unknown",
+    iran_qualified: qualified, source: "test",
+  });
+  // Qualified items are NOT first in the pool; top50 must lift them.
+  const poolItems = Array.from({ length: 12 },
+    (_, i) => mkItem(i, i >= 8));
+  const pool = { generated_at: "2026-12-26T00:00:00Z", count: 12,
+                 items: poolItems };
+  assert.deepEqual(sortTop50Items(poolItems).slice(0, 4).map((i) => i.id),
+    ["cfg8", "cfg9", "cfg10", "cfg11"]);
+  const msgs = formatTop50Messages(pool);
+  assert.equal(msgs.length, 1 + 3); // header + chunks of 5/5/2
+  assert.match(msgs[0], /12 کانفیگ.*4 تا ✅ ایران/);
+  assert.match(msgs[1], /✅ ایران/);
+  assert.match(msgs[1], /🇩🇪 آلمان DE — 88ms — 42\.00 Mbps/);
+  assert.match(msgs[1], /<code>vless:\/\/uuid-8@/);
+  assert.match(msgs[3], /فقط تست سرعت/);
+  assert.equal((msgs[1].match(/<code>/g) || []).length, 5);
+  assert.equal(parseSingleCallback("single:cfg3"), "cfg3");
+  assert.equal(parseSingleCallback("single:bad id!"), null);
+  const entries = [{ item: poolItems[2], ms: 55 },
+                   { item: poolItems[5], ms: 70 }];
+  const myMsgs = formatMyTop50Messages(entries, pool.generated_at);
+  assert.match(myMsgs[1], /پینگ اینترنت تو: 55ms/);
+  assert.deepEqual(myTop50ChunkKeyboard(entries, 0).inline_keyboard
+    .map((r) => r[0].callback_data), ["single:cfg2", "single:cfg5"]);
+  assert.match(myTop50ChunkKeyboard(entries, 0)
+    .inline_keyboard[0][0].text, /ارسال تکی/);
+
+  // fetchSpeedPool fallback chain: pool file -> top10.speed_pool -> items.
+  const gh = (map) => async (url) => {
+    const key = Object.keys(map).find((k) => String(url).includes(k));
+    if (!key || map[key] === null) {
+      return { ok: false, status: 404, json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => map[key] };
+  };
+  const ghEnv = { GITHUB_TOKEN: "t", GITHUB_OWNER: "o", GITHUB_REPO: "r" };
+  let got = await fetchSpeedPool(ghEnv, gh({
+    "latest_speed_pool.json": pool, "latest_top10.json": { items: [] } }));
+  assert.equal(got.items.length, 12);
+  got = await fetchSpeedPool(ghEnv, gh({
+    "latest_speed_pool.json": null,
+    "latest_top10.json": { generated_at: "g", items: [poolItems[0]],
+                           speed_pool: poolItems } }));
+  assert.equal(got.items.length, 12); // embedded speed_pool wins
+  got = await fetchSpeedPool(ghEnv, gh({
+    "latest_speed_pool.json": null,
+    "latest_top10.json": { generated_at: "g", items: [poolItems[0]] } }));
+  assert.equal(got.items.length, 1);
+
+  // Telegram WebApp initData HMAC validation.
+  const botToken = "123456:test-bot-token";
+  const user = JSON.stringify({ id: 456, first_name: "Milad" });
+  const authDate = String(Math.floor(Date.now() / 1000));
+  const fields = { auth_date: authDate, query_id: "AAE1", user };
+  const check = Object.entries(fields).sort(([a], [b]) => a < b ? -1 : 1)
+    .map(([k, v]) => `${k}=${v}`).join("\n");
+  const secret = createHmac("sha256", "WebAppData").update(botToken).digest();
+  const hash = createHmac("sha256", secret).update(check).digest("hex");
+  const initData = new URLSearchParams({ ...fields, hash }).toString();
+  const identity = await validateTelegramInitData(initData, botToken);
+  assert.equal(identity.userId, 456);
+  assert.equal(await validateTelegramInitData(
+    initData.replace("456", "999"), botToken), null);
+  assert.equal(await validateTelegramInitData(initData, "wrong"), null);
+  assert.equal(await validateTelegramInitData("", botToken), null);
+
+  // Per-user store via test-report, then mytop50 + single end-to-end.
+  const storage = new Map();
+  const store = new ProxyStore({ storage: {
+    get: async (k) => storage.get(k),
+    put: async (k, v) => storage.set(k, v),
+  }});
+  const userEnv = { ...env, ALLOWED_CHAT_IDS: "", ALLOWED_USER_IDS: "",
+    TELEGRAM_BOT_TOKEN: botToken, TELEGRAM_WEBHOOK_SECRET: "wh-secret",
+    PROXY_STORE: { idFromName: () => "id", get: () => ({
+      fetch: (url, options = {}) => store.fetch(new Request(url, options)),
+    }) } };
+  const reports = [
+    { id: "cfg5", pattern: "plain_domain_sni", outcome: "ok", ms: 70 },
+    { id: "cfg2", pattern: "plain_domain_sni", outcome: "ok", ms: 55 },
+    { id: "cfg1", pattern: "plain_domain_sni", outcome: "timeout", ms: 4000 },
+  ];
+  const reportReq = new Request("https://x/api/test-report", {
+    method: "POST", body: JSON.stringify({ initData, reports }) });
+  reportReq.cf = { country: "IR", asn: 12345 };
+  const reportRes = await handleTestReport(reportReq, userEnv);
+  const reportData = await reportRes.json();
+  assert.equal(reportData.personal, true);
+  assert.equal(reportData.recorded, 3);
+  const userHash = await hashUserId(456, "wh-secret");
+  const storedUser = storage.get(`user:${userHash}`);
+  assert.deepEqual(storedUser.top.map((t) => t.id), ["cfg2", "cfg5"]);
+  assert.equal(storedUser.tested, 3);
+  assert.equal(storedUser.ok_count, 2);
+  assert.ok(![...storage.keys()].join(" ").includes("456"));
+  // Non-Iran exit is rejected; anonymous stays aggregate-only.
+  const foreignReq = new Request("https://x/api/test-report", {
+    method: "POST", body: JSON.stringify({ initData, reports }) });
+  foreignReq.cf = { country: "DE", asn: 999 };
+  assert.equal((await (await handleTestReport(foreignReq, userEnv)).json())
+    .recorded, 0);
+  const anonReq = new Request("https://x/api/test-report", {
+    method: "POST", body: JSON.stringify({ reports }) });
+  anonReq.cf = { country: "IR", asn: 12345 };
+  assert.equal((await (await handleTestReport(anonReq, userEnv)).json())
+    .personal, false);
+
+  const sent = [];
+  async function userFetch(url, options = {}) {
+    const u = String(url); sent.push({ url: u, options });
+    if (u.includes("latest_speed_pool.json")) {
+      return { ok: true, status: 200, json: async () => pool };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
+  const bodies = () => sent.filter((c) => c.url.includes("sendMessage"))
+    .map((c) => JSON.parse(c.options.body));
+
+  // Friend with no results gets the run-the-test hint.
+  sent.length = 0;
+  const empty = await handleUpdate({
+    message: { text: "۵۰ تای برتر اینترنت من",
+               chat: { id: 999 }, from: { id: 888 } },
+  }, userEnv, userFetch);
+  assert.equal(empty.action, "mytop50_empty");
+  assert.match(bodies()[0].text, /تست از اینترنت من/);
+  assert.match(bodies()[0].text, /VPN رو خاموش/);
+
+  // Owner gets own lowest-ping configs with single buttons.
+  sent.length = 0;
+  const mine = await handleUpdate({
+    message: { text: "/mytop50", chat: { id: 123 }, from: { id: 456 } },
+  }, userEnv, userFetch);
+  assert.equal(mine.action, "mytop50");
+  assert.equal(mine.count, 2);
+  const chunk = bodies()[1];
+  assert.match(chunk.text, /uuid-2/);
+  assert.ok(chunk.text.indexOf("uuid-2") < chunk.text.indexOf("uuid-5"));
+  assert.deepEqual(chunk.reply_markup.inline_keyboard
+    .map((r) => r[0].callback_data), ["single:cfg2", "single:cfg5"]);
+
+  // Single callback sends exactly that one config alone.
+  sent.length = 0;
+  const single = await handleUpdate({
+    callback_query: { id: "s1", data: "single:cfg5",
+      from: { id: 456 }, message: { chat: { id: 123 } } },
+  }, userEnv, userFetch);
+  assert.equal(single.action, "single");
+  assert.equal(bodies().length, 1);
+  assert.match(bodies()[0].text, /uuid-5/);
+  assert.doesNotMatch(bodies()[0].text, /uuid-2/);
+
+  // /top50 end-to-end: header + 3 chunks.
+  sent.length = 0;
+  const top50 = await handleUpdate({
+    message: { text: "۵۰ کانفیگ", chat: { id: 123 }, from: { id: 456 } },
+  }, userEnv, userFetch);
+  assert.equal(top50.action, "top50");
+  assert.equal(top50.count, 12);
+  assert.equal(top50.qualified, 4);
+  assert.equal(bodies().length, 4);
+
+  // Test page: RTL dark UI, progress, concurrency/timeout, identity.
+  const page = testPageHtml();
+  assert.match(page, /dir="rtl"/);
+  assert.match(page, /VPN رو خاموش کن/);
+  assert.match(page, /MTProto/);
+  assert.match(page, /Telegram\.WebApp\.initData/);
+  assert.match(page, /Math\.min\(12/);
+  assert.match(page, /4000/);
+  assert.match(page, /barFill/);
+}
+console.log("top50/mytop50/initData tests passed");

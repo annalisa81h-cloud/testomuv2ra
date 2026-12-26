@@ -9,6 +9,8 @@
 // Optional vars:
 //   GITHUB_BRANCH=main
 //   TOP10_PATH=latest_top10.json
+//   SPEED_POOL_PATH=latest_speed_pool.json (up to ~500 speed-passed
+//     configs, plain-first; falls back to latest_top10.json items)
 //   ALLOWED_CHAT_IDS=123,456     (optional allowlist)
 //   ALLOWED_USER_IDS=123,456     (optional allowlist)
 // If both ALLOWED_* vars are empty/unset, anyone who opens the bot
@@ -31,6 +33,8 @@
 const CALLBACK_DATA = "top10";
 const BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر";
 const PROXY_BUTTON_TEXT = "پروکسی";
+const TOP50_BUTTON_TEXT = "۵۰ کانفیگ";
+const MYTOP50_BUTTON_TEXT = "۵۰ تای برتر اینترنت من";
 const COUNTRIES_BUTTON_TEXT = "کشورها";
 const TEST_BUTTON_TEXT = "تست از اینترنت من";
 const DEFAULT_TEST_PAGE_URL = "https://iran-config-scanner-bot.annalisa81h.workers.dev/test";
@@ -64,6 +68,7 @@ export function replyKeyboard(env = {}) {
   // BUTTON_TEXT as a normal message.
   return {
     keyboard: [[{ text: BUTTON_TEXT }, { text: PROXY_BUTTON_TEXT }],
+               [{ text: TOP50_BUTTON_TEXT }, { text: MYTOP50_BUTTON_TEXT }],
                [{ text: COUNTRIES_BUTTON_TEXT },
                 { text: TEST_BUTTON_TEXT, web_app: { url: env.TEST_PAGE_URL || DEFAULT_TEST_PAGE_URL } }]],
     resize_keyboard: true,
@@ -154,6 +159,107 @@ export function formatTop10Messages(payload) {
     );
   }
   return messages;
+}
+
+export function itemId(item) {
+  const id = String(item?.id || "");
+  if (/^[A-Za-z0-9_-]{1,64}$/.test(id)) return id;
+  // Fallback items (old latest_top10.json) may lack an id; derive a
+  // short stable one from the config so callbacks/reports still join.
+  let h1 = 0x811c9dc5, h2 = 0x01000193;
+  const s = String(item?.config || "");
+  for (let i = 0; i < s.length; i += 1) {
+    h1 = Math.imul(h1 ^ s.charCodeAt(i), 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ s.charCodeAt(s.length - 1 - i), 0x85ebca6b) >>> 0;
+  }
+  return `c${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+export function isIranQualified(item) {
+  return item?.iran_qualified === true
+    || /_ok$/.test(String(item?.iran_status || ""));
+}
+
+export function sortTop50Items(items) {
+  const list = Array.isArray(items) ? [...items] : [];
+  // Stable partition: Iran-qualified first, original (plain-first /
+  // rank) order preserved inside each group.
+  return [...list.filter(isIranQualified),
+          ...list.filter((i) => !isIranQualified(i))];
+}
+
+function speedText(item) {
+  return item?.speed_mbps == null
+    ? "سرعت نامشخص" : `${Number(item.speed_mbps).toFixed(2)} Mbps`;
+}
+function pingText(ms) {
+  return ms == null ? "?ms" : `${Math.round(Number(ms))}ms`;
+}
+function countryText(item) {
+  const parts = [item?.country_flag, item?.country_name_fa,
+                 item?.country_code].filter(Boolean);
+  return parts.length ? parts.join(" ") : "";
+}
+
+export function formatConfigEntry(item, index, myMs = null) {
+  const label = isIranQualified(item)
+    ? "✅ ایران" : "⚡ فقط تست سرعت (ایران تأیید نشده)";
+  const country = countryText(item);
+  const mine = myMs == null ? "" : ` — پینگ اینترنت تو: ${pingText(myMs)}`;
+  return `<b>${index + 1}. ${escapeHtml(item.display_name || item.name || "کانفیگ")}</b>\n` +
+    `${label}${country ? ` — ${escapeHtml(country)}` : ""} — ` +
+    `${pingText(item.latency_ms)} — ${speedText(item)}${mine}\n` +
+    `<code>${escapeHtml(item.config || "")}</code>`;
+}
+
+export const CONFIG_CHUNK_SIZE = 5;
+
+export function formatTop50Messages(payload) {
+  const items = sortTop50Items(payload?.items).slice(0, 50);
+  if (!items.length) {
+    return ["فعلاً کانفیگی در آخرین اسکن پیدا نشده. بعد از اسکن بعدی دوباره دکمه «۵۰ کانفیگ» رو بزن."];
+  }
+  const qualified = items.filter(isIranQualified).length;
+  const messages = [
+    `🏆 <b>${items.length} کانفیگ</b> (${qualified} تا ✅ ایران، ` +
+    `${items.length - qualified} تا فقط تست سرعت)\n` +
+    `آخرین اسکن: <code>${escapeHtml(payload.generated_at || "نامشخص")}</code>`,
+  ];
+  for (let i = 0; i < items.length; i += CONFIG_CHUNK_SIZE) {
+    messages.push(items.slice(i, i + CONFIG_CHUNK_SIZE)
+      .map((item, j) => formatConfigEntry(item, i + j)).join("\n\n"));
+  }
+  return messages;
+}
+
+// entries: [{item, ms}] already sorted by the user's own ping.
+export function formatMyTop50Messages(entries, generatedAt = "") {
+  const list = (Array.isArray(entries) ? entries : []).slice(0, 50);
+  if (!list.length) {
+    return ["هنوز نتیجه تستی برای اینترنت تو ندارم."];
+  }
+  const messages = [
+    `📶 <b>${list.length} تای برتر اینترنت تو</b> (کمترین پینگ از تست خودت)\n` +
+    `برای گرفتن هر کدوم جدا، دکمه «ارسال تکی» زیر همون پیام رو بزن.` +
+    (generatedAt ? `\nآخرین اسکن: <code>${escapeHtml(generatedAt)}</code>` : ""),
+  ];
+  for (let i = 0; i < list.length; i += CONFIG_CHUNK_SIZE) {
+    messages.push(list.slice(i, i + CONFIG_CHUNK_SIZE)
+      .map((e, j) => formatConfigEntry(e.item, i + j, e.ms)).join("\n\n"));
+  }
+  return messages;
+}
+
+export function myTop50ChunkKeyboard(entriesChunk, offset = 0) {
+  return { inline_keyboard: (entriesChunk || []).map((e, j) => [{
+    text: `ارسال تکی ${offset + j + 1}`,
+    callback_data: `single:${itemId(e.item)}`,
+  }]) };
+}
+
+export function parseSingleCallback(data) {
+  const m = /^single:([A-Za-z0-9_-]{1,64})$/.exec(String(data || ""));
+  return m ? m[1] : null;
 }
 
 export function countryKeyboard(payload) {
@@ -523,9 +629,10 @@ export async function refreshProxies(fetchImpl = fetch) {
   };
 }
 
-// Durable Object holding the latest precomputed proxy list and
-// aggregate feedback counts (per list type + pattern/channel only;
-// no user/chat IDs, hosts or credentials are stored).
+// Durable Object holding the latest precomputed proxy list,
+// aggregate feedback counts, and per-user self-test results keyed
+// by SHA-256 hash of the Telegram user id (no raw user/chat IDs,
+// hosts or credentials are stored).
 export class ProxyStore {
   constructor(state) { this.state = state; }
   async fetch(request) {
@@ -552,7 +659,7 @@ export class ProxyStore {
     if (request.method === "POST" && path.endsWith("/browser-report")) {
       let body;
       try { body = await request.json(); } catch { return Response.json({ ok: false }, { status: 400 }); }
-      const reports = Array.isArray(body?.reports) ? body.reports.slice(0, 25) : [];
+      const reports = Array.isArray(body?.reports) ? body.reports.slice(0, 500) : [];
       const asn = String(body?.asn || "unknown").slice(0, 16);
       const agg = (await this.state.storage.get("browser_agg")) || {};
       for (const r of reports) {
@@ -563,7 +670,49 @@ export class ProxyStore {
         if (r?.outcome === "ok") { agg[key].ok += 1; agg[key].ms_total += Math.min(10000, Number(r.ms) || 0); }
       }
       await this.state.storage.put("browser_agg", agg);
-      return Response.json({ ok: true, recorded: reports.length });
+      // Per-user results, keyed only by the SHA-256 hash of the
+      // Telegram user id (computed in the Worker, salted with the
+      // webhook secret). Raw user ids never reach storage.
+      let storedUser = false;
+      const userHash = String(body?.user_hash || "");
+      if (/^[0-9a-f]{64}$/.test(userHash) && reports.length) {
+        const bestById = new Map();
+        let okCount = 0;
+        for (const r of reports) {
+          if (r?.outcome !== "ok") continue;
+          okCount += 1;
+          const id = String(r?.id || "");
+          if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) continue;
+          const ms = Math.max(0, Math.min(10000, Math.round(Number(r.ms) || 0)));
+          const prev = bestById.get(id);
+          if (!prev || ms < prev.ms) {
+            bestById.set(id, { id, ms,
+              pattern: FEEDBACK_PATTERNS.has(r?.pattern) ? r.pattern : "unknown" });
+          }
+        }
+        const top = [...bestById.values()]
+          .sort((a, b) => a.ms - b.ms).slice(0, 50);
+        await this.state.storage.put(`user:${userHash}`, {
+          updated_at: new Date().toISOString(), asn, top,
+          tested: reports.length, ok_count: okCount,
+        });
+        storedUser = true;
+      }
+      return Response.json({ ok: true, recorded: reports.length,
+                             stored_user: storedUser });
+    }
+    if (request.method === "POST" && path.endsWith("/user-results")) {
+      // Internal only: reachable solely through the DO stub from
+      // this Worker, never routed from the public fetch handler.
+      let body;
+      try { body = await request.json(); } catch { return Response.json({ ok: false }, { status: 400 }); }
+      const userHash = String(body?.user_hash || "");
+      if (!/^[0-9a-f]{64}$/.test(userHash)) {
+        return Response.json({ ok: false }, { status: 400 });
+      }
+      const result = await this.state.storage.get(`user:${userHash}`);
+      if (!result) return Response.json({ ok: false }, { status: 404 });
+      return Response.json({ ok: true, result });
     }
     if (path.endsWith("/status")) {
       const payload = await this.state.storage.get("latest");
@@ -628,6 +777,68 @@ export async function getStoreStatus(env) {
   try {
     const res = await stub.fetch("https://proxy-store/status");
     return res.ok ? await res.json() : null;
+  } catch { return null; }
+}
+
+const textEncoder = new TextEncoder();
+function bytesToHex(bytes) {
+  return [...new Uint8Array(bytes)]
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function hmacSha256(keyBytes, message) {
+  const key = await crypto.subtle.importKey(
+    "raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return crypto.subtle.sign("HMAC", key, textEncoder.encode(message));
+}
+
+export async function hashUserId(userId, salt = "") {
+  const digest = await crypto.subtle.digest(
+    "SHA-256", textEncoder.encode(`${salt}:${userId}`));
+  return bytesToHex(digest);
+}
+
+// Validate Telegram WebApp initData (HMAC with the "WebAppData"
+// secret derivation). Returns { userId, authDate } or null.
+export async function validateTelegramInitData(initData, botToken,
+                                               nowSec = Date.now() / 1000) {
+  if (!initData || !botToken) return null;
+  let params;
+  try { params = new URLSearchParams(String(initData)); } catch { return null; }
+  const hash = params.get("hash") || "";
+  if (!/^[0-9a-f]{64}$/i.test(hash)) return null;
+  params.delete("hash");
+  const dataCheck = [...params.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${k}=${v}`).join("\n");
+  const secret = await hmacSha256(textEncoder.encode("WebAppData"), botToken);
+  const expected = bytesToHex(await hmacSha256(secret, dataCheck));
+  let diff = expected.length ^ hash.length;
+  const given = hash.toLowerCase();
+  for (let i = 0; i < expected.length; i += 1) {
+    diff |= expected.charCodeAt(i) ^ given.charCodeAt(i);
+  }
+  if (diff !== 0) return null;
+  const authDate = Number(params.get("auth_date") || 0);
+  if (!authDate || nowSec - authDate > 7 * 24 * 3600
+      || authDate - nowSec > 3600) return null;
+  try {
+    const user = JSON.parse(params.get("user") || "{}");
+    if (!user?.id) return null;
+    return { userId: user.id, authDate };
+  } catch { return null; }
+}
+
+export async function getUserResults(env, userHash) {
+  const stub = proxyStoreStub(env);
+  if (!stub) return null;
+  try {
+    const res = await stub.fetch("https://proxy-store/user-results", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ user_hash: userHash }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.result || null;
   } catch { return null; }
 }
 
@@ -763,6 +974,26 @@ async function fetchLatestTop10(env, fetchImpl = fetch) {
   return fetchGithubJson(env, env.TOP10_PATH || "latest_top10.json", fetchImpl);
 }
 
+// Speed pool: latest_speed_pool.json first; the scanner also embeds
+// the same items in latest_top10.json as .speed_pool (the workflow
+// cannot always commit the separate file), then plain .items.
+export async function fetchSpeedPool(env, fetchImpl = fetch) {
+  try {
+    const pool = await fetchGithubJson(
+      env, env.SPEED_POOL_PATH || "latest_speed_pool.json", fetchImpl);
+    if (Array.isArray(pool?.items) && pool.items.length) return pool;
+    if (Array.isArray(pool?.speed_pool) && pool.speed_pool.length) {
+      return { generated_at: pool.generated_at, items: pool.speed_pool };
+    }
+  } catch { /* fall through to latest_top10.json */ }
+  const top10 = await fetchLatestTop10(env, fetchImpl);
+  if (Array.isArray(top10?.speed_pool) && top10.speed_pool.length) {
+    return { generated_at: top10.generated_at, items: top10.speed_pool };
+  }
+  return { generated_at: top10?.generated_at,
+           items: Array.isArray(top10?.items) ? top10.items : [] };
+}
+
 async function fetchByCountry(env, fetchImpl = fetch) {
   try {
     return await fetchGithubJson(
@@ -805,6 +1036,109 @@ async function sendLatestTop10(env, chatId, fetchImpl) {
       reply_markup: replyKeyboard(env),
     }, fetchImpl);
     return { ok: false, action: "top10_error" };
+  }
+}
+
+async function sendTop50(env, chatId, fetchImpl) {
+  try {
+    const payload = await fetchSpeedPool(env, fetchImpl);
+    const items = sortTop50Items(payload.items).slice(0, 50);
+    const messages = formatTop50Messages(payload);
+    for (let i = 0; i < messages.length; i += 1) {
+      await telegram(env, "sendMessage", {
+        chat_id: chatId, text: messages[i], parse_mode: "HTML",
+        disable_web_page_preview: true,
+        ...(i === 0 ? { reply_markup: replyKeyboard(env) } : {}),
+      }, fetchImpl);
+    }
+    return { ok: true, action: "top50", count: items.length,
+             qualified: items.filter(isIranQualified).length };
+  } catch (_error) {
+    await telegram(env, "sendMessage", {
+      chat_id: chatId,
+      text: "فعلاً نتونستم آخرین لیست رو از گیت‌هاب بخونم. بعد از اسکن بعدی دوباره امتحان کن.",
+      reply_markup: replyKeyboard(env),
+    }, fetchImpl);
+    return { ok: false, action: "top50_error" };
+  }
+}
+
+async function sendMyTop50(env, chatId, userId, fetchImpl) {
+  const userHash = await hashUserId(
+    userId, env.TELEGRAM_WEBHOOK_SECRET || "");
+  const stored = await getUserResults(env, userHash);
+  if (!stored?.top?.length) {
+    await telegram(env, "sendMessage", {
+      chat_id: chatId,
+      text: "هنوز نتیجه تستی برای اینترنت تو ندارم. اول VPN رو خاموش کن و دکمه «تست از اینترنت من» رو بزن تا کانفیگ‌ها از اینترنت خودت تست بشن؛ بعد این دکمه ۵۰ تای برتر اینترنت تو رو می‌فرسته.",
+      reply_markup: replyKeyboard(env),
+    }, fetchImpl);
+    return { ok: true, action: "mytop50_empty", count: 0 };
+  }
+  try {
+    const payload = await fetchSpeedPool(env, fetchImpl);
+    const byId = new Map((payload.items || []).map((i) => [itemId(i), i]));
+    const entries = [...stored.top]
+      .sort((a, b) => a.ms - b.ms)
+      .filter((t) => byId.has(t.id))
+      .slice(0, 50)
+      .map((t) => ({ item: byId.get(t.id), ms: t.ms }));
+    if (!entries.length) {
+      await telegram(env, "sendMessage", {
+        chat_id: chatId,
+        text: "کانفیگ‌های تست قبلی‌ت دیگه توی اسکن جدید نیستن. VPN رو خاموش کن و دوباره «تست از اینترنت من» رو بزن.",
+        reply_markup: replyKeyboard(env),
+      }, fetchImpl);
+      return { ok: true, action: "mytop50_stale", count: 0 };
+    }
+    const messages = formatMyTop50Messages(entries, payload.generated_at);
+    for (let i = 0; i < messages.length; i += 1) {
+      const offset = (i - 1) * CONFIG_CHUNK_SIZE;
+      await telegram(env, "sendMessage", {
+        chat_id: chatId, text: messages[i], parse_mode: "HTML",
+        disable_web_page_preview: true,
+        reply_markup: i === 0
+          ? replyKeyboard(env)
+          : myTop50ChunkKeyboard(
+              entries.slice(offset, offset + CONFIG_CHUNK_SIZE), offset),
+      }, fetchImpl);
+    }
+    return { ok: true, action: "mytop50", count: entries.length };
+  } catch (_error) {
+    await telegram(env, "sendMessage", {
+      chat_id: chatId,
+      text: "فعلاً نتونستم آخرین لیست رو از گیت‌هاب بخونم. بعد از اسکن بعدی دوباره امتحان کن.",
+      reply_markup: replyKeyboard(env),
+    }, fetchImpl);
+    return { ok: false, action: "mytop50_error" };
+  }
+}
+
+async function sendSingle(env, chatId, id, fetchImpl) {
+  try {
+    const payload = await fetchSpeedPool(env, fetchImpl);
+    const item = (payload.items || []).find((i) => itemId(i) === id);
+    if (!item) {
+      await telegram(env, "sendMessage", {
+        chat_id: chatId,
+        text: "این کانفیگ دیگه توی اسکن جدید نیست. دوباره «۵۰ تای برتر اینترنت من» رو بزن (اگه لازم شد تست رو تکرار کن).",
+        reply_markup: replyKeyboard(env),
+      }, fetchImpl);
+      return { ok: true, action: "single_missing", count: 0 };
+    }
+    await telegram(env, "sendMessage", {
+      chat_id: chatId, text: formatConfigEntry(item, 0),
+      parse_mode: "HTML", disable_web_page_preview: true,
+      reply_markup: replyKeyboard(env),
+    }, fetchImpl);
+    return { ok: true, action: "single", count: 1 };
+  } catch (_error) {
+    await telegram(env, "sendMessage", {
+      chat_id: chatId,
+      text: "فعلاً نتونستم این کانفیگ رو بگیرم. چند دقیقه دیگه دوباره امتحان کن.",
+      reply_markup: replyKeyboard(env),
+    }, fetchImpl);
+    return { ok: false, action: "single_error" };
   }
 }
 
@@ -880,6 +1214,39 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
     return sendLatestTop10(env, chatId, fetchImpl);
+  }
+
+  if (message?.text?.trim() === TOP50_BUTTON_TEXT ||
+      /^\/top50(?:@\w+)?(?:\s|$)/.test(message?.text || "")) {
+    const chatId = message.chat?.id;
+    const userId = message.from?.id;
+    if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
+    return sendTop50(env, chatId, fetchImpl);
+  }
+
+  if (message?.text?.trim() === MYTOP50_BUTTON_TEXT ||
+      /^\/mytop50(?:@\w+)?(?:\s|$)/.test(message?.text || "")) {
+    const chatId = message.chat?.id;
+    const userId = message.from?.id;
+    if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
+    return sendMyTop50(env, chatId, userId, fetchImpl);
+  }
+
+  const singleId = parseSingleCallback(callback?.data);
+  if (singleId) {
+    const chatId = callback.message?.chat?.id;
+    const userId = callback.from?.id;
+    if (!isAllowed(env, chatId, userId)) {
+      await telegram(env, "answerCallbackQuery", {
+        callback_query_id: callback.id,
+        text: "این ربات برای این چت فعال نیست.", show_alert: true,
+      }, fetchImpl);
+      return { ok: true, ignored: true };
+    }
+    await telegram(env, "answerCallbackQuery", {
+      callback_query_id: callback.id, text: "دارم همون کانفیگ رو جدا می‌فرستم…",
+    }, fetchImpl);
+    return sendSingle(env, chatId, singleId, fetchImpl);
   }
 
   if (message?.text?.trim() === COUNTRIES_BUTTON_TEXT ||
@@ -966,102 +1333,194 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
 }
 
 
-export function extractTestTargets(payload) {
-  const items = Array.isArray(payload?.items) ? payload.items.slice(0, 10) : [];
+// Browser test targets from the whole speed pool (up to 500).
+// Only id/host/port/pattern/name/speed leave the Worker — never
+// config links or credentials.
+export function extractTestTargets(payload, limit = 500) {
+  const items = Array.isArray(payload?.items) ? payload.items : [];
   const targets = [];
+  const seen = new Set();
   for (const item of items) {
+    if (targets.length >= limit) break;
     try {
       const u = new URL(String(item.config || ""));
       const host = u.hostname;
       const port = Number(u.port || 443);
       if (!host || !(port > 0 && port < 65536)) continue;
-      if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|0\.)/.test(host)) continue;
-      targets.push({ host, port,
+      if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|0\.|169\.254\.)/.test(host)) continue;
+      if (host === "localhost" || host.endsWith(".local")) continue;
+      const id = itemId(item);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      targets.push({ id, host, port,
         pattern: FEEDBACK_PATTERNS.has(item.pattern) ? item.pattern : "unknown",
-        name: String(item.display_name || item.name || "کانفیگ").slice(0, 40) });
+        name: String(item.display_name || item.name || "کانفیگ").slice(0, 40),
+        speed_mbps: item.speed_mbps == null
+          ? null : Number(item.speed_mbps) });
     } catch { /* skip unparseable */ }
   }
   return targets;
 }
 
-export function testPageHtml() {
+export function testPageHtml(apiBase = "") {
   return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>تست از اینترنت من</title>
-<style>body{font-family:system-ui,sans-serif;margin:20px;line-height:1.9}button{font-size:18px;padding:12px 24px;border-radius:12px}</style>
-</head><body>
-<h2>تست کانفیگ‌ها از اینترنت تو</h2>
-<p>این صفحه از مرورگر خودت به سرورهای کانفیگ وصل می‌شه تا ببینیم روی اپراتور تو باز هستن یا نه.
-فقط نتیجه کلی (موفق/ناموفق و زمان) ثبت می‌شه؛ اسم و آیدی تلگرامت ذخیره نمی‌شه.
-سرورها آی‌پی تو رو می‌بینن.</p>
-<p><b>مهم:</b> VPN رو خاموش کن تا تست روی اینترنت واقعی خودت انجام بشه.
-پروکسی تلگرام (MTProto) رو لازم نیست خاموش کنی؛ اون فقط ترافیک خود تلگرام رو می‌بره و روی این صفحه و تست‌ها اثری نداره.</p>
-<p id="exit"></p>
-<button id="start">شروع تست</button>
-<pre id="log"></pre>
-<script>
-const log=(t)=>{document.getElementById('log').textContent+=t+"\\n";};
-async function probe(t){
-  const t0=performance.now();
-  try{
-    const c=new AbortController(); const to=setTimeout(()=>c.abort(),5000);
-    await fetch('https://'+t.host+':'+t.port+'/',{mode:'no-cors',cache:'no-store',signal:c.signal});
-    clearTimeout(to);
-    return {pattern:t.pattern,outcome:'ok',ms:Math.round(performance.now()-t0)};
-  }catch(e){
-    const ms=Math.round(performance.now()-t0);
-    return {pattern:t.pattern,outcome:ms<2500?'fast_reject':'timeout',ms};
-  }
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,Tahoma,sans-serif;background:#0f1420;color:#e8ecf4;line-height:1.9;padding:16px}
+.wrap{max-width:640px;margin:0 auto}h1{font-size:22px;margin:8px 0}
+.card{background:#1a2233;border:1px solid #2a3650;border-radius:16px;padding:16px;margin:12px 0}
+.warn{border-color:#8a6d1f;background:#2a2312}.ok{color:#4ade80}.bad{color:#f87171}.muted{color:#9aa7bd}
+button{width:100%;font-size:18px;padding:14px;border:0;border-radius:14px;background:#2f7cf6;color:#fff;cursor:pointer}
+button:disabled{background:#3a4a66;color:#9aa7bd}
+.bar{height:12px;background:#2a3650;border-radius:99px;overflow:hidden;margin:10px 0}
+.bar>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#2f7cf6,#4ade80);transition:width .2s}
+.row{display:flex;justify-content:space-between;gap:8px;padding:8px 10px;border-bottom:1px solid #2a3650}
+.row:last-child{border-bottom:0}.ping{font-variant-numeric:tabular-nums;white-space:nowrap}
+b.num{font-variant-numeric:tabular-nums}
+</style></head><body><div class="wrap">
+<h1>📶 تست کانفیگ‌ها از اینترنت تو</h1>
+<div class="card warn"><b>قبل از شروع:</b><br>
+🔴 <b>VPN رو خاموش کن</b> تا تست روی اینترنت واقعی خودت انجام بشه.<br>
+✅ پروکسی تلگرام (MTProto) رو لازم نیست خاموش کنی؛ اون فقط ترافیک خود تلگرام رو می‌بره و روی این صفحه و تست‌ها اثری نداره.</div>
+<div class="card"><div id="exit" class="muted">در حال بررسی خروجی اینترنت تو…</div>
+<div id="count" class="muted"></div></div>
+<button id="start" disabled>شروع تست</button>
+<div class="card" id="progressCard" hidden>
+<div>پیشرفت: <b class="num" id="done">0</b> از <b class="num" id="total">0</b>
+ — موفق: <b class="num ok" id="okCount">0</b></div>
+<div class="bar"><i id="barFill"></i></div>
+<div id="status" class="muted"></div></div>
+<div class="card" id="resultsCard" hidden><b>🏆 بهترین‌ها روی اینترنت تو (کمترین پینگ)</b>
+<div id="results"></div></div>
+<p class="muted">این صفحه از مرورگر خودت به سرورهای کانفیگ وصل می‌شه (سرورها آی‌پی تو رو می‌بینن).
+اگه از داخل ربات بازش کرده باشی، نتیجه با آیدی تلگرامت (به‌صورت هش‌شده) ذخیره می‌شه تا دکمه
+«۵۰ تای برتر اینترنت من» بهترین‌های خودت رو بفرسته؛ وگرنه فقط آمار کلی ثبت می‌شه.</p>
+</div><script>
+var API=${JSON.stringify(apiBase)};
+var batch=null,running=false;
+var $=function(id){return document.getElementById(id);};
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){
+ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+async function loadBatch(){
+ batch=await (await fetch(API+'/api/test-batch')).json();
+ var ex=batch.exit||{};
+ $('exit').innerHTML='خروجی اینترنت تو: <b>'+esc(ex.country||'?')+'</b>'+
+  (ex.org||ex.asn?' — '+esc(ex.org||('ASN '+ex.asn)):'')+
+  (ex.asn&&ex.org?' (ASN '+esc(ex.asn)+')':'');
+ $('count').textContent=(batch.targets?batch.targets.length:0)+' کانفیگ برای تست آماده‌ست.';
+ if(ex.country&&ex.country!=='IR'){
+  $('exit').innerHTML+='<br><span class="bad">⚠️ خروجی تو ایران نیست (VPN روشنه؟)؛ نتیجه ثبت نمی‌شه. VPN رو خاموش کن و صفحه رو دوباره باز کن.</span>';
+  $('start').disabled=true;return false;}
+ $('start').disabled=!(batch.targets&&batch.targets.length);
+ return true;
 }
-document.getElementById('start').onclick=async()=>{
-  document.getElementById('start').disabled=true;
-  log('در حال تست…');
-  const batch=await (await fetch('/api/test-batch')).json();
-  if(batch.exit){ document.getElementById('exit').textContent=
-    'خروجی اینترنت تو: '+(batch.exit.country||'?')+' — '+(batch.exit.org||batch.exit.asn||'');
-    if(batch.exit.country && batch.exit.country!=='IR'){
-      log('⚠️ خروجی تو ایران نیست (VPN روشنه؟)؛ نتیجه ثبت نمی‌شه. VPN رو خاموش کن و دوباره تست بگیر.');
-      document.getElementById('start').disabled=false; return; } }
-  const reports=[];
-  for(const t of batch.targets){ const r=await probe(t); reports.push(r);
-    log(t.name+': '+(r.outcome==='ok'?'✅ '+r.ms+'ms':'❌')); }
-  await fetch('/api/test-report',{method:'POST',headers:{'content-type':'application/json'},
-    body:JSON.stringify({reports})});
-  log('تموم شد، ممنون! نتیجه ثبت شد.');
+async function probe(t){
+ var t0=performance.now();
+ try{
+  var c=new AbortController();var to=setTimeout(function(){c.abort();},4000);
+  await fetch('https://'+t.host+':'+t.port+'/',{mode:'no-cors',cache:'no-store',signal:c.signal});
+  clearTimeout(to);
+  return {id:t.id,pattern:t.pattern,outcome:'ok',ms:Math.round(performance.now()-t0),name:t.name};
+ }catch(e){
+  var ms=Math.round(performance.now()-t0);
+  return {id:t.id,pattern:t.pattern,outcome:ms<2500?'fast_reject':'timeout',ms:ms,name:t.name};
+ }
+}
+function renderResults(okList){
+ var top=okList.slice().sort(function(a,b){return a.ms-b.ms;}).slice(0,50);
+ $('results').innerHTML=top.map(function(r,i){
+  return '<div class="row"><span>'+(i+1)+'. '+esc(r.name)+'</span>'+
+   '<span class="ping ok">'+r.ms+'ms</span></div>';}).join('')||
+   '<div class="muted">هنوز نتیجه موفقی نیومده…</div>';
+}
+$('start').onclick=async function(){
+ if(running)return;
+ if(!batch){try{if(!(await loadBatch()))return;}catch(e){$('status').textContent='خطا در گرفتن لیست؛ دوباره امتحان کن.';return;}}
+ running=true;$('start').disabled=true;$('start').textContent='در حال تست…';
+ $('progressCard').hidden=false;$('resultsCard').hidden=false;
+ var targets=batch.targets||[];var reports=[];var okList=[];var done=0;var idx=0;
+ $('total').textContent=targets.length;$('status').textContent='در حال تست از اینترنت تو…';
+ async function worker(){
+  while(idx<targets.length){
+   var t=targets[idx++];var r=await probe(t);reports.push(r);done++;
+   if(r.outcome==='ok'){okList.push(r);renderResults(okList);}
+   $('done').textContent=done;$('okCount').textContent=okList.length;
+   $('barFill').style.width=(targets.length?Math.round(done*100/targets.length):100)+'%';
+  }
+ }
+ var workers=[];for(var i=0;i<Math.min(12,targets.length);i++)workers.push(worker());
+ await Promise.all(workers);
+ var initData=(window.Telegram&&window.Telegram.WebApp)?window.Telegram.WebApp.initData:'';
+ try{
+  var res=await (await fetch(API+'/api/test-report',{method:'POST',
+   headers:{'content-type':'application/json'},
+   body:JSON.stringify({initData:initData,reports:reports.map(function(r){
+    return {id:r.id,pattern:r.pattern,outcome:r.outcome,ms:r.ms};})})})).json();
+  $('status').innerHTML=res.personal
+   ?'✅ تموم شد! حالا توی ربات دکمه «۵۰ تای برتر اینترنت من» رو بزن.'
+   :'✅ تموم شد و آمار کلی ثبت شد. برای لیست شخصی، این صفحه رو از دکمه «تست از اینترنت من» داخل ربات باز کن.';
+ }catch(e){$('status').textContent='تست تموم شد ولی ثبت نتیجه خطا داد؛ دوباره امتحان کن.';}
+ $('start').textContent='تست دوباره';$('start').disabled=false;running=false;batch=null;
 };
+if(window.Telegram&&window.Telegram.WebApp){try{window.Telegram.WebApp.ready();window.Telegram.WebApp.expand();}catch(e){}}
+loadBatch().catch(function(){$('exit').textContent='خطا در بررسی خروجی اینترنت؛ دکمه شروع رو بزن تا دوباره تلاش بشه.';$('start').disabled=false;});
 </script></body></html>`;
 }
-
 const CORS = { "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET,POST,OPTIONS",
   "access-control-allow-headers": "content-type" };
-async function handleTestBatch(request, env) {
+export async function handleTestBatch(request, env, fetchImpl = fetch) {
   const exit = { country: request.cf?.country || "",
     asn: request.cf?.asn ? String(request.cf.asn) : "",
     org: request.cf?.asOrganization || "" };
   try {
-    const payload = await fetchLatestTop10(env);
+    const payload = await fetchSpeedPool(env, fetchImpl);
     return Response.json({ targets: extractTestTargets(payload), exit },
       { headers: CORS });
   } catch { return Response.json({ targets: [], exit }, { headers: CORS }); }
 }
 
-async function handleTestReport(request, env) {
+export async function handleTestReport(request, env) {
   let body;
-  try { body = await request.json(); } catch { return Response.json({ ok: false }, { status: 400 }); }
-  const reports = Array.isArray(body?.reports) ? body.reports.slice(0, 25) : [];
+  try { body = await request.json(); } catch {
+    return Response.json({ ok: false }, { status: 400, headers: CORS });
+  }
+  const reports = (Array.isArray(body?.reports) ? body.reports : [])
+    .slice(0, 500)
+    .map((r) => ({
+      id: /^[A-Za-z0-9_-]{1,64}$/.test(String(r?.id || "")) ? String(r.id) : "",
+      pattern: FEEDBACK_PATTERNS.has(r?.pattern) ? r.pattern : "unknown",
+      outcome: ["ok", "fast_reject", "timeout"].includes(r?.outcome)
+        ? r.outcome : "timeout",
+      ms: Math.max(0, Math.min(10000, Math.round(Number(r?.ms) || 0))),
+    }));
   const asn = request.cf?.asn ? String(request.cf.asn) : "unknown";
   const country = request.cf?.country || "";
   if (country && country !== "IR") {
-    return Response.json({ ok: true, recorded: 0, note: "non-ir", country }, { headers: CORS });
+    return Response.json({ ok: true, recorded: 0, personal: false,
+                           note: "non-ir", country }, { headers: CORS });
+  }
+  // Personal results only with a valid Telegram WebApp identity;
+  // otherwise the report is aggregate-only (anonymous fallback).
+  let userHash = "";
+  const identity = await validateTelegramInitData(
+    body?.initData, env.TELEGRAM_BOT_TOKEN);
+  if (identity) {
+    userHash = await hashUserId(
+      identity.userId, env.TELEGRAM_WEBHOOK_SECRET || "");
   }
   const stub = proxyStoreStub(env);
-  if (!stub) return Response.json({ ok: false }, { status: 503 });
+  if (!stub) return Response.json({ ok: false }, { status: 503, headers: CORS });
   const res = await stub.fetch("https://proxy-store/browser-report", {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ reports, asn }),
+    body: JSON.stringify({ reports, asn, user_hash: userHash }),
   });
-  return res;
+  const data = await res.json().catch(() => ({}));
+  return Response.json({ ok: res.ok, recorded: data.recorded ?? reports.length,
+                         personal: Boolean(userHash && data.stored_user) },
+                       { status: res.ok ? 200 : 502, headers: CORS });
 }
 
 export default {

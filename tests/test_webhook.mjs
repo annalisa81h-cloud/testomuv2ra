@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import {
+  extractProxyLinks,
+  balancedProxyCandidates,
+  fakeTlsSni,
+  formatProxyMessages,
   formatTop10Messages,
   githubContentsUrl,
   handleUpdate,
@@ -10,7 +14,7 @@ import {
 
 assert.equal(inlineKeyboard().inline_keyboard[0][0].callback_data, "top10");
 assert.deepEqual(replyKeyboard(), {
-  keyboard: [[{ text: "دریافت ۱۰ کانفیگ برتر" }]],
+  keyboard: [[{ text: "دریافت ۱۰ کانفیگ برتر" }, { text: "پروکسی" }]],
   resize_keyboard: true,
   is_persistent: true,
 });
@@ -108,7 +112,7 @@ assert.equal(calls.length, 1);
 assert.ok(calls[0].url.includes("sendMessage"));
 {
   const body = JSON.parse(calls[0].options.body);
-  assert.match(body.text, /دکمه پایین صفحه/);
+  assert.match(body.text, /دکمه‌های پایین صفحه/);
   assert.deepEqual(body.reply_markup, replyKeyboard());
 }
 
@@ -156,3 +160,67 @@ assert.match(
     .join("\n"),
   /گزینه‌های جایگزین با وضعیت نامشخص/,
 );
+
+
+// --- MTProto proxy button ---
+{
+  const eeSecret = "ee" + "11".repeat(16) +
+    Buffer.from("example.com").toString("hex");
+  assert.equal(fakeTlsSni(eeSecret), "example.com");
+  const html = `
+    <a href="https://t.me/proxy?server=old.example&amp;port=443&amp;secret=${eeSecret}">old</a>
+    <a href="tg://proxy?server=new.example&port=8443&secret=dd${"22".repeat(16)}">new</a>
+    <a href="https://t.me/proxy?server=new.example&port=8443&secret=dd${"22".repeat(16)}">dup</a>`;
+  const links = extractProxyLinks(html, "iRoProxy");
+  assert.equal(links.length, 2);
+  assert.equal(links[0].server, "new.example"); // newest first
+  assert.equal(links[1].sni, "example.com");
+  const balanced = balancedProxyCandidates(
+    [[links[0], links[1]], [{ ...links[0], server: "b.example", secret: "aa" }]], 3);
+  assert.equal(balanced[1].server, "b.example");
+  assert.match(formatProxyMessages({ selected: [{
+    channel: "iRoProxy", link: links[0].link,
+    tcp: { ok: 3, tested: 3, latency: 90 }, tls: null,
+  }] }).join("\n"), /اتصال پروکسی 1/);
+}
+
+// Proxy button end-to-end with fake channel pages + Globalping.
+{
+  const proxyCalls = [];
+  async function proxyFetch(url, options = {}) {
+    const u = String(url);
+    proxyCalls.push({ url: u, options });
+    if (u.startsWith("https://t.me/s/")) {
+      const channel = u.split("/").pop();
+      const html = [1, 2, 3].map((n) =>
+        `<a href="https://t.me/proxy?server=${channel}${n}.example&port=443&secret=dd${"33".repeat(16)}">p</a>`
+      ).join("");
+      return { ok: true, status: 200, text: async () => html,
+               json: async () => ({}) };
+    }
+    if (u.includes("api.globalping.io") && options.method === "POST") {
+      // Secret must never be sent to the probe API.
+      assert.doesNotMatch(options.body, /secret|3333/);
+      return { ok: true, status: 201,
+               json: async () => ({ id: "m1", probesCount: 3 }) };
+    }
+    if (u.includes("api.globalping.io")) {
+      return { ok: true, status: 200, json: async () => ({
+        status: "finished",
+        results: [0, 1, 2].map(() => ({ result: {
+          status: "finished", stats: { rcv: 2 },
+          timings: [{ rtt: 80 }],
+        } })),
+      }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
+  const proxyResult = await handleUpdate({
+    message: { text: "پروکسی", chat: { id: 123 }, from: { id: 456 } },
+  }, env, proxyFetch);
+  assert.equal(proxyResult.action, "proxy");
+  assert.equal(proxyResult.count, 10);
+  assert.ok(proxyCalls.some((c) => c.url.includes("t.me/s/iRoProxy")));
+  assert.ok(proxyCalls.some((c) => c.url.includes("api.globalping.io")));
+}
+console.log("proxy webhook tests passed");

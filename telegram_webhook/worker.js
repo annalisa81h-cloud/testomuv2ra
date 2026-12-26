@@ -27,6 +27,11 @@
 
 const CALLBACK_DATA = "top10";
 const BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر";
+const PROXY_BUTTON_TEXT = "پروکسی";
+const PROXY_CHANNELS = ["lazzzyturtle", "iMTProto", "proxy_teIegram", "iRoProxy"];
+const PROXY_CANDIDATE_LIMIT = 20;
+const PROXY_CACHE_TTL_MS = 10 * 60 * 1000;
+let proxyCache = null;
 
 export function inlineKeyboard() {
   // Kept so inline buttons on old hourly messages still work after
@@ -40,7 +45,7 @@ export function replyKeyboard() {
   // Persistent keyboard at the bottom of the chat. Pressing it sends
   // BUTTON_TEXT as a normal message.
   return {
-    keyboard: [[{ text: BUTTON_TEXT }]],
+    keyboard: [[{ text: BUTTON_TEXT }, { text: PROXY_BUTTON_TEXT }]],
     resize_keyboard: true,
     is_persistent: true,
   };
@@ -136,6 +141,252 @@ async function telegram(env, method, payload, fetchImpl = fetch) {
   return data;
 }
 
+
+export function decodeHtmlEntities(value) {
+  return String(value || "")
+    .replaceAll("&amp;", "&").replaceAll("&#38;", "&")
+    .replaceAll("&quot;", '"').replaceAll("&#39;", "'");
+}
+
+export function fakeTlsSni(secret) {
+  const clean = String(secret || "").trim().toLowerCase();
+  if (!clean.startsWith("ee") || clean.length <= 34 || clean.length % 2) return "";
+  try {
+    const bytes = [];
+    for (let i = 34; i < clean.length; i += 2) bytes.push(parseInt(clean.slice(i, i + 2), 16));
+    const domain = String.fromCharCode(...bytes).toLowerCase();
+    return /^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain) ? domain : "";
+  } catch { return ""; }
+}
+
+export function extractProxyLinks(html, channel) {
+  const text = decodeHtmlEntities(html);
+  const found = [];
+  const seen = new Set();
+  const re = /(?:https?:\/\/(?:t\.me|telegram\.me)\/proxy|tg:\/\/proxy)\?[^\s"'<>]+/gi;
+  for (const match of text.matchAll(re)) {
+    const raw = match[0].replace(/[),.;]+$/, "");
+    try {
+      const url = new URL(raw.replace(/^tg:\/\//i, "https://t.me/"));
+      const server = (url.searchParams.get("server") || "").trim();
+      const port = Number(url.searchParams.get("port"));
+      const secret = (url.searchParams.get("secret") || "").trim();
+      if (!server || !Number.isInteger(port) || port < 1 || port > 65535 || !secret) continue;
+      const key = `${server.toLowerCase()}:${port}:${secret.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      found.push({
+        channel, server, port, secret, sni: fakeTlsSni(secret),
+        link: `https://t.me/proxy?server=${encodeURIComponent(server)}&port=${port}&secret=${encodeURIComponent(secret)}`,
+      });
+    } catch { /* ignore malformed links */ }
+  }
+  // t.me/s lists messages oldest -> newest; newest proxies first.
+  return found.reverse();
+}
+
+export function balancedProxyCandidates(byChannel, limit = PROXY_CANDIDATE_LIMIT) {
+  const out = [];
+  const seen = new Set();
+  let round = 0;
+  while (out.length < limit) {
+    let added = false;
+    for (const list of byChannel) {
+      const item = list[round];
+      if (!item) continue;
+      const key = `${item.server.toLowerCase()}:${item.port}:${item.secret.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key); out.push(item); added = true;
+      if (out.length >= limit) break;
+    }
+    if (!added) break;
+    round += 1;
+  }
+  return out;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function fetchWithTimeout(fetchImpl, url, options = {}, timeoutMs = 12000) {
+  if (typeof AbortController === "undefined") return fetchImpl(url, options);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try { return await fetchImpl(url, { ...options, signal: controller.signal }); }
+  finally { clearTimeout(timer); }
+}
+
+async function globalpingMeasurement(fetchImpl, body, deadline) {
+  const createdRes = await fetchWithTimeout(fetchImpl, "https://api.globalping.io/v1/measurements", {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json", "user-agent": "iran-config-scanner-webhook" },
+    body: JSON.stringify(body),
+  }, Math.max(1000, deadline - Date.now()));
+  if (createdRes.status === 429) { const e = new Error("rate_limited"); e.rateLimited = true; throw e; }
+  if (!createdRes.ok) return null;
+  const created = await createdRes.json().catch(() => null);
+  if (!created?.id || created.probesCount === 0) return null;
+  while (Date.now() < deadline) {
+    await sleep(1200);
+    const res = await fetchWithTimeout(fetchImpl,
+      `https://api.globalping.io/v1/measurements/${encodeURIComponent(created.id)}`,
+      { headers: { accept: "application/json", "user-agent": "iran-config-scanner-webhook" } },
+      Math.max(1000, deadline - Date.now()));
+    if (res.status === 429) { const e = new Error("rate_limited"); e.rateLimited = true; throw e; }
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    const results = Array.isArray(data?.results) ? data.results : [];
+    const states = results.map((entry) => {
+      const r = entry?.result || {};
+      const status = String(r.status || "").toLowerCase();
+      if (["in-progress", "in_progress", "pending", ""].includes(status) && !r.stats && !r.timings) return null;
+      const rtts = Array.isArray(r.timings) ? r.timings.map((t) => t?.rtt).filter((x) => typeof x === "number") : [];
+      if (rtts.length) return { ok: true, rtt: Math.min(...rtts) };
+      if (r.timings && typeof r.timings === "object" && r.timings.tls != null) return { ok: true, rtt: r.timings.total ?? null };
+      if (typeof r.statusCode === "number") return { ok: true, rtt: null };
+      if (typeof r.stats?.rcv === "number") return { ok: r.stats.rcv > 0, rtt: null };
+      if (status === "finished") return { ok: false, rtt: null };
+      return null;
+    });
+    const done = states.filter(Boolean);
+    if (String(data?.status || "").toLowerCase() !== "in-progress" || (done.length && done.length === states.length)) {
+      if (!done.length) return null;
+      const rtts = done.filter((x) => x.ok && x.rtt != null).map((x) => x.rtt);
+      return { ok: done.filter((x) => x.ok).length, tested: done.length,
+               latency: rtts.length ? Math.min(...rtts) : null };
+    }
+  }
+  return null;
+}
+
+function globalpingBody(proxy, tls = false) {
+  const location = { country: "IR", tags: ["eyeball-network"], limit: 3 };
+  if (tls) {
+    const request = { method: "HEAD", path: "/" };
+    if (proxy.sni) request.host = proxy.sni;
+    return { type: "http", target: proxy.server, locations: [location], timeout: 10,
+      inProgressUpdates: true,
+      measurementOptions: { protocol: "HTTPS", port: proxy.port, request } };
+  }
+  return { type: "ping", target: proxy.server, locations: [location], timeout: 10,
+    inProgressUpdates: true,
+    measurementOptions: { protocol: "TCP", port: proxy.port, packets: 2 } };
+}
+
+export async function testProxiesFromIran(candidates, fetchImpl = fetch) {
+  const deadline = Date.now() + 45000;
+  let rateLimited = false;
+  const tested = [];
+  // Batches of 5 creations, paced; only server/port/SNI are sent.
+  for (let i = 0; i < candidates.length && !rateLimited; i += 5) {
+    const batch = candidates.slice(i, i + 5);
+    const outcomes = await Promise.all(batch.map(async (proxy, j) => {
+      await sleep(j * 300);
+      try {
+        const tcp = await globalpingMeasurement(fetchImpl, globalpingBody(proxy), deadline);
+        return { ...proxy, tcp };
+      } catch (e) {
+        if (e.rateLimited) rateLimited = true;
+        return { ...proxy, tcp: null };
+      }
+    }));
+    tested.push(...outcomes);
+  }
+  const passing = tested.filter((p) => p.tcp && p.tcp.ok >= 2 && p.tcp.ok * 2 >= p.tcp.tested);
+  // Fake-TLS (ee) proxies: extra TLS/SNI handshake evidence, top 10.
+  const tlsTargets = passing.filter((p) => p.sni).slice(0, 10);
+  for (let i = 0; i < tlsTargets.length && !rateLimited; i += 5) {
+    await Promise.all(tlsTargets.slice(i, i + 5).map(async (proxy, j) => {
+      await sleep(j * 300);
+      try { proxy.tls = await globalpingMeasurement(fetchImpl, globalpingBody(proxy, true), deadline); }
+      catch (e) { if (e.rateLimited) rateLimited = true; proxy.tls = null; }
+    }));
+  }
+  for (const p of passing) {
+    p.score = (p.tcp.ok / p.tcp.tested) * 100
+      + (p.tls?.tested ? (p.tls.ok / p.tls.tested) * 40 : 0)
+      - Math.min(30, (p.tcp.latency ?? 300) / 20);
+  }
+  passing.sort((a, b) => b.score - a.score);
+  // Balanced: best of each channel first, then fill by score.
+  const selected = [];
+  for (const channel of PROXY_CHANNELS) {
+    const best = passing.find((p) => p.channel === channel && !selected.includes(p));
+    if (best) selected.push(best);
+  }
+  for (const p of passing) {
+    if (selected.length >= 10) break;
+    if (!selected.includes(p)) selected.push(p);
+  }
+  selected.sort((a, b) => b.score - a.score);
+  return { selected: selected.slice(0, 10), tested: tested.length, passing: passing.length, rateLimited };
+}
+
+export function formatProxyMessages(result) {
+  const items = result.selected || [];
+  if (!items.length) {
+    return [result.rateLimited
+      ? "تست پروکسی از ایران موقتاً محدود شده؛ چند دقیقه دیگه دوباره دکمه پروکسی رو بزن."
+      : "از آخرین پروکسی‌های کانال‌ها هیچ‌کدوم از پروب‌های ایران تأیید نشدن. بعداً دوباره امتحان کن."];
+  }
+  const messages = [`🔌 <b>${items.length} پروکسی تأییدشده از ایران</b>\nروی هر لینک بزن تا در تلگرام وصل بشه:`];
+  items.forEach((p, i) => {
+    const latency = p.tcp?.latency != null ? ` — ${Math.round(p.tcp.latency)}ms` : "";
+    const tls = p.tls?.tested ? ` — TLS ${p.tls.ok}/${p.tls.tested}` : "";
+    messages.push(`<b>${i + 1}.</b> 🇮🇷✅ ${p.tcp.ok}/${p.tcp.tested} پروب ایران${latency}${tls} — @${escapeHtml(p.channel)}\n<a href="${escapeHtml(p.link)}">اتصال پروکسی ${i + 1}</a>`);
+  });
+  if (items.length < 10) messages.push(`فقط ${items.length} پروکسی از تست ایران رد شدن؛ با پروکسی فیلترشده پرش نکردم.`);
+  return messages;
+}
+
+async function fetchChannelProxies(fetchImpl) {
+  const byChannel = await Promise.all(PROXY_CHANNELS.map(async (channel) => {
+    try {
+      const res = await fetchWithTimeout(fetchImpl, `https://t.me/s/${channel}`, {
+        headers: { "user-agent": "Mozilla/5.0 iran-config-scanner-webhook" },
+      }, 12000);
+      if (!res.ok) return [];
+      return extractProxyLinks(await res.text(), channel);
+    } catch { return []; }
+  }));
+  return byChannel;
+}
+
+async function sendProxies(env, chatId, fetchImpl) {
+  await telegram(env, "sendMessage", {
+    chat_id: chatId,
+    text: "در حال گرفتن آخرین پروکسی‌ها و تست از ایران…",
+    reply_markup: replyKeyboard(),
+  }, fetchImpl);
+  try {
+    let result;
+    const useCache = fetchImpl === fetch;
+    if (useCache && proxyCache && Date.now() - proxyCache.at < PROXY_CACHE_TTL_MS) {
+      result = proxyCache.result;
+    } else {
+      const byChannel = await fetchChannelProxies(fetchImpl);
+      const candidates = balancedProxyCandidates(byChannel);
+      result = candidates.length
+        ? await testProxiesFromIran(candidates, fetchImpl)
+        : { selected: [], tested: 0, passing: 0, rateLimited: false };
+      if (useCache) proxyCache = { at: Date.now(), result };
+    }
+    for (const text of formatProxyMessages(result)) {
+      await telegram(env, "sendMessage", {
+        chat_id: chatId, text, parse_mode: "HTML",
+        disable_web_page_preview: true, reply_markup: replyKeyboard(),
+      }, fetchImpl);
+    }
+    return { ok: true, action: "proxy", count: result.selected.length };
+  } catch (_error) {
+    await telegram(env, "sendMessage", {
+      chat_id: chatId,
+      text: "فعلاً نتونستم پروکسی‌ها رو بگیرم یا تست کنم. چند دقیقه دیگه دوباره امتحان کن.",
+      reply_markup: replyKeyboard(),
+    }, fetchImpl);
+    return { ok: false, action: "proxy_error" };
+  }
+}
+
 async function fetchLatestTop10(env, fetchImpl = fetch) {
   if (!env.GITHUB_OWNER || !env.GITHUB_REPO || !env.GITHUB_TOKEN) {
     throw new Error("GitHub webhook settings are incomplete");
@@ -188,7 +439,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch) {
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "برای گرفتن آخرین کانفیگ‌ها دکمه پایین صفحه رو بزن:",
+      text: "برای کانفیگ یا پروکسی، دکمه‌های پایین صفحه رو بزن:",
       reply_markup: replyKeyboard(),
     }, fetchImpl);
     return { ok: true, action: "start" };
@@ -200,6 +451,14 @@ export async function handleUpdate(update, env, fetchImpl = fetch) {
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
     return sendLatestTop10(env, chatId, fetchImpl);
+  }
+
+  if (message?.text?.trim() === PROXY_BUTTON_TEXT ||
+      /^\/proxy(?:@\w+)?(?:\s|$)/.test(message?.text || "")) {
+    const chatId = message.chat?.id;
+    const userId = message.from?.id;
+    if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
+    return sendProxies(env, chatId, fetchImpl);
   }
 
   // Old inline buttons on earlier hourly messages.

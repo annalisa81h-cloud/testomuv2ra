@@ -143,6 +143,7 @@ LATEST_TOP10_JSON = "latest_top10.json"
 LATEST_TOP10_TXT = "latest_top10.txt"
 TOP10_CALLBACK_DATA = "top10"
 TOP10_BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر"
+PROXY_BUTTON_TEXT = "پروکسی"
 
 
 def log(msg):
@@ -2854,7 +2855,8 @@ def top10_reply_keyboard():
     stored top10 without starting another scan.
     """
     return {
-        "keyboard": [[{"text": TOP10_BUTTON_TEXT}]],
+        "keyboard": [[{"text": TOP10_BUTTON_TEXT},
+                      {"text": PROXY_BUTTON_TEXT}]],
         "resize_keyboard": True,
         "is_persistent": True,
     }

@@ -292,8 +292,10 @@ class IranTop10Tests(unittest.TestCase):
             qualified + [unknown_fast, iran_fail, speed_fail,
                          udp_unknown], limit=10)
         self.assertEqual(mode, "qualified")
-        self.assertEqual(count, 3)
-        self.assertEqual(len(shown), 3)
+        # Speed is ranking-only now: speed-fail with strong Iran
+        # evidence qualifies (sinks in ranking), unknown/fail don't.
+        self.assertEqual(count, 4)
+        self.assertEqual(len(shown), 4)
         self.assertTrue(all(
             run_scan.is_strictly_qualified(r) for r in shown))
 
@@ -741,9 +743,6 @@ class IranTop10Tests(unittest.TestCase):
                                    speed=50)
         del domain_no_sni.config.params["sni"]
         cases.append(domain_no_sni)
-        vmess = make_plain("look-vmess", iran="home", speed=50)
-        vmess.config.protocol = "vmess"
-        cases.append(vmess)
         for r in cases:
             self.assertFalse(run_scan.is_plain_tcp_tls(r.config),
                              r.config.name)
@@ -907,3 +906,25 @@ class IranTop10Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QuantityFixTests(unittest.TestCase):
+    def test_vmess_tcp_tls_domain_sni_is_plain(self):
+        r = make_plain("vmess-plain", iran="home", speed=50)
+        r.config.protocol = "vmess"
+        self.assertTrue(run_scan.is_plain_tcp_tls(r.config))
+
+    def test_probe_batch_no_empty_loop(self):
+        # Regression: candidates already GP-tested must not be
+        # re-selected for check-host (dc runs only when GP has not
+        # answered), which caused 51,917 no-op probe batches.
+        pool = [make_plain(f"p-{i}", iran="unknown", speed=10)
+                for i in range(5)]
+        for r in pool:
+            r.gp_ok, r.gp_tested = 1, 3
+            r.speed_status = "ok"; r.speed_mbps = 10
+        batch = run_scan._select_probe_batch(
+            pool, set(), {(r.config.host.lower(), r.config.port)
+                          for r in pool},
+            dc_budget=20, gp_budget=0, limit=15)
+        self.assertEqual(batch, [])

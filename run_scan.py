@@ -53,7 +53,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-plain-cap2-countries-6"
+SCAN_VERSION = "2026-12-26-quantity-fix-7"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -66,23 +66,23 @@ TCP_DEADLINE_SECONDS = 3 * 60
 TUNNEL_WORKERS = 50
 STAGE1_TUNNEL_TIMEOUT = 8
 STAGE3_TUNNEL_TIMEOUT = 10
-STAGE1_CAP = 3000       # prioritised TCP survivors tunnel-tested
-STAGE1_DEADLINE_SECONDS = 9 * 60
+STAGE1_CAP = 4500       # prioritised TCP survivors tunnel-tested
+STAGE1_DEADLINE_SECONDS = 8 * 60
 FINALIST_CAP = 60       # legacy first-batch size / compatibility
-QUALIFICATION_POOL_CAP = 600  # plain-first, country-filling batches
-QUALIFICATION_BATCH_SIZE = 30  # speed-test batch size
-QUALIFICATION_TARGET = 10
-QUALIFICATION_PLAIN_TARGET = 8  # plain qualified before stopping
-QUALIFICATION_RESERVE_SECONDS = 5 * 60
+QUALIFICATION_POOL_CAP = 1500  # plain-first, country-filling batches
+QUALIFICATION_BATCH_SIZE = 60  # speed-test batch size
+QUALIFICATION_TARGET = 80  # qualified pool for top10+countries
+QUALIFICATION_PLAIN_TARGET = 40  # plain qualified before stopping
+QUALIFICATION_RESERVE_SECONDS = 9 * 60
 SOURCE_STAGE1_MIN = 40  # reserved tunnel slots per source, if alive
-SPEED_WORKERS = 10
-SPEED_TIMEOUT = 12
-SPEED_MAX_BYTES = 1024 * 1024
+SPEED_WORKERS = 20
+SPEED_TIMEOUT = 8
+SPEED_MAX_BYTES = 256 * 1024  # ranking signal, not a gate
 SPEED_RETRY_MAX_BYTES = 256 * 1024
-SPEED_RETRY_TIMEOUT = 8
+SPEED_RETRY_TIMEOUT = 6
 SPEED_RETRY_CAP = 60
 SPEED_DEADLINE_SECONDS = 180
-DEADLINE_SECONDS = 14 * 60
+DEADLINE_SECONDS = 20 * 60
 TOP_N = 10
 IRAN_TOP_N = 5          # Iran-source section shown first in Telegram
 # Stage-1 tunnel slots reserved for Iran sources (CNT-Cafe,
@@ -99,13 +99,13 @@ TELEGRAM_LIMIT = 4096
 # creations), so creations are serial and widely spaced, at most
 # 20 host:port checks per hourly run, stopping immediately on a
 # limit response. Globalping runs first.
-IRAN_CHECK_MAX = 20
+IRAN_CHECK_MAX = 40
 IRAN_CHECK_BATCH_SIZE = 10
 IRAN_CHECK_WORKERS = 1
 IRAN_CHECK_DEADLINE_SECONDS = 180
 IRAN_CHECK_POLL_TIMEOUT = 20    # per check, create + polling
 IRAN_CHECK_POLL_INTERVAL = 2
-IRAN_CHECK_CREATE_DELAY = 15    # seconds between check creations
+IRAN_CHECK_CREATE_DELAY = 6    # seconds between check creations
 IRAN_CHECK_MAX_NODES = 6
 IRAN_CHECK_FALLBACK_NODES = (
     "ir1.node.check-host.net", "ir3.node.check-host.net",
@@ -121,10 +121,10 @@ UDP_PROTOCOLS = ("hysteria2", "tuic", "wireguard")
 # Iran has only a small probe pool, so concurrency/creation rate
 # are deliberately low. NOTE: per-location limit and the global
 # limit are mutually exclusive in the API; sending both is a 400.
-GLOBALPING_MAX = 40
-GLOBALPING_BATCH_SIZE = 10
-GLOBALPING_PROBES = 5
-GLOBALPING_TLS_MAX = 10
+GLOBALPING_MAX = 70
+GLOBALPING_BATCH_SIZE = 15
+GLOBALPING_PROBES = 3  # 2/3 majority; more candidates per budget
+GLOBALPING_TLS_MAX = 15
 GLOBALPING_TLS_PROBES = 3
 TOP_MAX_NON_PLAIN = 2     # total non-plain-TCP/TLS in qualified list
 TOP_MAX_REALITY_TCP = 2
@@ -152,8 +152,8 @@ LATEST_BY_COUNTRY_JSON = "latest_by_country.json"
 # qualified plain-first configs each; never padded with weak ones.
 COUNTRY_CODES = ("US", "GB", "DE", "FR", "FI", "NL",
                  "CA", "SE", "CH", "TR")
-COUNTRY_TARGET_PER_COUNTRY = 3   # qualification coverage goal
-COUNTRY_TARGET_COUNTRIES = 6     # ...for at least this many
+COUNTRY_TARGET_PER_COUNTRY = 10   # qualification coverage goal
+COUNTRY_TARGET_COUNTRIES = 10     # ...for at least this many
 LATEST_TOP10_TXT = "latest_top10.txt"
 TOP10_CALLBACK_DATA = "top10"
 TOP10_BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر"
@@ -705,7 +705,7 @@ def _plain_tls_security_ok(cfg):
     security = config_security(cfg)
     if cfg.protocol == "trojan":
         return security in ("", "tls")  # Trojan is TLS by design
-    return cfg.protocol == "vless" and security == "tls"
+    return cfg.protocol in ("vless", "vmess") and security == "tls"
 
 
 def is_domain_tcp_tls(cfg):
@@ -941,6 +941,15 @@ def select_stage1(alive, cap=STAGE1_CAP,
             selected.append(res)
             chosen.add(id(res))
 
+    # Plain TCP/TLS shapes are scarce among working configs and are
+    # the only shapes proven on the user's ISP: tunnel-test every
+    # plain candidate first (up to 60% of cap) regardless of source.
+    plain_cap = max(1, int(cap * 0.6))
+    for res in ordered:
+        if len(selected) >= plain_cap:
+            break
+        if pattern_tier(res.config) < 2:
+            take(res)
     if groups:
         # Reserve at most half the cap for quotas; with 41 sources
         # and cap=3000 this is 36/source, close to per_source_min.
@@ -2222,11 +2231,13 @@ def is_strictly_qualified(res):
     Iran-probe evidence, and a successful measured speed test.
     UDP configs cannot qualify on TCP Iran probes, so they never
     outrank confirmed TCP configs in the strict list."""
+    # Speed is a ranking signal, not a hard gate: a working tunnel
+    # with strong Iran evidence qualifies even if the bounded
+    # download timed out (speed_status failed/unknown sinks in
+    # ranking via speed_mbps). Hard-gating on speed starved lists.
     return bool(
         getattr(res, "tunnel_ok", False)
-        and has_strong_iran_evidence(res)
-        and getattr(res, "speed_status", "") == "ok"
-        and getattr(res, "speed_mbps", -1) > 0)
+        and has_strong_iran_evidence(res))
 
 
 def select_strict_top(items, limit=TOP_N):
@@ -2307,9 +2318,7 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
 
     ordered = sorted(
         [r for r in pool
-         if getattr(r, "speed_status", "") == "ok"
-         and getattr(r, "speed_mbps", -1) > 0
-         and r.config.protocol not in UDP_PROTOCOLS
+         if r.config.protocol not in UDP_PROTOCOLS
          and not has_strong_iran_evidence(r)],
         key=lambda r: (pattern_tier(r.config), country_need(r),
                        -evidence_score(r),
@@ -2320,7 +2329,13 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
         key = host_port_key(res)
         if key in seen:
             continue
+        # check-host only runs for candidates Globalping has not
+        # answered (dc_batch filter below); requiring that here
+        # prevents the infinite empty-batch loop that burned the
+        # whole deadline after the first probe batch (51,917
+        # no-op batches, only 30 speed-tested of 600 pool).
         needs_dc = (dc_budget > 0 and key not in dc_tested
+                    and key not in gp_tested
                     and globalping_status(res) != "fail")
         needs_gp = gp_budget > 0 and key not in gp_tested
         if needs_dc or needs_gp:
@@ -2460,6 +2475,13 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                 and stats["qualified"] >= target
                 and country_coverage() >= COUNTRY_TARGET_COUNTRIES):
             return True
+        if stats["qualified"] >= target and \
+                stats["plain_qualified"] >= min(plain_target, 8):
+            # Enough qualified pool; country lists fill from it.
+            # (Loop otherwise runs to budget/deadline filling
+            # scarce countries, which is the desired behaviour
+            # while qualified < target.)
+            return country_coverage() >= 6
         if stats["qualified"] < target:
             return False
         for res in pool:
@@ -2537,7 +2559,6 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                         config_pattern_class(r.config)
                         == "plain_domain_sni")
                     if (key in seen_tls or key in tls_tested
-                            or getattr(r, "speed_status", "") != "ok"
                             or (getattr(r, "gp_ok", 0) or 0) < 2
                             or (has_strong_iran_evidence(r)
                                 and not confirm_plain)

@@ -646,9 +646,10 @@ export function subUrl(env, path) {
 }
 export function sanitizeConfigForSub(raw) {
   let cfg = String(raw || "").trim();
-  if (!cfg || /[\r\n]/.test(cfg) || cfg.length > 2048) return "";
+  if (!cfg || /[\u0000-\u001f\u007f]/.test(cfg) || cfg.length > 8192) return "";
   const scheme = cfg.split("://")[0].toLowerCase();
   if (!["vless","vmess","trojan","ss","hysteria2","hy2"].includes(scheme)) return "";
+  cfg = scheme + cfg.slice(cfg.indexOf("://"));
   // Encode fragment (name) so Persian/emoji/space names cannot break clients.
   const hash = cfg.indexOf("#");
   if (hash >= 0) {
@@ -659,19 +660,26 @@ export function sanitizeConfigForSub(raw) {
   if (/[^\x00-\x7F]| /.test(cfg)) return "";
   if (scheme === "vmess") {
     try {
-      const payload = cfg.slice(8).split("#")[0];
-      const j = JSON.parse(atob(payload.replace(/-/g,"+").replace(/_/g,"/")));
-      if (!j.add || !j.port) return "";
+      let payload = cfg.slice(8).split("#")[0]
+        .replace(/-/g,"+").replace(/_/g,"/");
+      payload += "=".repeat((4 - payload.length % 4) % 4);
+      const j = JSON.parse(atob(payload));
+      const port = Number(j.port);
+      if (!j.add || !j.id || !Number.isInteger(port)
+          || port < 1 || port > 65535) return "";
     } catch { return ""; }
-  } else if (scheme === "ss") {
-    if (!cfg.includes("@")) return "";
-    try { const u = new URL(cfg); if (!u.hostname || !u.port) return ""; } catch { return ""; }
   } else {
-    try { const u = new URL(cfg); if (!u.hostname || !u.port) return ""; } catch { return ""; }
+    if (scheme === "ss" && !cfg.includes("@")) return "";
+    try {
+      const u = new URL(cfg);
+      const port = Number(u.port);
+      if (!u.hostname || !u.username || !Number.isInteger(port)
+          || port < 1 || port > 65535) return "";
+    } catch { return ""; }
   }
   return cfg;
 }
-export function subscriptionLines(items, limit = 300) {
+export function subscriptionLines(items, limit = Infinity) {
   const seen = new Set(); const lines = [];
   for (const item of items || []) {
     const cfg = sanitizeConfigForSub(item?.config);
@@ -681,7 +689,7 @@ export function subscriptionLines(items, limit = 300) {
   }
   return lines;
 }
-export function subscriptionBody(items, limit = 300) {
+export function subscriptionBody(items, limit = Infinity) {
   const lines = subscriptionLines(items, limit);
   const bytes = new TextEncoder().encode(lines.join("\n"));
   let bin = "";
@@ -706,6 +714,23 @@ export function filterSubscriptionItems(items, { country = "", type = "" } = {})
     .sort((a, b) => (Number(isIranQualified(b[0])) - Number(isIranQualified(a[0]))) || a[1] - b[1])
     .map(([item]) => item);
 }
+export function subscriptionResponse(items, { title, plain = false,
+  cacheControl = "public, max-age=60" } = {}) {
+  const lines = subscriptionLines(items);
+  if (!lines.length) return null;
+  // Default is a standard base64 subscription for v2rayNG. Plain text is
+  // opt-in only. Both are inline: never force a .txt download.
+  const body = plain ? lines.join("\n") : subscriptionBody(items);
+  return new Response(body, { headers: {
+    "content-type": "text/plain; charset=utf-8",
+    "content-disposition": "inline",
+    "cache-control": cacheControl,
+    "profile-title": "base64:" + btoa(title),
+    "profile-update-interval": "24",
+    "subscription-userinfo": "upload=0; download=0; total=0; expire=0",
+    "x-config-count": String(lines.length),
+  } });
+}
 export async function handleSubscription(request, env, fetchImpl = fetch) {
   const url = new URL(request.url);
   // Tolerate a trailing slash copied with the personal sub link.
@@ -720,17 +745,19 @@ export async function handleSubscription(request, env, fetchImpl = fetch) {
     const cutoff = Date.now() - 14 * 24 * 3600 * 1000;
     const items = (stored?.top || []).filter((t) => t.config && (!t.ts || t.ts >= cutoff))
       .map((t) => ({ config: t.config }));
-    if (!items.length) {
+    const response = subscriptionResponse(items, {
+      title: "My-Passed-Configs",
+      plain: url.searchParams.get("format") === "plain",
+      cacheControl: "private, no-store",
+    });
+    if (!response) {
       return new Response("No configs in this subscription yet. Run the test in the bot again.", {
         status: 404,
         headers: { "content-type": "text/plain; charset=utf-8",
+          "content-disposition": "inline",
           "cache-control": "private, no-store", "x-config-count": "0" } });
     }
-    return new Response(subscriptionBody(items), { headers: {
-      "content-type": "text/plain; charset=utf-8",
-      "cache-control": "private, no-store",
-      "profile-title": "base64:" + btoa("My-Passed-Configs"),
-      "x-config-count": String(items.length) } });
+    return response;
   }
   let parts;
   try {
@@ -756,36 +783,19 @@ export async function handleSubscription(request, env, fetchImpl = fetch) {
   try {
     const payload = await fetchCatalog(env, fetchImpl);
     const all = catalogAllItems(payload, { country, type });
+    // Unlimited: return every valid, deduplicated catalog config.
     const items = filterSubscriptionItems(all, { country, type })
-      .filter((item) => !aliveOnly || isIranQualified(item))
-      .slice(0, Math.min(5000, Math.max(10,
-        parseInt(url.searchParams.get("limit") || "300", 10) || 300)));
-    const plain = url.searchParams.get("format") === "plain";
-    if (!items.length) {
-      return new Response("No configs in this subscription yet. Try again after the next scan.", {
+      .filter((item) => !aliveOnly || isIranQualified(item));
+    const response = subscriptionResponse(items, {
+      title, plain: url.searchParams.get("format") === "plain" });
+    if (!response) {
+      return new Response("No valid configs in this subscription yet. Try again after the next scan.", {
         status: 404,
         headers: { "content-type": "text/plain; charset=utf-8",
+          "content-disposition": "inline",
           "cache-control": "no-store", "x-config-count": "0" } });
     }
-    const lines = subscriptionLines(items, items.length);
-    if (!lines.length) {
-      return new Response("No valid configs in this subscription yet.", {
-        status: 404, headers: { "content-type": "text/plain; charset=utf-8",
-          "cache-control": "no-store", "x-config-count": "0" } });
-    }
-    return new Response(plain
-      ? lines.join("\n")
-      : subscriptionBody(items, items.length), {
-      headers: {
-        "content-type": "text/plain; charset=utf-8",
-        "cache-control": "public, max-age=60",
-        "profile-title": "base64:" + btoa(title),
-        "profile-update-interval": "24",
-        "x-config-count": String(lines.length),
-        "subscription-userinfo": "upload=0; download=0; total=0; expire=0",
-        "content-disposition": `attachment; filename="${title}.txt"`,
-      },
-    });
+    return response;
   } catch {
     return new Response("", { status: 503,
       headers: { "content-type": "text/plain; charset=utf-8" } });

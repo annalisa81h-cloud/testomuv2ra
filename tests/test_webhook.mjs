@@ -39,6 +39,9 @@ import {
   typeKeyboard,
   formatTypeMessages,
   subscriptionBody,
+  subscriptionLines,
+  subscriptionResponse,
+  sanitizeConfigForSub,
   filterSubscriptionItems,
   handleSubscription,
   subUrl,
@@ -796,6 +799,27 @@ console.log("type filter tests passed");
   const resBad = await handleSubscription(
     new Request("https://x.workers.dev/sub/nope/x"), env, fetchMock);
   assert.equal(resBad.status, 404);
+  // Unlimited inline base64 by default; plain only when explicitly asked.
+  assert.equal(res.headers.get("content-disposition"), "inline");
+  assert.ok(res.headers.get("profile-title").startsWith("base64:"));
+  assert.ok(res.headers.get("profile-update-interval"));
+  assert.ok(res.headers.get("subscription-userinfo"));
+  const many = Array.from({ length: 1001 }, (_, i) => ({
+    config: `vless://u${i}@h${i}.example.com:443#کانفیگ ${i}` }));
+  many.push({ config: "vless://broken" }, many[0]);
+  assert.equal(subscriptionLines(many).length, 1001);
+  const manyRes = subscriptionResponse(many, { title: "All-Configs" });
+  assert.equal(manyRes.headers.get("content-disposition"), "inline");
+  assert.equal(manyRes.headers.get("x-config-count"), "1001");
+  assert.equal(Buffer.from(await manyRes.text(), "base64")
+    .toString("utf8").split("\n").length, 1001);
+  const manyPlain = subscriptionResponse(many,
+    { title: "All-Configs", plain: true });
+  assert.equal(manyPlain.headers.get("content-disposition"), "inline");
+  assert.ok((await manyPlain.text()).startsWith("vless://"));
+  assert.equal(sanitizeConfigForSub("vless://u@h.example.com:99999#x"), "");
+  assert.ok(sanitizeConfigForSub(
+    "vless://u@h.example.com:443#اسم فارسی").includes("%D8%A7"));
 }
 console.log("subscription tests passed");
 

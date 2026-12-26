@@ -632,12 +632,12 @@ class IranTop10Tests(unittest.TestCase):
                 json.dump({"generated_at": "2026-12-26T11:30:00+00:00",
                            "scan_version": run_scan.SCAN_VERSION}, fh)
             self.assertTrue(run_scan.schedule_guard_skip(path, 50, now))
-            # Just-finished scan dedupes a queued duplicate even
-            # across a version bump; older old-version runs once.
+            # Version change always runs (fresh catalog for new
+            # behaviour), even right after a scan.
             with open(path, "w", encoding="utf-8") as fh:
                 json.dump({"generated_at": "2026-12-26T11:30:00+00:00",
                            "scan_version": "old"}, fh)
-            self.assertTrue(run_scan.schedule_guard_skip(path, 50, now))
+            self.assertFalse(run_scan.schedule_guard_skip(path, 50, now))
             with open(path, "w", encoding="utf-8") as fh:
                 json.dump({"generated_at": "2026-12-26T09:30:00+00:00",
                            "scan_version": "old"}, fh)

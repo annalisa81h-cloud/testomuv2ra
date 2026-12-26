@@ -506,6 +506,19 @@ export function filterSubscriptionItems(items, { country = "", type = "" } = {})
 }
 export async function handleSubscription(request, env, fetchImpl = fetch) {
   const url = new URL(request.url);
+  const mine = /^\/sub\/mine\/(.+)$/.exec(url.pathname);
+  if (mine) {
+    const userHash = await verifyPersonalSubToken(env, decodeURIComponent(mine[1]));
+    if (!userHash) return new Response("Not found", { status: 404 });
+    const stored = await getUserResults(env, userHash);
+    const items = (stored?.top || []).filter((t) => t.config)
+      .map((t) => ({ config: t.config }));
+    return new Response(subscriptionBody(items), { headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "private, no-store",
+      "profile-title": "My-Passed-Configs",
+      "x-config-count": String(items.length) } });
+  }
   const parts = url.pathname.split("/").filter(Boolean).slice(1)
     .map((x) => decodeURIComponent(x).toLowerCase());
   let country = "", type = "", title = "All-Configs";
@@ -939,25 +952,36 @@ export class ProxyStore {
           const ms = Math.max(0, Math.min(10000, Math.round(Number(r.ms) || 0)));
           const prev = bestById.get(id);
           if (!prev || ms < prev.ms) {
+            const cfg = String(r?.config || "");
             bestById.set(id, { id, ms,
-              pattern: FEEDBACK_PATTERNS.has(r?.pattern) ? r.pattern : "unknown" });
+              pattern: FEEDBACK_PATTERNS.has(r?.pattern) ? r.pattern : "unknown",
+              ...(cfg && cfg.length <= 2048
+                  && /^(vless|vmess|trojan|ss|hysteria2|hy2|tuic):\/\//.test(cfg)
+                ? { config: cfg,
+                    name: String(r?.name || "").slice(0, 60),
+                    country: String(r?.country || "").slice(0, 8),
+                    type: String(r?.type || "").slice(0, 24) } : {}) });
           }
         }
         const prev = await this.state.storage.get(`user:${userHash}`);
         for (const t of (prev?.top || [])) {
           const cur = bestById.get(t.id);
           if (!cur || t.ms < cur.ms) bestById.set(t.id, t);
+          else if (!cur.config && t.config) bestById.set(t.id, { ...t, ms: cur.ms });
         }
         const top = [...bestById.values()]
-          .sort((a, b) => a.ms - b.ms).slice(0, 100);
+          .sort((a, b) => a.ms - b.ms).slice(0, 200);
         await this.state.storage.put(`user:${userHash}`, {
           updated_at: new Date().toISOString(), asn, top,
-          tested: reports.length, ok_count: okCount,
+          tested: (prev?.tested || 0) + reports.length,
+          ok_count: top.length,
         });
         storedUser = true;
       }
+      const storedCount = storedUser
+        ? (await this.state.storage.get(`user:${userHash}`))?.top?.length || 0 : 0;
       return Response.json({ ok: true, recorded: reports.length,
-                             stored_user: storedUser });
+                             stored_user: storedUser, stored_count: storedCount });
     }
     if (request.method === "POST" && path.endsWith("/user-results")) {
       // Internal only: reachable solely through the DO stub from
@@ -1053,6 +1077,18 @@ export async function hashUserId(userId, salt = "") {
   const digest = await crypto.subtle.digest(
     "SHA-256", textEncoder.encode(`${salt}:${userId}`));
   return bytesToHex(digest);
+}
+
+export async function personalSubToken(env, userHash, exp) {
+  const sig = bytesToHex(await hmacSha256(
+    textEncoder.encode(env.TELEGRAM_WEBHOOK_SECRET || "dev"),
+    `mine:${userHash}:${exp}`));
+  return `${userHash}.${exp}.${sig}`;
+}
+export async function verifyPersonalSubToken(env, token) {
+  const m = /^([0-9a-f]{64})\.(\d{10})\.([0-9a-f]{64})$/.exec(String(token || ""));
+  if (!m || Number(m[2]) < Date.now() / 1000) return null;
+  return (await personalSubToken(env, m[1], m[2])) === token ? m[1] : null;
 }
 
 // Validate Telegram WebApp initData (HMAC with the "WebAppData"
@@ -1367,13 +1403,17 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
     return { ok: true, action: "mytop50_empty", count: 0 };
   }
   try {
-    const payload = await fetchAliveCatalog(env, fetchImpl);
+    const payload = await fetchAliveCatalog(env, fetchImpl).catch(() => ({ items: [] }));
     const byId = new Map((payload.items || []).map((i) => [itemId(i), i]));
     const entries = [...stored.top]
       .sort((a, b) => a.ms - b.ms)
-      .filter((t) => byId.has(t.id))
-      .slice(0, 50)
-      .map((t) => ({ item: byId.get(t.id), ms: t.ms }));
+      .map((t) => ({ item: byId.get(t.id) || (t.config ? {
+        id: t.id, config: t.config, alive: true,
+        display_name: t.name || "کانفیگ قبول‌شده تست تو",
+        country_code: t.country || "", type: t.type || "",
+        pattern: t.pattern || "unknown" } : null), ms: t.ms }))
+      .filter((e) => e.item)
+      .slice(0, 50);
     if (!entries.length) {
       await telegram(env, "sendMessage", {
         chat_id: chatId,
@@ -1383,6 +1423,9 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
       return { ok: true, action: "mytop50_stale", count: 0 };
     }
     const messages = formatMyTop50Messages(entries, payload.generated_at);
+    const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
+    const token = await personalSubToken(env, userHash, exp);
+    messages[0] += `\n🔗 لینک ساب فقط کانفیگ‌های قبول‌شده تست تو:\n<code>${escapeHtml(subUrl(env, `mine/${token}`))}</code>`;
     for (let i = 0; i < messages.length; i += 1) {
       const offset = (i - 1) * CONFIG_CHUNK_SIZE;
       await telegram(env, "sendMessage", {
@@ -1405,10 +1448,22 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
   }
 }
 
-async function sendSingle(env, chatId, id, fetchImpl) {
+async function sendSingle(env, chatId, id, fetchImpl, userId = null) {
   try {
-    const payload = await fetchAliveCatalog(env, fetchImpl);
-    const item = (payload.items || []).find((i) => itemId(i) === id);
+    let item = null;
+    if (userId != null) {
+      const stored = await getUserResults(env, await hashUserId(
+        userId, env.TELEGRAM_WEBHOOK_SECRET || ""));
+      const t = (stored?.top || []).find((x) => x.id === id && x.config);
+      if (t) item = { id: t.id, config: t.config, alive: true,
+        display_name: t.name || "کانفیگ قبول‌شده تست تو",
+        country_code: t.country || "", type: t.type || "",
+        pattern: t.pattern || "unknown" };
+    }
+    if (!item) {
+      const payload = await fetchAliveCatalog(env, fetchImpl);
+      item = (payload.items || []).find((i) => itemId(i) === id);
+    }
     if (!item) {
       await telegram(env, "sendMessage", {
         chat_id: chatId,
@@ -1597,7 +1652,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     await telegram(env, "answerCallbackQuery", {
       callback_query_id: callback.id, text: "دارم همون کانفیگ رو جدا می‌فرستم…",
     }, fetchImpl);
-    return sendSingle(env, chatId, singleId, fetchImpl);
+    return sendSingle(env, chatId, singleId, fetchImpl, userId);
   }
 
   if (message?.text?.trim() === COUNTRIES_BUTTON_TEXT ||
@@ -1791,6 +1846,48 @@ export function extractTestTargets(payload, limit = 500) {
   return targets;
 }
 
+const TYPE_RANK = { plain: 0, trojan: 1, vmess: 2, ws: 3, grpc: 4,
+  xhttp: 5, reality: 6, ss: 7, hysteria2: 8, other: 9 };
+let testTargetsCache = { key: "", targets: [] };
+export function extractCatalogTestTargets(payload) {
+  const key = String(payload?.generated_at || "") + ":" +
+    String(payload?.total || "");
+  if (testTargetsCache.key === key && testTargetsCache.targets.length) {
+    return testTargetsCache.targets;
+  }
+  const rows = [];
+  for (const [code, entry] of Object.entries(payload?.countries || {})) {
+    const items = catalogEntryItems(entry, code);
+    items.forEach((item, i) => rows.push({ item, code, i }));
+  }
+  rows.sort((a, b) =>
+    (Number(b.item.alive) - Number(a.item.alive)) ||
+    (Number(b.item.tcp_only) - Number(a.item.tcp_only)) ||
+    ((TYPE_RANK[a.item.type] ?? 9) - (TYPE_RANK[b.item.type] ?? 9)));
+  const targets = []; const seen = new Set();
+  for (const { item, code, i } of rows) {
+    const hpParsed = parseConfigHostPort(item);
+    if (!hpParsed) continue;
+    const id = itemId(item);
+    const hp = `${hpParsed.host}:${hpParsed.port}`;
+    if (seen.has(id) || seen.has(hp)) continue;
+    seen.add(id); seen.add(hp);
+    targets.push({ id, ref: `${code}.${i}`, host: hpParsed.host,
+      port: hpParsed.port, pattern: "unknown",
+      name: item.display_name || "کانفیگ", country: code,
+      type: item.type || "other", speed_mbps: null });
+  }
+  if (key !== ":") testTargetsCache = { key, targets };
+  return targets;
+}
+export function resolveCatalogRef(payload, ref, expectedId) {
+  const m = /^([A-Z?]{2})\.(\d+)$/.exec(String(ref || ""));
+  if (!m) return null;
+  const item = catalogEntryItems(payload?.countries?.[m[1]], m[1])[Number(m[2])];
+  if (!item || (expectedId && itemId(item) !== expectedId)) return null;
+  return item;
+}
+
 export function testPageHtml(apiBase = "") {
   return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -1883,12 +1980,12 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){
  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
 var FA='۰۱۲۳۴۵۶۷۸۹';function fa(n){return String(n).replace(/[0-9]/g,function(d){return FA[d];});}
 async function loadBatch(){
- batch=await (await fetch(API+'/api/test-batch')).json();
+ batch=await (await fetch(API+'/api/test-batch?offset=0&limit=300')).json();
  var ex=batch.exit||{};
  $('exit').innerHTML='خروجی اینترنت تو: <b>'+esc(ex.country||'?')+'</b>'+
   (ex.org||ex.asn?' — '+esc(ex.org||('ASN '+ex.asn)):'')+
   (ex.asn&&ex.org?' (ASN '+esc(ex.asn)+')':'');
- $('count').textContent=fa(batch.targets?batch.targets.length:0)+' کانفیگ برای تست آماده‌ست.';
+ $('count').textContent=fa(batch.total||0)+' کانفیگ یکتا از همه منابع برای تست آماده‌ست (دسته‌ای و سریع تست می‌شن).';
  if(ex.country&&ex.country!=='IR'){
   $('exit').innerHTML+='<br><span class="bad">⚠️ خروجی تو ایران نیست (VPN روشنه؟)؛ نتیجه ثبت نمی‌شه. VPN رو خاموش کن و صفحه رو دوباره باز کن.</span>';
   $('start').disabled=true;return false;}
@@ -1898,14 +1995,14 @@ async function loadBatch(){
 async function probe(t){
  var t0=performance.now();
  try{
-  var c=new AbortController();var to=setTimeout(function(){c.abort();},5000);
+  var c=new AbortController();var to=setTimeout(function(){c.abort();},2500);
   await fetch('https://'+t.host+':'+t.port+'/',{mode:'no-cors',cache:'no-store',signal:c.signal});
   clearTimeout(to);
-  return {id:t.id,pattern:t.pattern,outcome:'ok',ms:Math.round(performance.now()-t0),name:t.name,country:t.country,type:t.type};
+  return {id:t.id,ref:t.ref||'',pattern:t.pattern,outcome:'ok',ms:Math.round(performance.now()-t0),name:t.name,country:t.country,type:t.type};
  }catch(e){
   var ms=Math.round(performance.now()-t0);
-  if(ms<2200)return {id:t.id,pattern:t.pattern,outcome:'ok',ms:ms,name:t.name,country:t.country,type:t.type};
-  return {id:t.id,pattern:t.pattern,outcome:'timeout',ms:ms,name:t.name,country:t.country,type:t.type};
+  if(ms<1800)return {id:t.id,ref:t.ref||'',pattern:t.pattern,outcome:'ok',ms:ms,name:t.name,country:t.country,type:t.type};
+  return {id:t.id,ref:t.ref||'',pattern:t.pattern,outcome:'timeout',ms:ms,name:t.name,country:t.country,type:t.type};
  }
 }
 function renderResults(okList){
@@ -1924,34 +2021,47 @@ function renderResults(okList){
 }
 $('start').onclick=async function(){
  if(running)return;
- if(!batch){try{if(!(await loadBatch()))return;}catch(e){$('status').textContent='خطا در گرفتن لیست؛ دوباره امتحان کن.';return;}}
  running=true;$('start').disabled=true;$('start').textContent='در حال تست… ⏳';
  $('progressCard').hidden=false;$('resultsCard').hidden=false;$('stats').hidden=false;
- var targets=batch.targets||[];var reports=[];var okList=[];var done=0;var idx=0;
- $('total').textContent=fa(targets.length);$('status').textContent='در حال تست از اینترنت تو…';
- async function worker(){
-  while(idx<targets.length){
-   var t=targets[idx++];var r=await probe(t);reports.push(r);done++;
-   if(r.outcome==='ok'){okList.push(r);renderResults(okList);}
-   var pct=targets.length?Math.round(done*100/targets.length):100;
-   $('done').textContent=fa(done);$('okCount').textContent=fa(okList.length);
-   $('stDone').textContent=fa(done);$('stOk').textContent=fa(okList.length);
-   $('barFill').style.width=pct+'%';$('ringTxt').textContent=fa(pct)+'٪';
-   $('ringFg').style.strokeDashoffset=String(251.3*(1-pct/100));
-  }
- }
- var workers=[];for(var i=0;i<Math.min(8,targets.length);i++)workers.push(worker());
- await Promise.all(workers);
+ var okList=[];var done=0;var offset=0;var personal=false;var stored=0;
  var initData=(window.Telegram&&window.Telegram.WebApp)?window.Telegram.WebApp.initData:'';
- try{
-  var res=await (await fetch(API+'/api/test-report',{method:'POST',
+ if(!initData)$('status').innerHTML='<span class="bad">⚠️ این صفحه از داخل ربات باز نشده؛ نتیجه شخصی ذخیره نمی‌شه.</span>';
+ async function report(reports){
+  try{var res=await (await fetch(API+'/api/test-report',{method:'POST',
    headers:{'content-type':'application/json'},
    body:JSON.stringify({initData:initData,reports:reports.map(function(r){
-    return {id:r.id,pattern:r.pattern,outcome:r.outcome,ms:r.ms};})})})).json();
-  $('status').innerHTML=res.personal
-   ?'✅ تموم شد! حالا توی ربات دکمه «۵۰ تای برتر اینترنت من» رو بزن.'
+    return {id:r.id,ref:r.ref,pattern:r.pattern,outcome:r.outcome,ms:r.ms};})})})).json();
+   if(res.personal){personal=true;stored=res.stored_count||stored;}
+  }catch(e){}
+ }
+ try{
+  while(done<2000&&okList.length<100){
+   var b=await (await fetch(API+'/api/test-batch?offset='+offset+'&limit=300')).json();
+   var targets=b.targets||[];if(!targets.length)break;
+   $('total').textContent=fa(Math.min(b.total||targets.length,2000));
+   var reports=[];var idx=0;
+   async function worker(){
+    while(idx<targets.length){
+     var t=targets[idx++];var r=await probe(t);reports.push(r);done++;
+     if(r.outcome==='ok'){okList.push(r);renderResults(okList);}
+     var pct=Math.round(done*100/Math.min(b.total||done,2000));
+     $('done').textContent=fa(done);$('okCount').textContent=fa(okList.length);
+     $('stDone').textContent=fa(done);$('stOk').textContent=fa(okList.length);
+     $('barFill').style.width=Math.min(100,pct)+'%';$('ringTxt').textContent=fa(Math.min(100,pct))+'٪';
+     $('ringFg').style.strokeDashoffset=String(251.3*(1-Math.min(100,pct)/100));
+     if(reports.length>=100){var chunk=reports.splice(0,reports.length);report(chunk);}
+    }
+   }
+   var workers=[];for(var i=0;i<Math.min(16,targets.length);i++)workers.push(worker());
+   await Promise.all(workers);
+   if(reports.length)await report(reports);
+   $('status').textContent='تا اینجا '+fa(done)+' تست، '+fa(okList.length)+' قبول'+(personal?'، ذخیره‌شده: '+fa(stored):'')+'…';
+   if(b.next_offset==null)break;offset=b.next_offset;
+  }
+  $('status').innerHTML=personal
+   ?'✅ تموم شد! '+fa(stored)+' کانفیگ قبول‌شده ذخیره شد. حالا توی ربات دکمه «۵۰ تای برتر اینترنت من» رو بزن.'
    :'✅ تموم شد و آمار کلی ثبت شد. برای لیست شخصی، این صفحه رو از دکمه «تست از اینترنت من» داخل ربات باز کن.';
- }catch(e){$('status').textContent='تست تموم شد ولی ثبت نتیجه خطا داد؛ دوباره امتحان کن.';}
+ }catch(e){$('status').textContent='خطا در تست؛ نتیجه‌های تا اینجا ذخیره شدن، دوباره امتحان کن.';}
  $('start').textContent='تست دوباره 🔄';$('start').disabled=false;running=false;batch=null;
 };
 if(window.Telegram&&window.Telegram.WebApp){try{window.Telegram.WebApp.ready();window.Telegram.WebApp.expand();}catch(e){}}
@@ -1965,11 +2075,24 @@ export async function handleTestBatch(request, env, fetchImpl = fetch) {
   const exit = { country: request.cf?.country || "",
     asn: request.cf?.asn ? String(request.cf.asn) : "",
     org: request.cf?.asOrganization || "" };
+  const url = new URL(request.url);
+  const offset = Math.max(0, Number(url.searchParams.get("offset")) || 0);
+  const limit = Math.min(500, Math.max(1,
+    Number(url.searchParams.get("limit")) || 300));
   try {
-    const payload = await fetchAliveCatalog(env, fetchImpl);
-    return Response.json({ targets: extractTestTargets(payload, 300), exit },
-      { headers: CORS });
-  } catch { return Response.json({ targets: [], exit }, { headers: CORS }); }
+    const catalog = await fetchCatalog(env, fetchImpl);
+    let all = extractCatalogTestTargets(catalog);
+    if (!all.length) {
+      const payload = await fetchAliveCatalog(env, fetchImpl);
+      all = extractTestTargets(payload, 2000);
+    }
+    const targets = all.slice(offset, offset + limit);
+    return Response.json({ targets, exit, total: all.length, offset,
+      next_offset: offset + targets.length < all.length
+        ? offset + targets.length : null,
+      generated_at: catalog.generated_at || null }, { headers: CORS });
+  } catch { return Response.json({ targets: [], exit, total: 0,
+    offset, next_offset: null }, { headers: CORS }); }
 }
 
 export async function handleTestReport(request, env) {
@@ -1977,15 +2100,30 @@ export async function handleTestReport(request, env) {
   try { body = await request.json(); } catch {
     return Response.json({ ok: false }, { status: 400, headers: CORS });
   }
-  const reports = (Array.isArray(body?.reports) ? body.reports : [])
+  let reports = (Array.isArray(body?.reports) ? body.reports : [])
     .slice(0, 500)
     .map((r) => ({
       id: /^[A-Za-z0-9_-]{1,64}$/.test(String(r?.id || "")) ? String(r.id) : "",
+      ref: /^[A-Z?]{2}\.\d+$/.test(String(r?.ref || "")) ? String(r.ref) : "",
       pattern: FEEDBACK_PATTERNS.has(r?.pattern) ? r.pattern : "unknown",
       outcome: ["ok", "fast_reject", "timeout"].includes(r?.outcome)
         ? r.outcome : "timeout",
       ms: Math.max(0, Math.min(10000, Math.round(Number(r?.ms) || 0))),
     }));
+  // Resolve passed configs server-side from the catalog ref; the
+  // browser never receives config links/credentials.
+  if (reports.some((r) => r.outcome === "ok" && r.ref)) {
+    try {
+      const catalog = await fetchCatalog(env);
+      reports = reports.map((r) => {
+        if (r.outcome !== "ok" || !r.ref) return r;
+        const item = resolveCatalogRef(catalog, r.ref, r.id);
+        return item ? { ...r, config: item.config,
+          name: item.display_name || "", country: item.country_code || "",
+          type: item.type || "" } : r;
+      });
+    } catch { /* ids still stored; catalog join fallback in bot */ }
+  }
   const asn = request.cf?.asn ? String(request.cf.asn) : "unknown";
   const country = request.cf?.country || "";
   if (country && country !== "IR") {
@@ -2009,7 +2147,8 @@ export async function handleTestReport(request, env) {
   });
   const data = await res.json().catch(() => ({}));
   return Response.json({ ok: res.ok, recorded: data.recorded ?? reports.length,
-                         personal: Boolean(userHash && data.stored_user) },
+                         personal: Boolean(userHash && data.stored_user),
+                         stored_count: data.stored_count || 0 },
                        { status: res.ok ? 200 : 502, headers: CORS });
 }
 

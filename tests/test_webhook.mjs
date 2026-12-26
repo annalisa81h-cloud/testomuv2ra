@@ -42,6 +42,10 @@ import {
   filterSubscriptionItems,
   handleSubscription,
   subUrl,
+  extractCatalogTestTargets,
+  resolveCatalogRef,
+  personalSubToken,
+  handleTestBatch,
 } from "../telegram_webhook/worker.js";
 import { createHmac } from "node:crypto";
 
@@ -645,8 +649,8 @@ console.log("test-target tests passed");
   assert.match(page, /VPN رو خاموش کن/);
   assert.match(page, /MTProto/);
   assert.match(page, /Telegram\.WebApp\.initData/);
-  assert.match(page, /Math\.min\(8/);
-  assert.match(page, /5000/); assert.match(page, /ms<2200/);
+  assert.match(page, /Math\.min\(16/);
+  assert.match(page, /2500/); assert.match(page, /ms<1800/); assert.match(page, /test-batch\?offset=/);
   assert.match(page, /barFill/);
 }
 console.log("top50/mytop50/initData tests passed");
@@ -750,3 +754,53 @@ console.log("subscription tests passed");
   assert.equal(catalogEntryItems(payload.countries.DE, "DE")[0].alive, false);
 }
 console.log("vmess/catalog tests passed");
+
+// --- personal test: full catalog targets, ref resolve, stored config, mine sub ---
+{
+  const catalog = { generated_at: "2026-12-26T01:00:00Z", total: 3,
+    countries: { DE: { code: "DE", name_fa: "آلمان", flag: "🇩🇪", count: 3,
+      alive_count: 1,
+      links: ["vless://u@dead.example.com:443#d",
+              "vless://u@alive.example.com:443#a",
+              "vless://u@alive.example.com:443#dup-host"].join("\n"),
+      flags: "020", types: "111" } } };
+  const targets = extractCatalogTestTargets(catalog);
+  assert.equal(targets.length, 2); // host:port deduped
+  assert.equal(targets[0].host, "alive.example.com"); // alive first
+  assert.ok(targets[0].ref.startsWith("DE."));
+  assert.ok(!JSON.stringify(targets).includes("vless://"));
+  const resolved = resolveCatalogRef(catalog, targets[0].ref, targets[0].id);
+  assert.match(resolved.config, /alive\.example\.com/);
+  assert.equal(resolveCatalogRef(catalog, targets[0].ref, "wrong"), null);
+  // batch pagination shape
+  const env2 = { GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t" };
+  const fetchMock = async () => new Response(JSON.stringify(catalog),
+    { status: 200, headers: { "content-type": "application/json" } });
+  const batchRes = await handleTestBatch(
+    new Request("https://x/api/test-batch?offset=0&limit=1"), env2, fetchMock);
+  const batchData = await batchRes.json();
+  assert.equal(batchData.total, 2);
+  assert.equal(batchData.targets.length, 1);
+  assert.equal(batchData.next_offset, 1);
+  // personal sub token round-trip via handleSubscription
+  const storage = new Map();
+  const store = new ProxyStore({ storage: {
+    get: async (k) => storage.get(k), put: async (k, v) => storage.set(k, v) } });
+  const userHash = await hashUserId(456, "wh-secret");
+  storage.set(`user:${userHash}`, { top: [
+    { id: "x1", ms: 50, config: "vless://u@mine.example.com:443#m" }] });
+  const env3 = { TELEGRAM_WEBHOOK_SECRET: "wh-secret",
+    PROXY_STORE: { idFromName: () => "id", get: () => ({
+      fetch: (url, options = {}) => store.fetch(new Request(url, options)) }) } };
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const token = await personalSubToken(env3, userHash, exp);
+  const mineRes = await handleSubscription(
+    new Request(`https://x/sub/mine/${token}`), env3);
+  assert.equal(mineRes.headers.get("x-config-count"), "1");
+  assert.ok(Buffer.from(await mineRes.text(), "base64").toString()
+    .includes("mine.example.com"));
+  const badRes = await handleSubscription(
+    new Request("https://x/sub/mine/bad"), env3);
+  assert.equal(badRes.status, 404);
+}
+console.log("personal-test catalog/sub tests passed");

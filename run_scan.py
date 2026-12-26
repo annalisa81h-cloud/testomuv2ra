@@ -55,7 +55,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-all-catalog-20"
+SCAN_VERSION = "2026-12-26-personal-test-21"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -4522,10 +4522,8 @@ def schedule_guard_skip(latest_path, guard_minutes, now=None):
         return False
     now = now or datetime.datetime.now(datetime.timezone.utc)
     age = (now - generated).total_seconds()
-    # A scan that just finished (any version) dedupes a queued
-    # duplicate run starting right behind it.
-    if 0 <= age < 45 * 60:
-        return True
+    # A version change always runs (new behaviour must build a
+    # fresh catalog immediately, not wait out the daily guard).
     if payload.get("scan_version") != SCAN_VERSION:
         return False
     # Daily alive catalog: scheduled hourly attempts are deduped
@@ -4554,7 +4552,11 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true",
                     help="run even if the daily guard would skip")
     args = ap.parse_args(argv)
-    forced = args.force or os.environ.get("SCAN_FORCE") == "1"
+    forced = (args.force or os.environ.get("SCAN_FORCE") == "1"
+              # Manual Run workflow always runs, even without the
+              # force checkbox; only scheduled runs are daily.
+              or os.environ.get("GITHUB_EVENT_NAME")
+              == "workflow_dispatch")
     if not forced and schedule_guard_skip(
             os.path.join(BASE, LATEST_TOP10_JSON),
             args.guard_minutes):

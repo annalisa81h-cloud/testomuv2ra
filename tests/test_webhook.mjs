@@ -334,6 +334,38 @@ console.log("proxy webhook tests passed");
   assert.equal(sched.count, 10);
   assert.equal(sched.stored, true);
   assert.equal(storedPayload.items.length, 10);
+
+  // A thinner fresh refresh must not overwrite the fuller recent
+  // stored list (2026-12-26: 2 proxies replaced a stored 10).
+  async function thinFetch(url, options = {}) {
+    const u = String(url);
+    if (u.startsWith("https://t.me/s/")) {
+      const channel = u.split("/").pop();
+      const html = channel === "lazzzyturtle"
+        ? [1, 2].map((n) =>
+            `<a href="https://t.me/proxy?server=thin${n}.example&port=443&secret=${"55".repeat(16)}">p</a>`
+          ).join("")
+        : "";
+      return { ok: true, status: 200, text: async () => html, json: async () => ({}) };
+    }
+    if (u.includes("api.globalping.io") && options.method === "POST") {
+      return { ok: true, status: 201, json: async () => ({ id: "m3", probesCount: 3 }) };
+    }
+    if (u.includes("api.globalping.io")) {
+      return { ok: true, status: 200, json: async () => ({
+        status: "finished",
+        results: [0, 1, 2].map(() => ({ result: {
+          status: "finished", stats: { rcv: 2 }, timings: [{ rtt: 60 }],
+        } })),
+      }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
+  const thin = await handleScheduled(storeEnv, thinFetch);
+  assert.equal(thin.kept_previous, true);
+  assert.equal(thin.count, 10);
+  assert.equal(thin.fresh_count, 2);
+  assert.equal(storedPayload.items.length, 10);
 }
 console.log("precomputed proxy tests passed");
 

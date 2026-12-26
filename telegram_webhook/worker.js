@@ -45,7 +45,7 @@ const PROXY_CHANNELS = ["lazzzyturtle", "iMTProto", "proxy_teIegram", "iRoProxy"
 // gets 3x candidate slots and a ranking bonus; other channels stay
 // represented (best of each reserved in the stored list).
 const PROXY_CHANNEL_WEIGHTS = { lazzzyturtle: 3 };
-const PROXY_CANDIDATE_LIMIT = 36;
+const PROXY_CANDIDATE_LIMIT = 60;
 const PROXY_PROBES = 5;  // Iran eyeball probes per proxy, majority req.
 // Proxies are precomputed by the Worker's cron trigger every 6
 // hours and stored in a Durable Object, so the button answers
@@ -755,13 +755,13 @@ export function proxyScore(p) {
 }
 
 export async function testProxiesFromIran(candidates, fetchImpl = fetch) {
-  const deadline = Date.now() + 90000;
+  const deadline = Date.now() + 150000;
   let rateLimited = false;
   const tested = [];
   const passCount = () => tested.filter((p) => proxyMajority(p.tcp)).length;
   async function probeBatch(batch, tls = false, eyeball = true) {
     await Promise.all(batch.map(async (proxy, j) => {
-      await sleep(j * 300);
+      await sleep(j * 150);
       try {
         const result = await globalpingMeasurement(
           fetchImpl, globalpingBody(proxy, tls, eyeball), deadline);
@@ -778,9 +778,9 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch) {
   // Round 1: 5 Iran eyeball probes, majority required. Weighted
   // candidate order means lazzzyturtle is tested first/deepest;
   // stop once enough pass to spare probe budget for retests.
-  for (let i = 0; i < candidates.length && !rateLimited; i += 5) {
+  for (let i = 0; i < candidates.length && !rateLimited; i += 10) {
     if (passCount() >= 14) break;
-    const batch = candidates.slice(i, i + 5)
+    const batch = candidates.slice(i, i + 10)
       .map((proxy) => ({ ...proxy, tcp: null, tcp2: null }));
     tested.push(...batch);
     await probeBatch(batch);
@@ -788,9 +788,9 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch) {
   // Probe-unavailable (tcp null) is not "filtered": retry once with
   // any Iran probe, still 5 probes + majority.
   if (!rateLimited && passCount() < 10) {
-    const unknown = tested.filter((p) => !p.tcp).slice(0, 10);
-    for (let i = 0; i < unknown.length && !rateLimited; i += 5) {
-      await probeBatch(unknown.slice(i, i + 5), false, false);
+    const unknown = tested.filter((p) => !p.tcp).slice(0, 20);
+    for (let i = 0; i < unknown.length && !rateLimited; i += 10) {
+      await probeBatch(unknown.slice(i, i + 10), false, false);
     }
   }
   let passing = tested.filter((p) => proxyMajority(p.tcp));
@@ -801,14 +801,14 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch) {
   // only majority-again proxies are stored (rate-limit/unavailable
   // retest keeps round-1 result, marked by missing tcp2).
   const retest = passing.slice(0, 14);
-  for (let i = 0; i < retest.length && !rateLimited; i += 5) {
-    await probeBatch(retest.slice(i, i + 5));
+  for (let i = 0; i < retest.length && !rateLimited; i += 10) {
+    await probeBatch(retest.slice(i, i + 10));
   }
   passing = passing.filter((p) => !p.tcp2 || proxyMajority(p.tcp2));
   // Fake-TLS (ee) proxies: TLS/SNI handshake evidence, top 6.
   const tlsTargets = passing.filter((p) => p.sni).slice(0, 6);
-  for (let i = 0; i < tlsTargets.length && !rateLimited; i += 5) {
-    await probeBatch(tlsTargets.slice(i, i + 5), true);
+  for (let i = 0; i < tlsTargets.length && !rateLimited; i += 10) {
+    await probeBatch(tlsTargets.slice(i, i + 10), true);
   }
   for (const p of passing) p.score = proxyScore(p);
   passing.sort((a, b) => b.score - a.score
@@ -1002,10 +1002,19 @@ export class ProxyStore {
     if (path.endsWith("/status")) {
       const payload = await this.state.storage.get("latest");
       const feedback = (await this.state.storage.get("feedback")) || {};
+      const channels = {};
+      for (const item of payload?.items || []) {
+        channels[item.channel] = (channels[item.channel] || 0) + 1;
+      }
       return Response.json({
         ok: true,
         proxy_count: payload?.items?.length || 0,
         proxy_generated_at: payload?.generated_at || null,
+        proxy_channels: channels,
+        proxy_tested: payload?.tested ?? null,
+        proxy_passing: payload?.passing ?? null,
+        proxy_unavailable: payload?.unavailable ?? null,
+        proxy_rate_limited: payload?.rateLimited ?? null,
         feedback,
         browser_agg: (await this.state.storage.get("browser_agg")) || {},
       });
@@ -1169,6 +1178,11 @@ export function publicStatus(storeStatus) {
     ok: true,
     proxy_count: storeStatus?.proxy_count || 0,
     proxy_generated_at: storeStatus?.proxy_generated_at || null,
+    proxy_channels: storeStatus?.proxy_channels || {},
+    proxy_tested: storeStatus?.proxy_tested ?? null,
+    proxy_passing: storeStatus?.proxy_passing ?? null,
+    proxy_unavailable: storeStatus?.proxy_unavailable ?? null,
+    proxy_rate_limited: storeStatus?.proxy_rate_limited ?? null,
     feedback: storeStatus?.feedback || {},
     browser_by_pattern: browserByPattern,
   };
@@ -1209,7 +1223,17 @@ export function formatStatusMessage(top10, storeStatus, now = Date.now()) {
 
 export async function handleScheduled(env, fetchImpl = fetch) {
   const payload = await refreshProxies(fetchImpl);
-  // Keep the previous list if this run found nothing confirmed.
+  // Never replace a fuller recent list with a thinner one: on
+  // 2026-12-26 a 2-proxy refresh overwrote the stored 10-proxy
+  // list. A previous list younger than 12h with more confirmed
+  // proxies stays until a refresh matches/beats it or it ages out.
+  const previous = await getStoredProxies(env).catch(() => null);
+  const prevAgeMs = Date.now() - Date.parse(previous?.generated_at || 0);
+  if (previous?.items?.length > payload.items.length
+      && prevAgeMs < 12 * 60 * 60 * 1000) {
+    return { ok: true, count: previous.items.length, stored: false,
+             kept_previous: true, fresh_count: payload.items.length };
+  }
   const stored = await storeProxies(env, payload);
   return { ok: true, count: payload.items.length, stored };
 }
@@ -1329,6 +1353,9 @@ export async function fetchCatalog(env, fetchImpl = fetch) {
   // which made every /sub/* empty. Synthesize a real catalog from
   // alive/speed/top10 pools so subs and test always have configs.
   const poolItems = [];
+  for (const [code, entry] of Object.entries(top10.countries || {})) {
+    poolItems.push(...catalogEntryItems(entry, code));
+  }
   for (const list of [top10.alive_pool, top10.qualified_pool,
                       top10.speed_pool, top10.items]) {
     if (Array.isArray(list)) poolItems.push(...list);

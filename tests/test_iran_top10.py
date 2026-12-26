@@ -910,6 +910,25 @@ class IranTop10Tests(unittest.TestCase):
         self.assertEqual(payload["country_counts"]["DE"], 1)
 
 
+class AliveTopPlainFirstTests(unittest.TestCase):
+    def test_plain_beats_deep_tested_ss_but_not_when_proven_bad(self):
+        ss_fast = make_result("ss-fast", speed=140, protocol="ss")
+        ss_fast.config.params = {"type": "tcp"}
+        ss_fast.youtube_ok = True
+        ss_fast.sustained_mbps = 140
+        ss_fast.usability_status = "ok"
+        plain = make_plain("plain-slow", speed=10)
+        bad_plain = make_plain("plain-bad", speed=1)
+        bad_plain.youtube_ok = False
+        bad_plain.sustained_mbps = 1
+        bad_plain.usability_status = "ok"
+        top, _hidden, mode, _n = run_scan.select_alive_top(
+            [ss_fast, bad_plain, plain], limit=3)
+        self.assertEqual(mode, "alive")
+        self.assertEqual([r.config.name for r in top],
+                         ["plain-slow", "ss-fast", "plain-bad"])
+
+
 class SpeedPoolTests(unittest.TestCase):
     def test_speed_pool_qualified_plain_telegram_first(self):
         plain_tg = make_plain("plain-tg", iran="home", speed=5,

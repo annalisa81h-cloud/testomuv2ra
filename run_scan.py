@@ -55,7 +55,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-personal-test-21"
+SCAN_VERSION = "2026-12-26-plain-first-22"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -3641,11 +3641,18 @@ def update_evidence_cache(state, results, now_ts=None):
 
 
 def select_alive_top(items, limit=TOP_N):
-    """Fastest alive configs, fresh first (no Iran probing)."""
+    """Fastest alive configs, fresh first (no Iran probing).
+
+    Plain TCP/TLS shapes rank ahead of non-plain shapes of any
+    quality band except proven-bad (band 3): they are the only
+    shapes proven on میلاد's ISP, while deep-tested SS otherwise
+    crowds the whole top 10 out on foreign speed alone (2026-12-26
+    scan: 8 SS + 1 VMess + only 1 plain)."""
     alive = [r for r in items if getattr(r, "tunnel_ok", False)]
     alive.sort(key=lambda r: (
         1 if getattr(r, "is_previous", False) else 0,
-        quality_band(r), pattern_tier(r.config),
+        1 if quality_band(r) >= 3 else 0,
+        pattern_tier(r.config), quality_band(r),
         0 if source_label(r).startswith("TG:") else 1,
         -effective_speed(r),
         r.latency_ms if r.latency_ms >= 0 else 1e9))
@@ -3809,8 +3816,9 @@ def _speed_pool_rank(res):
     """Speed-pool order: Iran-qualified first, plain TLS first,
     Telegram-channel configs next, then foreign speed strongly."""
     return (0 if is_strictly_qualified(res) else 1,
-            quality_band(res),
+            1 if quality_band(res) >= 3 else 0,
             pattern_tier(res.config),
+            quality_band(res),
             0 if source_label(res).startswith("TG:") else 1,
             -effective_speed(res),
             res.latency_ms if res.latency_ms >= 0 else 1e9,
@@ -4281,10 +4289,39 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     payload["catalog_total"] = by_country.get("total", 0)
     payload["catalog_alive_total"] = by_country.get("alive_total", 0)
     payload["type_counts"] = by_country.get("type_counts", {})
-    payload["countries"] = {
-        code: {k: entry.get(k) for k in
-               ("code", "name_fa", "flag", "count", "alive_count")}
-        for code, entry in (by_country.get("countries") or {}).items()}
+    # Embed a capped, type-diverse slice of catalog links per
+    # country: latest_by_country.json is not committed by the
+    # deployed workflow (404 live), so without this every
+    # subscription endpoint was empty. Full catalog still rides
+    # in latest_by_country.json when the workflow commits it.
+    embedded = {}
+    for code, entry in (by_country.get("countries") or {}).items():
+        links = [x for x in str(entry.get("links") or "").split("\n") if x]
+        flags = str(entry.get("flags") or "")
+        types = str(entry.get("types") or "")
+        by_type = {}
+        for i, link in enumerate(links):
+            by_type.setdefault(types[i] if i < len(types) else "9",
+                               []).append(i)
+        picked = []
+        while len(picked) < min(100, len(links)):
+            progressed = False
+            for idxs in by_type.values():
+                if idxs and len(picked) < 100:
+                    picked.append(idxs.pop(0)); progressed = True
+            if not progressed:
+                break
+        embedded[code] = {
+            **{k: entry.get(k) for k in
+               ("code", "name_fa", "flag", "count", "alive_count")},
+            "links": "\n".join(links[i] for i in picked),
+            "flags": "".join(flags[i] if i < len(flags) else "0"
+                             for i in picked),
+            "types": "".join(types[i] if i < len(types) else "9"
+                             for i in picked),
+            "embedded_count": len(picked),
+        }
+    payload["countries"] = embedded
     json_text = json.dumps(payload, ensure_ascii=False, indent=2) + chr(10)
     by_country_text = json.dumps(
         by_country, ensure_ascii=False, separators=(",", ":")) + chr(10)

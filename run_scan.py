@@ -5138,10 +5138,9 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
                 fh.write(text)
             os.replace(tmp, target)
         try:
-            payload["github_subs"] = write_github_sub_files(
-                payload, directory)
+            write_github_sub_files(payload, directory)
         except Exception:
-            payload["github_subs"] = {}
+            pass
     return payload
 
 

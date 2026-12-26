@@ -53,7 +53,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-probe-fix-1"
+SCAN_VERSION = "2026-12-26-strong-iran-2"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -114,14 +114,18 @@ IRAN_CHECK_FALLBACK_NODES = (
 UDP_PROTOCOLS = ("hysteria2", "tuic", "wireguard")
 # Iran eyeball/home-network probes via Globalping (no auth needed;
 # 250 tests/hour/IP unauthenticated, one test = one probe). Budget:
-# at most 60 candidates x 2 probes = 120 tests in an hourly run,
+# at most 30 candidates x 5 probes = 150 TCP tests, plus at
+# most 15 candidates x 3 TLS tests = 45, in an hourly run,
 # in batches of 10 and stopping once 10 qualify or on HTTP 429.
 # Iran has only a small probe pool, so concurrency/creation rate
 # are deliberately low. NOTE: per-location limit and the global
 # limit are mutually exclusive in the API; sending both is a 400.
-GLOBALPING_MAX = 60
+GLOBALPING_MAX = 30
 GLOBALPING_BATCH_SIZE = 10
-GLOBALPING_PROBES = 2
+GLOBALPING_PROBES = 5
+GLOBALPING_TLS_MAX = 15
+GLOBALPING_TLS_PROBES = 3
+TOP_MAX_REALITY_TCP = 4
 GLOBALPING_WORKERS = 3
 GLOBALPING_DEADLINE_SECONDS = 120
 GLOBALPING_POLL_TIMEOUT = 35    # per measurement, create + polling
@@ -668,53 +672,56 @@ def is_cloudflare_fronted(cfg):
 
 
 def iran_reachability_score(cfg):
-    """Transport score: higher = likelier to connect from Iran.
+    """Transport score: higher = likelier to pass Iran ISP DPI.
 
-    Reality >>> Trojan/TLS:443 > Hysteria2 >> plain WS/SS.
-    Cloudflare-fronted WS and plain Shadowsocks on random high
-    ports sink far below everything else."""
+    Field result 2026-12-26: a top-10 dominated by VLESS Reality
+    TCP (8/10) gave zero working configs on the user's ISP even
+    though Iran TCP probes connected. Reality TCP is therefore no
+    longer treated as best; TLS transports that look like ordinary
+    HTTPS to a domain (WS/gRPC/HTTPUpgrade/XHTTP, Trojan) rank
+    ahead, SS is a diverse middle option, Reality TCP remains
+    eligible but capped in the final list."""
     transport = config_transport(cfg)
     security = config_security(cfg)
+    tls_like = security in ("tls", "reality") or cfg.protocol == "trojan"
     score = 0
-    if security == "reality":
+    if transport in ("ws", "httpupgrade", "xhttp", "grpc") and tls_like:
         score += 70
     elif cfg.protocol == "trojan":
-        score += 45  # TLS by design
+        score += 55
     elif security == "tls":
-        score += 40
+        score += 50
+    elif security == "reality":
+        score += 20
     elif cfg.protocol == "hysteria2":
-        score += 30  # UDP/QUIC often passes where TCP is throttled
-    elif cfg.protocol in ("vless", "vmess"):
-        score -= 35  # no TLS/Reality wrapper at all
-    if transport == "tcp":
-        if security in ("reality", "tls") or cfg.protocol == "trojan":
-            score += 10
-    elif transport == "grpc":
-        score += 15
-    elif transport == "ws":
-        score -= 15
-    elif transport == "httpupgrade":
-        score -= 20
-    elif transport in ("xhttp", "kcp", "quic"):
-        score -= 35
-    if cfg.port == 443:
         score += 25
-    elif cfg.port in (8443, 2053, 2083, 2087, 2096):
+    elif cfg.protocol in ("vless", "vmess"):
+        score -= 35
+    if transport == "grpc":
+        score += 10
+    elif transport in ("ws", "httpupgrade"):
         score += 5
+    if cfg.port == 443:
+        score += 20
+    elif cfg.port in (8443, 2053, 2083, 2087, 2096):
+        score += 10
     elif cfg.port == 80:
-        score -= 20
+        score -= 15
     else:
-        score -= 20
+        score -= 10
     if cfg.protocol == "ss":
-        # Plain Shadowsocks: easy to fingerprint, and on a random
-        # high port it is exactly what failed Van from Iran.
-        score -= 30
+        score += 15
         if cfg.port > 10000:
-            score -= 20
+            score -= 15
     if is_cloudflare_fronted(cfg):
-        score -= 90
+        score -= 20
+    # A real domain SNI/Host looks more like normal HTTPS than a
+    # bare IP with no presented name.
+    presented = _domain_of(_cfg_param(cfg, "sni")) or _domain_of(
+        _cfg_param(cfg, "host"))
+    if tls_like and presented and not _is_ip(presented):
+        score += 10
     return score
-
 
 def candidate_score(res):
     """Final ordering score for a usable result: Iran source +
@@ -1513,6 +1520,191 @@ def globalping_tcp(host, port, opener=None, deadline=None,
                 "in-progress", "in_progress", ""):
             return {"ok": 0, "tested": 0, "error": "indefinite"}
 
+def _globalping_tls_body(host, port, sni, probes, eyeball=True):
+    location = {"country": "IR", "limit": probes}
+    if eyeball:
+        location["tags"] = ["eyeball-network"]
+    request = {"method": "HEAD", "path": "/"}
+    if sni and not _is_ip(sni):
+        request["host"] = sni
+    # Only host/port/SNI leave the runner: never config path,
+    # UUID, password or other credentials.
+    return {"type": "http", "target": host,
+            "locations": [location], "timeout": 10,
+            "inProgressUpdates": True,
+            "measurementOptions": {"protocol": "HTTPS",
+                                   "port": port,
+                                   "request": request}}
+
+
+def _globalping_tls_probe_state(entry):
+    if not isinstance(entry, dict):
+        return None
+    result = entry.get("result")
+    if not isinstance(result, dict):
+        return None
+    status = str(result.get("status") or "").lower()
+    if status in ("in-progress", "in_progress", "pending", ""):
+        return None
+    timings = result.get("timings")
+    if isinstance(timings, dict) and timings.get("tls") is not None:
+        return True
+    if result.get("tls"):
+        return True
+    if isinstance(result.get("statusCode"), int):
+        return True
+    if status == "finished":
+        return False
+    return None
+
+
+def parse_globalping_tls_result(data):
+    if not isinstance(data, dict):
+        return None
+    results = data.get("results")
+    if not isinstance(results, list) or not results:
+        return None
+    states = [_globalping_tls_probe_state(e) for e in results]
+    status = str(data.get("status") or "").lower()
+    if status in ("in-progress", "in_progress") and any(
+            x is None for x in states):
+        return None
+    tested = sum(1 for x in states if x is not None)
+    if not tested:
+        return None
+    return {"ok": sum(1 for x in states if x is True),
+            "tested": tested}
+
+
+def tls_applicable(cfg):
+    return (cfg.protocol not in UDP_PROTOCOLS
+            and (config_security(cfg) in ("tls", "reality")
+                 or cfg.protocol == "trojan"))
+
+
+def config_sni(cfg):
+    return (_domain_of(_cfg_param(cfg, "sni"))
+            or _domain_of(_cfg_param(cfg, "host"))
+            or _domain_of(cfg.host))
+
+
+def globalping_tls(host, port, sni, opener=None, deadline=None,
+                   clock=None, sleep_fn=None,
+                   probes=GLOBALPING_TLS_PROBES,
+                   poll_timeout=GLOBALPING_POLL_TIMEOUT,
+                   poll_interval=GLOBALPING_POLL_INTERVAL,
+                   limiter=None):
+    """HTTPS/TLS handshake from Iranian eyeball probes."""
+    opener = opener or urllib.request.urlopen
+    clock = clock or time.time
+    sleep_fn = sleep_fn or time.sleep
+    poll_deadline = clock() + poll_timeout
+    if deadline is not None:
+        poll_deadline = min(poll_deadline, deadline)
+    created = None
+    for eyeball in (True, False):
+        if limiter is not None and not limiter.wait(poll_deadline):
+            return {"ok": 0, "tested": 0, "error": "deadline"}
+        try:
+            created = _globalping_request(
+                "POST", "/v1/measurements",
+                _globalping_tls_body(host, port, sni, probes, eyeball),
+                opener, min(15, max(1, poll_deadline - clock())))
+        except GlobalpingRateLimited:
+            raise
+        except urllib.error.HTTPError as exc:
+            if eyeball and exc.code == 422:
+                continue
+            return {"ok": 0, "tested": 0, "error": "http_%d" % exc.code}
+        except Exception as exc:
+            return {"ok": 0, "tested": 0, "error": type(exc).__name__}
+        if isinstance(created, dict) and created.get("id") and created.get("probesCount") != 0:
+            break
+        created = None
+        if not eyeball:
+            return {"ok": 0, "tested": 0, "error": "no_probes"}
+    if not isinstance(created, dict) or not created.get("id"):
+        return {"ok": 0, "tested": 0, "error": "no_probes"}
+    mid = str(created["id"])
+    while True:
+        remaining = poll_deadline - clock()
+        if remaining <= 0:
+            return {"ok": 0, "tested": 0, "error": "timeout"}
+        sleep_fn(min(poll_interval, remaining))
+        try:
+            data = _globalping_request(
+                "GET", "/v1/measurements/" + urllib.parse.quote(mid),
+                None, opener, min(15, max(1, poll_deadline - clock())))
+        except GlobalpingRateLimited:
+            raise
+        except urllib.error.HTTPError as exc:
+            return {"ok": 0, "tested": 0,
+                    "error": "poll_http_%d" % exc.code}
+        except Exception as exc:
+            return {"ok": 0, "tested": 0, "error": type(exc).__name__}
+        outcome = parse_globalping_tls_result(data)
+        if outcome is not None:
+            return outcome
+        if isinstance(data, dict) and str(data.get("status") or "").lower() not in ("in-progress", "in_progress", ""):
+            return {"ok": 0, "tested": 0, "error": "indefinite"}
+
+
+def annotate_globalping_tls(usable, candidates, opener=None,
+                            log_fn=None, clock=None, sleep_fn=None,
+                            deadline_seconds=GLOBALPING_DEADLINE_SECONDS):
+    log_fn = log_fn or log
+    clock = clock or time.time
+    sleep_fn = sleep_fn or time.sleep
+    stats = {"checked": 0, "reachable": 0, "unreachable": 0,
+             "unknown": 0, "rate_limited": False, "errors": {}}
+    candidates = [r for r in candidates if tls_applicable(r.config)]
+    if not candidates:
+        return stats
+    deadline = clock() + deadline_seconds
+    limiter = _CreateLimiter(GLOBALPING_CREATE_DELAY, clock, sleep_fn)
+    outcomes = {}
+    # Serial-ish (2 workers): small Iran probe pool, polite creation.
+    def run_one(res):
+        return res, globalping_tls(
+            res.config.host, res.config.port, config_sni(res.config),
+            opener=opener, deadline=deadline, clock=clock,
+            sleep_fn=sleep_fn, limiter=limiter)
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        futures = {pool.submit(run_one, r): r for r in candidates}
+        for fut in as_completed(futures):
+            try:
+                res, outcome = fut.result()
+            except GlobalpingRateLimited:
+                stats["rate_limited"] = True
+                continue
+            except Exception:
+                continue
+            outcomes[host_port_key(res)] = outcome
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    for res in usable:
+        outcome = outcomes.get(host_port_key(res))
+        if outcome and outcome.get("tested"):
+            res.tls_ok = outcome["ok"]
+            res.tls_tested = outcome["tested"]
+    for res in candidates:
+        outcome = outcomes.get(host_port_key(res))
+        if outcome and outcome.get("tested"):
+            stats["checked"] += 1
+            stats["reachable" if outcome["ok"] else "unreachable"] += 1
+        else:
+            stats["unknown"] += 1
+            err = (outcome or {}).get("error", "no_outcome")
+            stats["errors"][err] = stats["errors"].get(err, 0) + 1
+    log_fn("Globalping Iran TLS: %d tested, %d handshake-ok, "
+           "%d failed, %d unknown errors=%s%s"
+           % (stats["checked"], stats["reachable"],
+              stats["unreachable"], stats["unknown"], stats["errors"],
+              " (429)" if stats["rate_limited"] else ""))
+    return stats
+
+
 def globalping_status(res):
     """'ok' reachable from Iranian home networks, 'fail' from none
     that answered, else 'unknown' (untested/UDP/no probes)."""
@@ -1693,6 +1885,11 @@ def is_top_penalised(res):
             or globalping_status(res) == "fail"
             or getattr(res, "speed_status", "unknown") == "failed")
 
+def is_reality_tcp(res):
+    return (config_security(res.config) == "reality"
+            and config_transport(res.config) == "tcp")
+
+
 def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
     """Diversified top list from usable results.
 
@@ -1703,6 +1900,7 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
     ordered = sort_usable(items)
     seen_ips = set()
     per_asn = {}
+    reality_tcp = 0
     good, penalised, overflow_good, overflow_penalised = [], [], [], []
     for res in ordered:
         if res.exit_ip:
@@ -1714,7 +1912,15 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
             (overflow_penalised if is_top_penalised(res)
              else overflow_good).append(res)
             continue
+        # Cap Reality-TCP share of the shown list; excess goes to
+        # overflow and only fills when no alternatives exist.
+        if is_reality_tcp(res) and reality_tcp >= TOP_MAX_REALITY_TCP:
+            (overflow_penalised if is_top_penalised(res)
+             else overflow_good).append(res)
+            continue
         per_asn[key] = per_asn.get(key, 0) + 1
+        if is_reality_tcp(res):
+            reality_tcp += 1
         if is_top_penalised(res):
             penalised.append(res)
         else:
@@ -1737,11 +1943,37 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
 def has_positive_iran_evidence(res):
     if (getattr(res, "gp_ok", 0) or 0) > 0:
         return True
-    # Datacenter evidence only counts when home probes did not
-    # definitively fail: filtering often applies to consumer
-    # connections while datacenter nodes still connect.
     return ((getattr(res, "iran_ok", 0) or 0) > 0
             and globalping_status(res) != "fail")
+
+
+def _strong_probe_evidence(ok, tested):
+    """Majority evidence: 3/5, 3/4, 4/5, or unanimous >=2.
+    A single success (1/2, 1/5) proved meaningless on the user's
+    ISP, so it never qualifies a config by itself."""
+    ok = int(ok or 0); tested = int(tested or 0)
+    return bool(tested >= 2 and ok * 2 > tested
+                and (ok >= 3 or ok == tested))
+
+
+def has_strong_iran_evidence(res):
+    if _strong_probe_evidence(getattr(res, "gp_ok", 0),
+                              getattr(res, "gp_tested", 0)):
+        return True
+    # TLS/SNI handshake corroboration: at least 2 eyeball TCP
+    # successes plus majority TLS handshake success from Iran.
+    tls_ok = int(getattr(res, "tls_ok", 0) or 0)
+    tls_tested = int(getattr(res, "tls_tested", 0) or 0)
+    if ((getattr(res, "gp_ok", 0) or 0) >= 2
+            and tls_tested >= 2 and tls_ok >= 2
+            and tls_ok * 2 > tls_tested):
+        return True
+    # Datacenter-only path only when eyeball probes gave no answer
+    # at all (not when they answered weakly/negatively).
+    if not (getattr(res, "gp_tested", 0) or 0):
+        return _strong_probe_evidence(getattr(res, "iran_ok", 0),
+                                      getattr(res, "iran_tested", 0))
+    return False
 
 
 def is_strictly_qualified(res):
@@ -1751,7 +1983,7 @@ def is_strictly_qualified(res):
     outrank confirmed TCP configs in the strict list."""
     return bool(
         getattr(res, "tunnel_ok", False)
-        and has_positive_iran_evidence(res)
+        and has_strong_iran_evidence(res)
         and getattr(res, "speed_status", "") == "ok"
         and getattr(res, "speed_mbps", -1) > 0)
 
@@ -1803,8 +2035,8 @@ def _apply_iran_evidence(pool, cache):
     for res in pool:
         values = cache.get(host_port_key(res))
         if values:
-            (res.iran_ok, res.iran_tested,
-             res.gp_ok, res.gp_tested) = values
+            (res.iran_ok, res.iran_tested, res.gp_ok, res.gp_tested,
+             res.tls_ok, res.tls_tested) = values
 
 
 def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
@@ -1817,7 +2049,7 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
          if getattr(r, "speed_status", "") == "ok"
          and getattr(r, "speed_mbps", -1) > 0
          and r.config.protocol not in UDP_PROTOCOLS
-         and not has_positive_iran_evidence(r)],
+         and not has_strong_iran_evidence(r)],
         key=lambda r: (-(r.speed_mbps or 0), -candidate_score(r),
                        r.latency_ms if r.latency_ms >= 0 else 1e9))
     for res in ordered:
@@ -1834,6 +2066,7 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
 
 
 def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
+                       tls_fn=None, tls_max=GLOBALPING_TLS_MAX,
                        target=QUALIFICATION_TARGET,
                        pool_cap=QUALIFICATION_POOL_CAP,
                        batch_size=QUALIFICATION_BATCH_SIZE,
@@ -1859,14 +2092,19 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         res.iran_tested = getattr(res, "iran_tested", 0) or 0
         res.gp_ok = getattr(res, "gp_ok", 0) or 0
         res.gp_tested = getattr(res, "gp_tested", 0) or 0
+        res.tls_ok = getattr(res, "tls_ok", 0) or 0
+        res.tls_tested = getattr(res, "tls_tested", 0) or 0
         if not getattr(res, "speed_status", ""):
             res.speed_status = "unknown"
     cache = {}
-    dc_tested, gp_tested = set(), set()
+    dc_tested, gp_tested, tls_tested = set(), set(), set()
     for res in pool:
-        if res.iran_tested or res.gp_tested:
+        if res.iran_tested or res.gp_tested or res.tls_tested:
             cache[host_port_key(res)] = (
-                res.iran_ok, res.iran_tested, res.gp_ok, res.gp_tested)
+                res.iran_ok, res.iran_tested, res.gp_ok, res.gp_tested,
+                res.tls_ok, res.tls_tested)
+            if res.tls_tested:
+                tls_tested.add(host_port_key(res))
             if res.iran_tested:
                 dc_tested.add(host_port_key(res))
             if res.gp_tested:
@@ -1884,9 +2122,11 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         "gp_checked": 0, "gp_reachable": 0,
         "gp_unreachable": 0, "gp_unknown": 0,
         "gp_rate_limited": False, "gp_errors": {},
+        "tls_checked": 0, "tls_reachable": 0, "tls_unreachable": 0,
+        "tls_unknown": 0, "tls_rate_limited": False, "tls_errors": {},
         "exclusion_reasons": {},
     }
-    dc_spent = gp_spent = retries = speed_index = 0
+    dc_spent = gp_spent = tls_spent = retries = speed_index = 0
 
     def time_left():
         return deadline is None or clock() < deadline
@@ -1917,7 +2157,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                 gp_batch = [
                     r for r in batch
                     if host_port_key(r) not in gp_tested
-                    and not has_positive_iran_evidence(r)][:gp_budget]
+                    and not has_strong_iran_evidence(r)][:gp_budget]
                 if gp_batch and time_left():
                     result = globalping_fn(gp_batch) or {}
                     gp_spent += len(gp_batch)
@@ -1932,9 +2172,57 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                         stats["gp_rate_limited"]
                         or result.get("rate_limited"))
                     for res in gp_batch:
-                        old = cache.get(host_port_key(res), (0, 0, 0, 0))
+                        old = cache.get(host_port_key(res),
+                                        (0, 0, 0, 0, 0, 0))
                         cache[host_port_key(res)] = (
-                            old[0], old[1], res.gp_ok, res.gp_tested)
+                            old[0], old[1], res.gp_ok, res.gp_tested,
+                            old[4], old[5])
+                    refresh_qualified()
+            if stats["qualified"] >= target or not time_left():
+                break
+            # TLS/SNI handshake corroboration for candidates with
+            # some eyeball TCP success but not yet strong evidence.
+            tls_budget = 0 if (tls_fn is None
+                               or stats["tls_rate_limited"]) else max(
+                0, tls_max - tls_spent)
+            if tls_budget:
+                tls_batch = []
+                seen_tls = set()
+                for r in sorted(
+                        pool, key=lambda r: (-(r.speed_mbps or 0),
+                                             -candidate_score(r))):
+                    key = host_port_key(r)
+                    if (key in seen_tls or key in tls_tested
+                            or getattr(r, "speed_status", "") != "ok"
+                            or (getattr(r, "gp_ok", 0) or 0) < 2
+                            or has_strong_iran_evidence(r)
+                            or not tls_applicable(r.config)):
+                        continue
+                    seen_tls.add(key)
+                    tls_batch.append(r)
+                    if len(tls_batch) >= min(tls_budget, 10):
+                        break
+                if tls_batch and time_left():
+                    result = tls_fn(tls_batch) or {}
+                    tls_spent += len(tls_batch)
+                    tls_tested.update(host_port_key(r) for r in tls_batch)
+                    for key in ("checked", "reachable", "unreachable",
+                                "unknown"):
+                        stats["tls_" + key] += int(result.get(key, 0))
+                    for err, n in (result.get("errors") or {}).items():
+                        stats["tls_errors"][err] = (
+                            stats["tls_errors"].get(err, 0) + int(n))
+                    stats["tls_rate_limited"] = bool(
+                        stats["tls_rate_limited"]
+                        or result.get("rate_limited"))
+                    if result.get("rate_limited"):
+                        stats["gp_rate_limited"] = True
+                    for res in tls_batch:
+                        old = cache.get(host_port_key(res),
+                                        (0, 0, 0, 0, 0, 0))
+                        cache[host_port_key(res)] = (
+                            old[0], old[1], old[2], old[3],
+                            res.tls_ok, res.tls_tested)
                     refresh_qualified()
             if stats["qualified"] >= target or not time_left():
                 break
@@ -1944,8 +2232,9 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                 dc_batch = [
                     r for r in batch
                     if host_port_key(r) not in dc_tested
-                    and not has_positive_iran_evidence(r)
-                    and globalping_status(r) != "fail"][:dc_budget]
+                    and not has_strong_iran_evidence(r)
+                    and not (getattr(r, "gp_tested", 0) or 0)]
+                dc_batch = dc_batch[:dc_budget]
                 if dc_batch and time_left():
                     result = iran_fn(dc_batch) or {}
                     dc_spent += len(dc_batch)
@@ -1959,9 +2248,10 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                         stats["iran_rate_limited"]
                         or result.get("rate_limited"))
                     for res in dc_batch:
-                        old = cache.get(host_port_key(res), (0, 0, 0, 0))
+                        old = cache.get(host_port_key(res), (0, 0, 0, 0, 0, 0))
                         cache[host_port_key(res)] = (
-                            res.iran_ok, res.iran_tested, old[2], old[3])
+                            res.iran_ok, res.iran_tested, old[2], old[3],
+                            old[4], old[5])
                     refresh_qualified()
             log_fn(
                 "Qualification probe batch %d: qualified=%d/%d "
@@ -2363,6 +2653,10 @@ def build_latest_top10_payload(top10, generated_at=None, funnel=None,
             "iran_datacenter_ok": int(getattr(res, "iran_ok", 0) or 0),
             "iran_datacenter_tested": int(
                 getattr(res, "iran_tested", 0) or 0),
+            "iran_tls_ok": int(getattr(res, "tls_ok", 0) or 0),
+            "iran_tls_tested": int(getattr(res, "tls_tested", 0) or 0),
+            "transport": config_transport(res.config),
+            "security": config_security(res.config),
             "latency_ms": (round(float(res.latency_ms), 1)
                            if res.latency_ms >= 0 else None),
             "speed_mbps": (round(float(res.speed_mbps), 3)
@@ -2386,7 +2680,7 @@ def build_latest_top10_payload(top10, generated_at=None, funnel=None,
         "version": 2,
         "generated_at": generated_at,
         "scan_version": SCAN_VERSION,
-        "criteria": "iran_positive_and_speed_ok_then_speed",
+        "criteria": "iran_strong_majority_or_tls_and_speed_ok",
         "selection_mode": selection_mode,
         "count": len(items),
         "items": items,
@@ -2785,10 +3079,19 @@ def main(argv=None):
                 GLOBALPING_DEADLINE_SECONDS, remaining),
             max_checks=len(batch), candidates=batch, reset=False)
 
+    def tls_batch(batch):
+        remaining = deadline - time.time()
+        if remaining <= 5:
+            return {"checked": 0, "reachable": 0, "unreachable": 0,
+                    "unknown": len(batch), "rate_limited": False}
+        return annotate_globalping_tls(
+            usable, batch, deadline_seconds=min(
+                GLOBALPING_DEADLINE_SECONDS, remaining))
+
     try:
         finalists, qualification = qualify_candidates(
             usable, speed_batch, iran_batch, globalping_batch,
-            deadline=deadline)
+            tls_fn=tls_batch, deadline=deadline)
     finally:
         speed_tester.kill_all()
     funnel["finalists"] = len(finalists)
@@ -2812,6 +3115,9 @@ def main(argv=None):
     funnel["gp_unknown"] = qualification["gp_unknown"]
     funnel["gp_rate_limited"] = qualification["gp_rate_limited"]
     funnel["gp_errors"] = qualification.get("gp_errors", {})
+    for _k in ("tls_checked", "tls_reachable", "tls_unreachable",
+               "tls_unknown", "tls_rate_limited", "tls_errors"):
+        funnel[_k] = qualification.get(_k)
     funnel["exclusion_reasons"] = qualification["exclusion_reasons"]
     iran_stats = {
         "checked": funnel["iran_checked"],

@@ -317,3 +317,14 @@ python3 -m py_compile run_scan.py scanner_core.py
 - PAT گیت‌هاب Worker فقط خواندن Contents همان یک ریپو را داشته باشد.
 - اگر توکن ربات لو رفت، در BotFather با `/revoke` باطلش کن و مقدار جدید
   را در GitHub Secrets و Cloudflare Secrets عوض کن.
+
+
+## 2026-12-26 strong Iran evidence update
+
+Field test showed 0/10 configs worked on the user's ISP when most
+had only 1/2 Iran TCP probe successes and 8/10 were VLESS Reality
+TCP. Qualification now requires majority Iran eyeball evidence
+(e.g. 3/5) or >=2 eyeball TCP successes plus majority Iran TLS/SNI
+handshake success (Globalping HTTPS measurement, host/port/SNI
+only). Reality TCP is capped at 4 of the top 10 when alternatives
+exist; TLS WS/gRPC/HTTPUpgrade/XHTTP and Trojan rank ahead.

@@ -38,7 +38,7 @@ def make_result(name, *, iran="unknown", speed=-1, latency=100,
     res.iran_ok = res.iran_tested = 0
     res.gp_ok = res.gp_tested = 0
     if iran == "home":
-        res.gp_ok, res.gp_tested = 2, 3
+        res.gp_ok, res.gp_tested = 3, 5
     elif iran == "datacenter":
         res.iran_ok, res.iran_tested = 3, 5
     elif iran == "fail":
@@ -117,7 +117,7 @@ class IranTop10Tests(unittest.TestCase):
             funnel={"working": 15})
         self.assertEqual(payload["count"], 10)
         self.assertEqual(payload["criteria"],
-                         "iran_positive_and_speed_ok_then_speed")
+                         "iran_strong_majority_or_tls_and_speed_ok")
         first = payload["items"][0]
         self.assertEqual(first["rank"], 1)
         self.assertEqual(first["iran_status"], "iran_home_ok")
@@ -476,6 +476,57 @@ class IranTop10Tests(unittest.TestCase):
         self.assertEqual(len(gp_calls[0]), 1)
         self.assertTrue(run_scan.is_strictly_qualified(first))
         self.assertTrue(run_scan.is_strictly_qualified(second))
+
+    def test_weak_iran_evidence_does_not_qualify(self):
+        for ok, tested in [(1, 2), (1, 5), (2, 5), (2, 3)]:
+            r = make_result(f"weak-{ok}-{tested}", speed=20)
+            r.gp_ok, r.gp_tested = ok, tested
+            self.assertFalse(run_scan.is_strictly_qualified(r))
+        for ok, tested in [(3, 5), (4, 5), (2, 2), (3, 3)]:
+            r = make_result(f"strong-{ok}-{tested}", speed=20)
+            r.gp_ok, r.gp_tested = ok, tested
+            self.assertTrue(run_scan.is_strictly_qualified(r))
+
+    def test_tls_corroboration_qualifies(self):
+        r = make_result("tls-ok", speed=20)
+        r.gp_ok, r.gp_tested = 2, 5
+        r.tls_ok, r.tls_tested = 2, 3
+        self.assertTrue(run_scan.is_strictly_qualified(r))
+        body = run_scan._globalping_tls_body(
+            "203.0.113.9", 443, "www.example.com", 3)
+        self.assertEqual(body["type"], "http")
+        self.assertEqual(body["measurementOptions"]["protocol"], "HTTPS")
+        self.assertEqual(
+            body["measurementOptions"]["request"]["host"],
+            "www.example.com")
+        self.assertNotIn("limit", body)
+        parsed = run_scan.parse_globalping_tls_result({
+            "status": "finished", "results": [
+                {"result": {"status": "finished",
+                            "timings": {"tls": 120}}},
+                {"result": {"status": "finished", "statusCode": 404}},
+                {"result": {"status": "finished", "timings": {}}}]})
+        self.assertEqual(parsed, {"ok": 2, "tested": 3})
+
+    def test_reality_tcp_capped_in_top10(self):
+        reality = [make_result(f"reality-{i}", iran="home",
+                               speed=100 - i) for i in range(10)]
+        ws = []
+        for i in range(10):
+            r = make_result(f"ws-{i}", iran="home", speed=50 - i)
+            r.config.protocol = "vless"
+            r.config.params = {"security": "tls", "type": "ws",
+                               "sni": "cdn.example.com",
+                               "host": "cdn.example.com"}
+            ws.append(r)
+        for i, r in enumerate(reality + ws):
+            r.exit_ip = f"198.51.100.{i + 1}"
+            r.ip_asn = f"AS{65000 + i} Example"
+        shown, _ = run_scan.select_top(reality + ws, limit=10)
+        self.assertEqual(len(shown), 10)
+        self.assertLessEqual(
+            sum(1 for r in shown if run_scan.is_reality_tcp(r)),
+            run_scan.TOP_MAX_REALITY_TCP)
 
     def test_globalping_body_has_no_conflicting_global_limit(self):
         body = run_scan._globalping_body("example.com", 443, 2)

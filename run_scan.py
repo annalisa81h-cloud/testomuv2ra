@@ -4229,8 +4229,6 @@ def schedule_guard_skip(latest_path, guard_minutes, now=None):
     try:
         with open(latest_path, encoding="utf-8") as fh:
             payload = json.load(fh)
-        if payload.get("scan_version") != SCAN_VERSION:
-            return False
         generated = datetime.datetime.fromisoformat(
             str(payload.get("generated_at") or "").replace("Z", "+00:00"))
         if generated.tzinfo is None:
@@ -4240,6 +4238,12 @@ def schedule_guard_skip(latest_path, guard_minutes, now=None):
         return False
     now = now or datetime.datetime.now(datetime.timezone.utc)
     age = (now - generated).total_seconds()
+    # A scan that just finished (any version) dedupes a queued
+    # duplicate run starting right behind it.
+    if 0 <= age < 45 * 60:
+        return True
+    if payload.get("scan_version") != SCAN_VERSION:
+        return False
     # Daily alive catalog: scheduled hourly attempts are deduped
     # to one full scan per ~20h (manual force bypasses guard).
     return 0 <= age < max(guard_minutes, 20 * 60) * 60

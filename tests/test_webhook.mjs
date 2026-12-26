@@ -156,7 +156,10 @@ assert.ok(calls[0].url.includes("sendMessage"));
 {
   const body = JSON.parse(calls[0].options.body);
   assert.match(body.text, /دکمه‌های پایین صفحه/);
-  assert.deepEqual(body.reply_markup, replyKeyboard());
+  const kbTest = body.reply_markup.keyboard.flat()
+    .find((b) => b.text === "تست از اینترنت من");
+  assert.match(kbTest.web_app.url,
+    /\/test\?t=[0-9a-f]{64}\.\d+\.[0-9a-f]{64}$/);
 }
 
 // Pressing bottom button sends its exact text; worker returns stored list.
@@ -905,3 +908,78 @@ console.log("personal-test catalog/sub tests passed");
   assert.match(page2, /tgWebAppData/);
 }
 console.log("session-token/catalog-fallback tests passed");
+
+// Full user flow: /start bottom web_app token -> test-batch ->
+// report passed -> mytop50 button -> personal sub decodes.
+{
+  const storage = new Map();
+  const store = new ProxyStore({ storage: {
+    get: async (k) => storage.get(k), put: async (k, v) => storage.set(k, v) } });
+  const top10 = { generated_at: "g", items: [], speed_pool: [],
+    alive_pool: [
+      { id: "a1", alive: true, country_code: "DE", display_name: "DE 1",
+        protocol: "vless", transport: "tcp", security: "tls",
+        pattern: "plain_domain_sni",
+        config: "vless://u@de.example.com:443#d" },
+      { id: "a2", alive: true, country_code: "US", display_name: "US 1",
+        protocol: "vless", transport: "tcp", security: "reality",
+        pattern: "reality_tcp",
+        config: "vless://u@us.example.com:443#u" }] };
+  const sent = [];
+  const flowFetch = async (url, options = {}) => {
+    if (String(url).includes("api.github.com")) {
+      return String(url).includes("latest_by_country")
+        ? new Response("nf", { status: 404 })
+        : new Response(JSON.stringify(top10), { status: 200 });
+    }
+    sent.push({ url: String(url), options });
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const envF = { TELEGRAM_BOT_TOKEN: "bt", TELEGRAM_WEBHOOK_SECRET: "wh",
+    GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t",
+    PROXY_STORE: { idFromName: () => "id", get: () => ({
+      fetch: (url, options = {}) => store.fetch(new Request(url, options)) }) } };
+  const start = await handleUpdate({ message: {
+    text: "/start", chat: { id: 7 }, from: { id: 42 } } }, envF, flowFetch);
+  assert.equal(start.action, "start");
+  const kb = JSON.parse(sent[0].options.body).reply_markup;
+  const testBtn = kb.keyboard.flat().find((b) => b.text === "تست از اینترنت من");
+  assert.ok(testBtn.web_app?.url, "bottom test button must be web_app");
+  const token = new URL(testBtn.web_app.url).searchParams.get("t");
+  assert.ok(await verifyTestSessionToken(envF, token));
+  const batchRes = await handleTestBatch(
+    new Request("https://x/api/test-batch?offset=0&limit=300"), envF, flowFetch);
+  const batch = await batchRes.json();
+  assert.equal(batch.total, 2);
+  assert.ok(!JSON.stringify(batch).includes("vless://"));
+  const reportReq = new Request("https://x/api/test-report", { method: "POST",
+    body: JSON.stringify({ token, reports: batch.targets.map((t, i) => ({
+      id: t.id, ref: t.ref, pattern: t.pattern,
+      outcome: i === 0 ? "ok" : "timeout", ms: 268 })) }) });
+  reportReq.cf = { country: "IR", asn: 58224 };
+  const report = await (await handleTestReport(reportReq, envF, flowFetch)).json();
+  assert.equal(report.personal, true);
+  assert.equal(report.stored_count, 1);
+  assert.equal(report.passed.length, 1);
+  assert.match(report.passed[0].config, /^vless:\/\//);
+  assert.match(report.personal_sub_url, /\/sub\/mine\//);
+  sent.length = 0;
+  const mine = await handleUpdate({ message: {
+    text: "۵۰ تای برتر اینترنت من", chat: { id: 7 }, from: { id: 42 } } },
+    envF, flowFetch);
+  assert.equal(mine.action, "mytop50");
+  assert.equal(mine.count, 1);
+  const mineText = sent.map((c) => JSON.parse(c.options.body).text).join("\n");
+  assert.ok(mineText.includes("vless://u@de.example.com:443"));
+  assert.ok(mineText.includes("/sub/mine/"));
+  const subPath = new URL(report.personal_sub_url).pathname;
+  const subRes = await handleSubscription(
+    new Request("https://x" + subPath), envF, flowFetch);
+  const decoded = Buffer.from(await subRes.text(), "base64").toString();
+  assert.ok(decoded.includes("vless://u@de.example.com:443"));
+  const page = testPageHtml();
+  assert.match(page, /passedCard/);
+  assert.match(page, /کپی کانفیگ/);
+  assert.match(page, /personal_sub_url/);
+}
+console.log("full user-flow tests passed");

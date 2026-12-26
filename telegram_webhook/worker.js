@@ -64,17 +64,37 @@ export function inlineKeyboard() {
   };
 }
 
-export function replyKeyboard(env = {}) {
-  // Persistent keyboard at the bottom of the chat. Pressing it sends
-  // BUTTON_TEXT as a normal message.
+export function replyKeyboard(env = {}, testUrl = "") {
+  // Persistent keyboard at the bottom of the chat. The test button
+  // MUST be a web_app button carrying the per-user signed token:
+  // as plain text it only sends its label, the page then opens
+  // without identity and personal results are lost (field bug).
+  const testButton = testUrl
+    ? { text: TEST_BUTTON_TEXT, web_app: { url: testUrl } }
+    : { text: TEST_BUTTON_TEXT };
   return {
     keyboard: [[{ text: BUTTON_TEXT }, { text: PROXY_BUTTON_TEXT }],
                [{ text: TOP50_BUTTON_TEXT }, { text: MYTOP50_BUTTON_TEXT }],
                [{ text: COUNTRIES_BUTTON_TEXT }, { text: TYPES_BUTTON_TEXT }],
-               [{ text: TEST_BUTTON_TEXT }]],
+               [testButton]],
     resize_keyboard: true,
     is_persistent: true,
   };
+}
+
+export async function testPageUrlForUser(env, userId) {
+  const userHash = await hashUserId(
+    userId, env.TELEGRAM_WEBHOOK_SECRET || "");
+  const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
+  const token = await testSessionToken(env, userHash, exp);
+  const base = String(env.TEST_PAGE_URL || DEFAULT_TEST_PAGE_URL);
+  const sep = base.includes("?") ? "&" : "?";
+  return `${base}${sep}t=${token}`;
+}
+
+export async function replyKeyboardForUser(env, userId) {
+  if (userId == null) return replyKeyboard(env);
+  return replyKeyboard(env, await testPageUrlForUser(env, userId));
 }
 
 const FEEDBACK_PATTERNS = new Set([
@@ -1238,7 +1258,7 @@ export async function handleScheduled(env, fetchImpl = fetch) {
   return { ok: true, count: payload.items.length, stored };
 }
 
-async function sendProxyPayload(env, chatId, payload, fetchImpl) {
+async function sendProxyPayload(env, chatId, payload, fetchImpl, userId = null) {
   const messages = formatProxyMessages(payload);
   const items = payload.items || [];
   for (let i = 0; i < messages.length; i += 1) {
@@ -1250,13 +1270,13 @@ async function sendProxyPayload(env, chatId, payload, fetchImpl) {
       disable_web_page_preview: true,
       reply_markup: item
         ? feedbackKeyboard("proxy", item.channel)
-        : replyKeyboard(env),
+        : await replyKeyboardForUser(env, userId),
     }, fetchImpl);
   }
   return { ok: true, action: "proxy", count: items.length };
 }
 
-async function sendProxies(env, chatId, fetchImpl, ctx) {
+async function sendProxies(env, chatId, fetchImpl, ctx, userId = null) {
   try {
     const stored = await getStoredProxies(env);
     if (stored?.items?.length) {
@@ -1265,23 +1285,23 @@ async function sendProxies(env, chatId, fetchImpl, ctx) {
         // Serve instantly, refresh in the background for next time.
         ctx.waitUntil(handleScheduled(env, fetchImpl).catch(() => {}));
       }
-      return await sendProxyPayload(env, chatId, stored, fetchImpl);
+      return await sendProxyPayload(env, chatId, stored, fetchImpl, userId);
     }
     // Nothing stored yet (first ever press): test live once, store
     // the result, and every later press is instant.
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "در حال گرفتن آخرین پروکسی‌ها و تست از ایران…",
-      reply_markup: replyKeyboard(env),
+      reply_markup: await replyKeyboardForUser(env, userId),
     }, fetchImpl);
     const payload = await refreshProxies(fetchImpl);
     await storeProxies(env, payload).catch(() => false);
-    return await sendProxyPayload(env, chatId, payload, fetchImpl);
+    return await sendProxyPayload(env, chatId, payload, fetchImpl, userId);
   } catch (_error) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم پروکسی‌ها رو بگیرم یا تست کنم. چند دقیقه دیگه دوباره امتحان کن.",
-      reply_markup: replyKeyboard(env),
+      reply_markup: await replyKeyboardForUser(env, userId),
     }, fetchImpl);
     return { ok: false, action: "proxy_error" };
   }
@@ -1393,7 +1413,7 @@ async function fetchByCountry(env, fetchImpl = fetch) {
   return fetchCatalog(env, fetchImpl);
 }
 
-async function sendConfigMessages(env, chatId, messages, items, fetchImpl) {
+async function sendConfigMessages(env, chatId, messages, items, fetchImpl, userId = null) {
   for (let i = 0; i < messages.length; i += 1) {
     const item = items[i - 1];
     await telegram(env, "sendMessage", {
@@ -1401,24 +1421,24 @@ async function sendConfigMessages(env, chatId, messages, items, fetchImpl) {
       disable_web_page_preview: true,
       reply_markup: item
         ? feedbackKeyboard("config", item.pattern || "unknown")
-        : replyKeyboard(env),
+        : await replyKeyboardForUser(env, userId),
     }, fetchImpl);
   }
 }
 
-async function sendLatestTop10(env, chatId, fetchImpl) {
+async function sendLatestTop10(env, chatId, fetchImpl, userId = null) {
   try {
     const payload = await fetchLatestTop10(env, fetchImpl);
     const items = Array.isArray(payload.items)
       ? payload.items.slice(0, 10) : [];
     await sendConfigMessages(
-      env, chatId, formatTop10Messages(payload), items, fetchImpl);
+      env, chatId, formatTop10Messages(payload), items, fetchImpl, userId);
     return { ok: true, action: "top10", count: items.length };
   } catch (_error) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم آخرین لیست رو از گیت‌هاب بخونم. بعد از اسکن بعدی دوباره امتحان کن.",
-      reply_markup: replyKeyboard(env),
+      reply_markup: await replyKeyboardForUser(env, userId),
     }, fetchImpl);
     return { ok: false, action: "top10_error" };
   }
@@ -1439,7 +1459,7 @@ export async function fetchAliveCatalog(env, fetchImpl = fetch) {
            countries: top10.countries, country_counts: top10.country_counts };
 }
 
-async function sendTop50(env, chatId, fetchImpl) {
+async function sendTop50(env, chatId, fetchImpl, userId = null) {
   try {
     const payload = await fetchAliveCatalog(env, fetchImpl);
     const items = sortTop50Items(payload.items).slice(0, 50);
@@ -1451,7 +1471,7 @@ async function sendTop50(env, chatId, fetchImpl) {
       await telegram(env, "sendMessage", {
         chat_id: chatId, text: messages[i], parse_mode: "HTML",
         disable_web_page_preview: true,
-        ...(i === 0 ? { reply_markup: replyKeyboard(env) } : {}),
+        ...(i === 0 ? { reply_markup: await replyKeyboardForUser(env, userId) } : {}),
       }, fetchImpl);
     }
     return { ok: true, action: "top50", count: items.length,
@@ -1460,7 +1480,7 @@ async function sendTop50(env, chatId, fetchImpl) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم آخرین لیست رو از گیت‌هاب بخونم. بعد از اسکن بعدی دوباره امتحان کن.",
-      reply_markup: replyKeyboard(env),
+      reply_markup: await replyKeyboardForUser(env, userId),
     }, fetchImpl);
     return { ok: false, action: "top50_error" };
   }
@@ -1474,7 +1494,7 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "هنوز نتیجه تستی برای اینترنت تو ندارم. اول VPN رو خاموش کن و دکمه «تست از اینترنت من» رو بزن تا کانفیگ‌ها از اینترنت خودت تست بشن؛ بعد این دکمه ۵۰ تای برتر اینترنت تو رو می‌فرسته.",
-      reply_markup: replyKeyboard(env),
+      reply_markup: await replyKeyboardForUser(env, userId),
     }, fetchImpl);
     return { ok: true, action: "mytop50_empty", count: 0 };
   }
@@ -1494,7 +1514,7 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
       await telegram(env, "sendMessage", {
         chat_id: chatId,
         text: "کانفیگ‌های تست قبلی‌ت دیگه توی اسکن جدید نیستن. VPN رو خاموش کن و دوباره «تست از اینترنت من» رو بزن.",
-        reply_markup: replyKeyboard(env),
+        reply_markup: await replyKeyboardForUser(env, userId),
       }, fetchImpl);
       return { ok: true, action: "mytop50_stale", count: 0 };
     }
@@ -1508,7 +1528,7 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
         chat_id: chatId, text: messages[i], parse_mode: "HTML",
         disable_web_page_preview: true,
         reply_markup: i === 0
-          ? replyKeyboard(env)
+          ? await replyKeyboardForUser(env, userId)
           : myTop50ChunkKeyboard(
               entries.slice(offset, offset + CONFIG_CHUNK_SIZE), offset),
       }, fetchImpl);
@@ -1518,7 +1538,7 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم آخرین لیست رو از گیت‌هاب بخونم. بعد از اسکن بعدی دوباره امتحان کن.",
-      reply_markup: replyKeyboard(env),
+      reply_markup: await replyKeyboardForUser(env, userId),
     }, fetchImpl);
     return { ok: false, action: "mytop50_error" };
   }
@@ -1544,27 +1564,27 @@ async function sendSingle(env, chatId, id, fetchImpl, userId = null) {
       await telegram(env, "sendMessage", {
         chat_id: chatId,
         text: "این کانفیگ دیگه توی اسکن جدید نیست. دوباره «۵۰ تای برتر اینترنت من» رو بزن (اگه لازم شد تست رو تکرار کن).",
-        reply_markup: replyKeyboard(env),
+        reply_markup: await replyKeyboardForUser(env, userId),
       }, fetchImpl);
       return { ok: true, action: "single_missing", count: 0 };
     }
     await telegram(env, "sendMessage", {
       chat_id: chatId, text: formatConfigEntry(item, 0),
       parse_mode: "HTML", disable_web_page_preview: true,
-      reply_markup: replyKeyboard(env),
+      reply_markup: await replyKeyboardForUser(env, userId),
     }, fetchImpl);
     return { ok: true, action: "single", count: 1 };
   } catch (_error) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم این کانفیگ رو بگیرم. چند دقیقه دیگه دوباره امتحان کن.",
-      reply_markup: replyKeyboard(env),
+      reply_markup: await replyKeyboardForUser(env, userId),
     }, fetchImpl);
     return { ok: false, action: "single_error" };
   }
 }
 
-async function sendCountries(env, chatId, fetchImpl) {
+async function sendCountries(env, chatId, fetchImpl, userId = null) {
   try {
     const payload = await fetchByCountry(env, fetchImpl);
     await telegram(env, "sendMessage", {
@@ -1577,13 +1597,13 @@ async function sendCountries(env, chatId, fetchImpl) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "لیست کشورها هنوز ساخته نشده؛ بعد از اسکن ساعتی بعدی دوباره دکمه کشورها رو بزن.",
-      reply_markup: replyKeyboard(env),
+      reply_markup: await replyKeyboardForUser(env, userId),
     }, fetchImpl);
     return { ok: false, action: "countries_error" };
   }
 }
 
-async function sendCountry(env, chatId, code, fetchImpl, offset = 0) {
+async function sendCountry(env, chatId, code, fetchImpl, offset = 0, userId = null) {
   try {
     const payload = await fetchByCountry(env, fetchImpl);
     const all = catalogEntryItems(payload.countries?.[code], code);
@@ -1598,7 +1618,7 @@ async function sendCountry(env, chatId, code, fetchImpl, offset = 0) {
       await telegram(env, "sendMessage", {
         chat_id: chatId, text: messages[i], parse_mode: "HTML",
         disable_web_page_preview: true,
-        reply_markup: more || replyKeyboard(env),
+        reply_markup: more || await replyKeyboardForUser(env, userId),
       }, fetchImpl);
     }
     return { ok: true, action: "country", code, count: items.length,
@@ -1607,13 +1627,13 @@ async function sendCountry(env, chatId, code, fetchImpl, offset = 0) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم لیست این کشور رو بخونم. بعد از اسکن بعدی دوباره امتحان کن.",
-      reply_markup: replyKeyboard(env),
+      reply_markup: await replyKeyboardForUser(env, userId),
     }, fetchImpl);
     return { ok: false, action: "country_error", code };
   }
 }
 
-async function sendTypes(env, chatId, fetchImpl) {
+async function sendTypes(env, chatId, fetchImpl, userId = null) {
   try {
     const payload = await fetchCatalog(env, fetchImpl);
     const items = catalogAllItems(payload);
@@ -1626,13 +1646,13 @@ async function sendTypes(env, chatId, fetchImpl) {
   } catch (_error) {
     await telegram(env, "sendMessage", {
       chat_id: chatId, text: "کاتالوگ روزانه هنوز آماده نیست؛ بعداً دوباره امتحان کن.",
-      reply_markup: replyKeyboard(env),
+      reply_markup: await replyKeyboardForUser(env, userId),
     }, fetchImpl);
     return { ok: false, action: "types_error" };
   }
 }
 
-async function sendType(env, chatId, type, fetchImpl, offset = 0) {
+async function sendType(env, chatId, type, fetchImpl, offset = 0, userId = null) {
   try {
     const payload = await fetchCatalog(env, fetchImpl);
     const items = catalogAllItems(payload, { type });
@@ -1647,20 +1667,20 @@ async function sendType(env, chatId, type, fetchImpl, offset = 0) {
       await telegram(env, "sendMessage", {
         chat_id: chatId, text: messages[i], parse_mode: "HTML",
         disable_web_page_preview: true,
-        reply_markup: more || replyKeyboard(env),
+        reply_markup: more || await replyKeyboardForUser(env, userId),
       }, fetchImpl);
     }
     return { ok: true, action: "type", type, count: Math.min(50, Math.max(0, all.length - offset)), total: all.length, offset };
   } catch (_error) {
     await telegram(env, "sendMessage", {
       chat_id: chatId, text: "فعلاً نتونستم کاتالوگ رو بخونم. بعداً دوباره امتحان کن.",
-      reply_markup: replyKeyboard(env),
+      reply_markup: await replyKeyboardForUser(env, userId),
     }, fetchImpl);
     return { ok: false, action: "type_error", type };
   }
 }
 
-async function sendStatus(env, chatId, fetchImpl) {
+async function sendStatus(env, chatId, fetchImpl, userId = null) {
   let top10 = null;
   try { top10 = await fetchLatestTop10(env, fetchImpl); } catch { /* shown as unavailable */ }
   const storeStatus = await getStoreStatus(env);
@@ -1669,7 +1689,7 @@ async function sendStatus(env, chatId, fetchImpl) {
     text: formatStatusMessage(top10, storeStatus),
     parse_mode: "HTML",
     disable_web_page_preview: true,
-    reply_markup: replyKeyboard(env),
+    reply_markup: await replyKeyboardForUser(env, userId),
   }, fetchImpl);
   return { ok: true, action: "status" };
 }
@@ -1685,7 +1705,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "برای کانفیگ یا پروکسی، دکمه‌های پایین صفحه رو بزن:",
-      reply_markup: replyKeyboard(env),
+      reply_markup: await replyKeyboardForUser(env, userId),
     }, fetchImpl);
     return { ok: true, action: "start" };
   }
@@ -1695,7 +1715,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
-    return sendLatestTop10(env, chatId, fetchImpl);
+    return sendLatestTop10(env, chatId, fetchImpl, userId);
   }
 
   if (message?.text?.trim() === TOP50_BUTTON_TEXT ||
@@ -1703,7 +1723,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
-    return sendTop50(env, chatId, fetchImpl);
+    return sendTop50(env, chatId, fetchImpl, userId);
   }
 
   if (message?.text?.trim() === MYTOP50_BUTTON_TEXT ||
@@ -1736,18 +1756,13 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
-    const userHash = await hashUserId(
-      userId, env.TELEGRAM_WEBHOOK_SECRET || "");
-    const exp = Math.floor(Date.now() / 1000) + 7 * 24 * 3600;
-    const token = await testSessionToken(env, userHash, exp);
-    const base = String(env.TEST_PAGE_URL || DEFAULT_TEST_PAGE_URL);
-    const sep = base.includes("?") ? "&" : "?";
+    const testUrl = await testPageUrlForUser(env, userId);
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "VPN رو خاموش کن و دکمه زیر رو بزن تا تست از اینترنت خودت شروع بشه:",
       reply_markup: { inline_keyboard: [[
         { text: "📶 شروع تست از اینترنت من",
-          web_app: { url: `${base}${sep}t=${token}` } }]] },
+          web_app: { url: testUrl } }]] },
     }, fetchImpl);
     return { ok: true, action: "test_link" };
   }
@@ -1757,7 +1772,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
-    return sendCountries(env, chatId, fetchImpl);
+    return sendCountries(env, chatId, fetchImpl, userId);
   }
 
   if (message?.text?.trim() === TYPES_BUTTON_TEXT ||
@@ -1765,7 +1780,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
-    return sendTypes(env, chatId, fetchImpl);
+    return sendTypes(env, chatId, fetchImpl, userId);
   }
 
   const typeMatch = /^type:([a-z0-9]+):(\d+)$/.exec(callback?.data || "");
@@ -1782,14 +1797,14 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     await telegram(env, "answerCallbackQuery", {
       callback_query_id: callback.id, text: "دارم کانفیگ‌های این نوع رو می‌فرستم…",
     }, fetchImpl);
-    return sendType(env, chatId, typeMatch[1], fetchImpl, Number(typeMatch[2]));
+    return sendType(env, chatId, typeMatch[1], fetchImpl, Number(typeMatch[2]), userId);
   }
 
   if (/^\/status(?:@\w+)?(?:\s|$)/.test(message?.text || "")) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
-    return sendStatus(env, chatId, fetchImpl);
+    return sendStatus(env, chatId, fetchImpl, userId);
   }
 
   if (message?.text?.trim() === PROXY_BUTTON_TEXT ||
@@ -1797,7 +1812,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
-    return sendProxies(env, chatId, fetchImpl, ctx);
+    return sendProxies(env, chatId, fetchImpl, ctx, userId);
   }
 
   const feedback = parseFeedbackCallback(callback?.data);
@@ -1855,7 +1870,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
       callback_query_id: callback.id,
       text: "دارم آخرین کانفیگ‌ها رو می‌فرستم…",
     }, fetchImpl);
-    return sendLatestTop10(env, chatId, fetchImpl);
+    return sendLatestTop10(env, chatId, fetchImpl, userId);
   }
 
   return { ok: true, ignored: true };
@@ -2040,6 +2055,9 @@ background:rgba(255,255,255,.08);border:1px solid var(--line);color:var(--muted)
 .ping.mid{color:var(--warn)}.ping.slow{color:var(--bad)}
 b.num{font-variant-numeric:tabular-nums}
 .foot{font-size:13px;color:var(--muted)}
+.cfg{font-size:11px;direction:ltr;text-align:left;word-break:break-all;color:var(--muted);
+background:rgba(0,0,0,.25);border:1px solid var(--line);border-radius:10px;padding:8px;margin:6px 0}
+.copyBtn{width:auto;font-size:13px;padding:7px 16px;border-radius:10px;box-shadow:none;margin:2px 0 10px}
 </style></head><body><div class="wrap">
 <h1>📶 تست کانفیگ‌ها از اینترنت تو</h1>
 <p class="sub">بهترین کانفیگ‌ها روی اینترنت خودت، زنده و مرتب‌شده بر اساس پینگ</p>
@@ -2066,6 +2084,9 @@ b.num{font-variant-numeric:tabular-nums}
 <div class="bar"><i id="barFill"></i></div></div>
 <div class="card" id="resultsCard" hidden><b>🏆 بهترین‌ها روی اینترنت تو (کمترین پینگ)</b>
 <div id="results"></div></div>
+<div class="card" id="passedCard" hidden><b>✅ کانفیگ‌های قبول‌شده تست تو</b>
+<div id="personalSub" class="muted" style="word-break:break-all"></div>
+<div id="passedList"></div></div>
 <p class="foot">این صفحه از مرورگر خودت به سرورهای کانفیگ وصل می‌شه (سرورها آی‌پی تو رو می‌بینن).
 اگه از داخل ربات بازش کرده باشی، نتیجه با آیدی تلگرامت (به‌صورت هش‌شده) ذخیره می‌شه تا دکمه
 «۵۰ تای برتر اینترنت من» بهترین‌های خودت رو بفرسته؛ وگرنه فقط آمار کلی ثبت می‌شه.</p>
@@ -2128,16 +2149,34 @@ $('start').onclick=async function(){
  if(running)return;
  running=true;$('start').disabled=true;$('start').textContent='در حال تست… ⏳';
  $('progressCard').hidden=false;$('resultsCard').hidden=false;$('stats').hidden=false;
- var okList=[];var done=0;var offset=0;var personal=false;var stored=0;
+ var okList=[];var done=0;var offset=0;var personal=false;var stored=0;var passedById={};var personalSub='';
  var initData=getInitData();
  if(!initData&&!sessionToken)$('status').innerHTML='<span class="bad">⚠️ این صفحه از داخل ربات باز نشده؛ نتیجه شخصی ذخیره نمی‌شه.</span>';
  else $('status').textContent='در حال تست…';
- async function report(reports){
+ function renderPassed(){
+ var list=Object.values(passedById).sort(function(a,b){return a.ms-b.ms;});
+ if(!list.length)return;
+ $('passedCard').hidden=false;
+ $('personalSub').innerHTML=personalSub
+  ?'🔗 لینک ساب فقط قبول‌شده‌های تو:<br><span dir="ltr">'+esc(personalSub)+'</span> '
+   +'<button class="copyBtn" data-copy="'+esc(personalSub)+'">کپی ساب</button>':'';
+ $('passedList').innerHTML=list.map(function(x,i){
+  return '<div><b>'+fa(i+1)+'. '+esc(x.name||'کانفیگ')+'</b> <span class="ok">'+fa(x.ms)+'ms</span>'
+   +'<div class="cfg">'+esc(x.config)+'</div>'
+   +'<button class="copyBtn" data-copy="'+esc(x.config)+'">کپی کانفیگ</button></div>';}).join('');
+ document.querySelectorAll('[data-copy]').forEach(function(b){
+  b.onclick=function(){var v=b.getAttribute('data-copy');
+   if(navigator.clipboard)navigator.clipboard.writeText(v);
+   b.textContent='کپی شد ✅';};});
+}
+async function report(reports){
   try{var res=await (await fetch(API+'/api/test-report',{method:'POST',
    headers:{'content-type':'application/json'},
    body:JSON.stringify({initData:initData,token:sessionToken,reports:reports.map(function(r){
     return {id:r.id,ref:r.ref,pattern:r.pattern,outcome:r.outcome,ms:r.ms};})})})).json();
-   if(res.personal){personal=true;stored=res.stored_count||stored;}
+   if(res.personal){personal=true;stored=res.stored_count||stored;
+    if(res.personal_sub_url)personalSub=res.personal_sub_url;
+    (res.passed||[]).forEach(function(x){passedById[x.id]=x;});renderPassed();}
   }catch(e){}
  }
  try{
@@ -2165,7 +2204,7 @@ $('start').onclick=async function(){
    if(b.next_offset==null)break;offset=b.next_offset;
   }
   $('status').innerHTML=personal
-   ?'✅ تموم شد! '+fa(stored)+' کانفیگ قبول‌شده ذخیره شد. حالا توی ربات دکمه «۵۰ تای برتر اینترنت من» رو بزن.'
+   ?'✅ تموم شد! '+fa(stored)+' کانفیگ قبول‌شده ذخیره شد و پایین همین صفحه با دکمه کپی و لینک ساب اومده؛ توی ربات هم دکمه «۵۰ تای برتر اینترنت من» همونا رو می‌فرسته.'
    :'✅ تموم شد و آمار کلی ثبت شد. برای لیست شخصی، این صفحه رو از دکمه «تست از اینترنت من» داخل ربات باز کن.';
  }catch(e){$('status').innerHTML='<span class="bad">خطا در تست ('+esc(e&&e.message||e)+')؛ دوباره امتحان کن.</span>';}
  $('start').textContent='تست دوباره 🔄';$('start').disabled=false;running=false;batch=null;
@@ -2201,7 +2240,7 @@ export async function handleTestBatch(request, env, fetchImpl = fetch) {
     offset, next_offset: null }, { headers: CORS }); }
 }
 
-export async function handleTestReport(request, env) {
+export async function handleTestReport(request, env, fetchImpl = fetch) {
   let body;
   try { body = await request.json(); } catch {
     return Response.json({ ok: false }, { status: 400, headers: CORS });
@@ -2220,7 +2259,7 @@ export async function handleTestReport(request, env) {
   // browser never receives config links/credentials.
   if (reports.some((r) => r.outcome === "ok" && r.ref)) {
     try {
-      const catalog = await fetchCatalog(env);
+      const catalog = await fetchCatalog(env, fetchImpl);
       reports = reports.map((r) => {
         if (r.outcome !== "ok" || !r.ref) return r;
         const item = resolveCatalogRef(catalog, r.ref, r.id);
@@ -2229,6 +2268,19 @@ export async function handleTestReport(request, env) {
           type: item.type || "" } : r;
       });
     } catch { /* ids still stored; catalog join fallback in bot */ }
+  }
+  if (reports.some((r) => r.outcome === "ok" && !r.config)) {
+    try {
+      const payload = await fetchAliveCatalog(env, fetchImpl);
+      const byId = new Map((payload.items || []).map((i) => [itemId(i), i]));
+      reports = reports.map((r) => {
+        if (r.outcome !== "ok" || r.config) return r;
+        const item = byId.get(r.id);
+        return item ? { ...r, config: item.config,
+          name: item.display_name || "", country: item.country_code || "",
+          type: item.type || item.pattern || "" } : r;
+      });
+    } catch { /* keep id-only */ }
   }
   const asn = request.cf?.asn ? String(request.cf.asn) : "unknown";
   const country = request.cf?.country || "";
@@ -2254,9 +2306,22 @@ export async function handleTestReport(request, env) {
     body: JSON.stringify({ reports, asn, user_hash: userHash }),
   });
   const data = await res.json().catch(() => ({}));
+  const personal = Boolean(userHash && data.stored_user);
+  let personalSubUrl = "";
+  if (personal) {
+    const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
+    const token = await personalSubToken(env, userHash, exp);
+    personalSubUrl = subUrl(env, `mine/${token}`);
+  }
   return Response.json({ ok: res.ok, recorded: data.recorded ?? reports.length,
-                         personal: Boolean(userHash && data.stored_user),
-                         stored_count: data.stored_count || 0 },
+                         personal,
+                         stored_count: data.stored_count || 0,
+                         personal_sub_url: personalSubUrl,
+                         passed: personal ? reports
+                           .filter((r) => r.outcome === "ok" && r.config)
+                           .map((r) => ({ id: r.id, ms: r.ms, config: r.config,
+                             name: r.name || "", country: r.country || "",
+                             type: r.type || "" })) : [] },
                        { status: res.ok ? 200 : 502, headers: CORS });
 }
 

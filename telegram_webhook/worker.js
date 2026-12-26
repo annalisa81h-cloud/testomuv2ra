@@ -644,58 +644,72 @@ export function subUrl(env, path) {
     .map(encodeURIComponent).join("/");
   return `${base}/sub/${encoded}`;
 }
+const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function b64urlEncodeText(text){const b=new TextEncoder().encode(text);let bin="";for(let i=0;i<b.length;i+=8192)bin+=String.fromCharCode(...b.subarray(i,i+8192));return btoa(bin).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}
+function b64DecodeText(text){let x=String(text).replace(/-/g,"+").replace(/_/g,"/");x+="=".repeat((4-x.length%4)%4);const bin=atob(x);return new TextDecoder().decode(Uint8Array.from(bin,c=>c.charCodeAt(0)));}
 export function sanitizeConfigForSub(raw) {
-  let cfg = String(raw || "").trim();
-  if (!cfg || /[\u0000-\u001f\u007f]/.test(cfg) || cfg.length > 8192) return "";
-  const scheme = cfg.split("://")[0].toLowerCase();
-  if (!["vless","vmess","trojan","ss","hysteria2","hy2"].includes(scheme)) return "";
-  cfg = scheme + cfg.slice(cfg.indexOf("://"));
-  // Encode fragment (name) so Persian/emoji/space names cannot break clients.
-  const hash = cfg.indexOf("#");
-  if (hash >= 0) {
-    let name = cfg.slice(hash + 1);
-    try { name = decodeURIComponent(name); } catch {}
-    cfg = cfg.slice(0, hash) + "#" + encodeURIComponent(name.slice(0, 80));
+  let cfg=String(raw||"").trim();
+  if(!cfg||/[\u0000-\u001f\u007f]/.test(cfg)||cfg.length>8192)return "";
+  let scheme=cfg.split("://")[0].toLowerCase();
+  if(scheme==="hy2")scheme="hysteria2";
+  if(!["vless","vmess","trojan","ss","hysteria2"].includes(scheme))return "";
+  cfg=scheme+cfg.slice(cfg.indexOf("://"));
+  if(scheme==="vmess"){
+    try{
+      const j=JSON.parse(b64DecodeText(cfg.slice(8).split("#")[0]));
+      const port=Number(j.port);
+      if(!j.add||!UUID_RE.test(String(j.id||""))||!Number.isInteger(port)||port<1||port>65535)return "";
+      const net=String(j.net||"tcp").toLowerCase();
+      if(!["tcp","ws","grpc","http","h2","quic","kcp"].includes(net))return "";
+      const clean={v:"2",ps:"config",add:String(j.add),port:String(port),id:String(j.id),aid:String(Number(j.aid)||0),scy:String(j.scy||"auto"),net,type:String(j.type||"none"),host:String(j.host||""),path:String(j.path||""),tls:String(j.tls||""),sni:String(j.sni||""),alpn:String(j.alpn||""),fp:String(j.fp||"")};
+      if(clean.fp&&!["chrome","firefox","safari","ios","android","edge","360","qq","random","randomized"].includes(clean.fp))clean.fp="";
+      return "vmess://"+b64urlEncodeText(JSON.stringify(clean));
+    }catch{return "";}
   }
-  if (/[^\x00-\x7F]| /.test(cfg)) return "";
-  if (scheme === "vmess") {
-    try {
-      let payload = cfg.slice(8).split("#")[0]
-        .replace(/-/g,"+").replace(/_/g,"/");
-      payload += "=".repeat((4 - payload.length % 4) % 4);
-      const j = JSON.parse(atob(payload));
-      const port = Number(j.port);
-      if (!j.add || !j.id || !Number.isInteger(port)
-          || port < 1 || port > 65535) return "";
-    } catch { return ""; }
-  } else {
-    if (scheme === "ss" && !cfg.includes("@")) return "";
-    try {
-      const u = new URL(cfg);
-      const port = Number(u.port);
-      if (!u.hostname || !u.username || !Number.isInteger(port)
-          || port < 1 || port > 65535) return "";
-    } catch { return ""; }
+  let u;try{u=new URL(cfg);}catch{return "";}
+  const port=Number(u.port);
+  if(!u.hostname||!u.username||!Number.isInteger(port)||port<1||port>65535)return "";
+  if(scheme==="vless"&&!UUID_RE.test(decodeURIComponent(u.username)))return "";
+  if(scheme==="ss"){
+    // Require SIP002 userinfo that decodes to method:password; reject plugins.
+    if(u.searchParams.has("plugin"))return "";
+    try{const dec=b64DecodeText(decodeURIComponent(u.username));const m=dec.split(":")[0].toLowerCase();if(!["aes-128-gcm","aes-256-gcm","chacha20-ietf-poly1305","xchacha20-ietf-poly1305","2022-blake3-aes-128-gcm","2022-blake3-aes-256-gcm","2022-blake3-chacha20-poly1305"].includes(m))return "";u.username=b64urlEncodeText(dec);}catch{return "";}
   }
-  return cfg;
+  // Drop params v2rayNG builds choke on / newer-core-only params.
+  for(const k of ["packetEncoding","packet_encoding","xhttp","extra","mode","pqv","spx","ech","pcs","vcn","h2","quic","kcp"])u.searchParams.delete(k);
+  const type=(u.searchParams.get("type")||"").toLowerCase();
+  if(type==="raw")u.searchParams.set("type","tcp");
+  else if(type&&!["tcp","ws","grpc","httpupgrade","xhttp","http","h2","quic","kcp"].includes(type))return "";
+  const sec=(u.searchParams.get("security")||"").toLowerCase();
+  if(sec&&!["none","tls","reality"].includes(sec))return "";
+  const fp=(u.searchParams.get("fp")||"").toLowerCase();
+  if(fp&&!["chrome","firefox","safari","ios","android","edge","360","qq","random","randomized"].includes(fp))u.searchParams.delete("fp");
+  const flow=u.searchParams.get("flow")||"";
+  if(flow&&flow!=="xtls-rprx-vision")u.searchParams.delete("flow");
+  if(scheme==="vless"&&!u.searchParams.has("encryption"))u.searchParams.set("encryption","none");
+  u.hash="";
+  const out=u.toString();
+  return /[^\x00-\x7F]| /.test(out)?"":out;
 }
 export function subscriptionLines(items, limit = Infinity) {
-  const seen = new Set(); const lines = [];
-  for (const item of items || []) {
-    const cfg = sanitizeConfigForSub(item?.config);
-    if (!cfg || seen.has(cfg)) continue;
-    seen.add(cfg); lines.push(cfg);
-    if (lines.length >= limit) break;
+  const seen=new Set();const lines=[];
+  for(const item of items||[]){
+    const cfg=sanitizeConfigForSub(item?.config);
+    if(!cfg||seen.has(cfg))continue;
+    seen.add(cfg);
+    // Unique short ASCII name: duplicate/Persian/emoji names break some clients.
+    const name=`config-${lines.length+1}`;
+    lines.push(cfg.startsWith("vmess://")?cfg+"#"+name:cfg+"#"+name);
+    if(lines.length>=limit)break;
   }
   return lines;
 }
 export function subscriptionBody(items, limit = Infinity) {
-  const lines = subscriptionLines(items, limit);
-  const bytes = new TextEncoder().encode(lines.join("\n"));
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 8192) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  }
+  // One config per line inside the base64 payload, LF endings, trailing LF.
+  const lines=subscriptionLines(items,limit);
+  if(!lines.length)return "";
+  const bytes=new TextEncoder().encode(lines.join("\n")+"\n");
+  let bin="";for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode(...bytes.subarray(i,i+8192));
   return btoa(bin);
 }
 export function filterSubscriptionItems(items, { country = "", type = "" } = {}) {
@@ -720,14 +734,13 @@ export function subscriptionResponse(items, { title, plain = false,
   if (!lines.length) return null;
   // Default is a standard base64 subscription for v2rayNG. Plain text is
   // opt-in only. Both are inline: never force a .txt download.
-  const body = plain ? lines.join("\n") : subscriptionBody(items);
+  const body = plain ? lines.join("\n")+"\n" : subscriptionBody(items);
   return new Response(body, { headers: {
     "content-type": "text/plain; charset=utf-8",
     "content-disposition": "inline",
     "cache-control": cacheControl,
-    "profile-title": "base64:" + btoa(title),
+    "profile-title": String(title||"Configs").replace(/[^\x20-\x7e]/g,""),
     "profile-update-interval": "24",
-    "subscription-userinfo": "upload=0; download=0; total=0; expire=0",
     "x-config-count": String(lines.length),
   } });
 }

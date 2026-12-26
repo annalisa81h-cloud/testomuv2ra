@@ -537,7 +537,7 @@ console.log("countries/feedback/status tests passed");
   assert.ok(!JSON.stringify(targets).includes("uuid-secret"));
   assert.ok(!JSON.stringify(targets).includes("vless://"));
   const many = extractTestTargets({ items: Array.from({ length: 600 },
-    (_, i) => ({ id: `id${i}`, config: `vless://u@h${i}.example.com:443#x`,
+    (_, i) => ({ id: `id${i}`, config: `vless://77777777-7777-4777-8777-777777777777@h${i}.example.com:443#x`,
                  pattern: "ss", display_name: `c${i}`, speed_mbps: 10 })) });
   assert.equal(many.length, 500);
 }
@@ -755,14 +755,14 @@ console.log("type filter tests passed");
   const items = [
     { id: "a1", alive: true, country_code: "DE", protocol: "vless",
       transport: "tcp", security: "reality", pattern: "reality_tcp",
-      config: "vless://u@de.example.com:443#de" },
+      config: "vless://11111111-1111-4111-8111-111111111111@de.example.com:443#de" },
     { id: "a2", alive: true, country_code: "DE", protocol: "vless",
       transport: "ws", security: "tls", pattern: "tls_transport",
-      config: "vless://u@de2.example.com:443#de2" },
+      config: "vless://22222222-2222-4222-8222-222222222222@de2.example.com:443#de2" },
     { id: "a3", alive: true, country_code: "FI", protocol: "vless",
       transport: "tcp", security: "reality", pattern: "reality_tcp",
-      config: "vless://u@fi.example.com:443#fi" },
-    { id: "a4", alive: false, country_code: "DE", config: "vless://u@dead:443#x" },
+      config: "vless://33333333-3333-4333-8333-333333333333@fi.example.com:443#fi" },
+    { id: "a4", alive: false, country_code: "DE", config: "vless://44444444-4444-4444-8444-444444444444@dead.example.com:443#x" },
   ];
   assert.equal(filterSubscriptionItems(items, { country: "DE" }).length, 3); // all, incl. untested
   assert.equal(filterSubscriptionItems(items, { type: "reality" }).length, 2);
@@ -801,25 +801,25 @@ console.log("type filter tests passed");
   assert.equal(resBad.status, 404);
   // Unlimited inline base64 by default; plain only when explicitly asked.
   assert.equal(res.headers.get("content-disposition"), "inline");
-  assert.ok(res.headers.get("profile-title").startsWith("base64:"));
+  assert.equal(res.headers.get("profile-title"), "All-DE");
   assert.ok(res.headers.get("profile-update-interval"));
-  assert.ok(res.headers.get("subscription-userinfo"));
+  assert.equal(res.headers.get("subscription-userinfo"), null);
   const many = Array.from({ length: 1001 }, (_, i) => ({
-    config: `vless://u${i}@h${i}.example.com:443#کانفیگ ${i}` }));
+    config: `vless://00000000-0000-4000-8000-${String(i).padStart(12,"0")}@h${i}.example.com:443#کانفیگ ${i}` }));
   many.push({ config: "vless://broken" }, many[0]);
   assert.equal(subscriptionLines(many).length, 1001);
   const manyRes = subscriptionResponse(many, { title: "All-Configs" });
   assert.equal(manyRes.headers.get("content-disposition"), "inline");
   assert.equal(manyRes.headers.get("x-config-count"), "1001");
   assert.equal(Buffer.from(await manyRes.text(), "base64")
-    .toString("utf8").split("\n").length, 1001);
+    .toString("utf8").trim().split("\n").length, 1001);
   const manyPlain = subscriptionResponse(many,
     { title: "All-Configs", plain: true });
   assert.equal(manyPlain.headers.get("content-disposition"), "inline");
   assert.ok((await manyPlain.text()).startsWith("vless://"));
-  assert.equal(sanitizeConfigForSub("vless://u@h.example.com:99999#x"), "");
+  assert.equal(sanitizeConfigForSub("vless://77777777-7777-4777-8777-777777777777@h.example.com:99999#x"), "");
   assert.ok(sanitizeConfigForSub(
-    "vless://u@h.example.com:443#اسم فارسی").includes("%D8%A7"));
+    "vless://11111111-1111-4111-8111-111111111111@h.example.com:443#اسم فارسی"));
 }
 console.log("subscription tests passed");
 
@@ -841,7 +841,7 @@ console.log("subscription tests passed");
   assert.ok(!JSON.stringify(targets).includes("00000000"));
   const payload = { countries: { DE: { code: "DE", name_fa: "آلمان",
     flag: "🇩🇪", count: 2, alive_count: 1,
-    links: "vless://u@a.example.com:443#1\nvless://u@b.example.com:443#2",
+    links: "vless://77777777-7777-4777-8777-777777777777@a.example.com:443#1\nvless://77777777-7777-4777-8777-777777777777@b.example.com:443#2",
     flags: "02", types: "11" } } };
   const all = catalogAllItems(payload);
   assert.equal(all.length, 2);
@@ -855,9 +855,9 @@ console.log("vmess/catalog tests passed");
   const catalog = { generated_at: "2026-12-26T01:00:00Z", total: 3,
     countries: { DE: { code: "DE", name_fa: "آلمان", flag: "🇩🇪", count: 3,
       alive_count: 1,
-      links: ["vless://u@dead.example.com:443#d",
-              "vless://u@alive.example.com:443#a",
-              "vless://u@alive.example.com:443#dup-host"].join("\n"),
+      links: ["vless://77777777-7777-4777-8777-777777777777@dead.example.com:443#d",
+              "vless://77777777-7777-4777-8777-777777777777@alive.example.com:443#a",
+              "vless://77777777-7777-4777-8777-777777777777@alive.example.com:443#dup-host"].join("\n"),
       flags: "020", types: "111" } } };
   const targets = extractCatalogTestTargets(catalog);
   assert.equal(targets.length, 2); // host:port deduped
@@ -883,7 +883,7 @@ console.log("vmess/catalog tests passed");
     get: async (k) => storage.get(k), put: async (k, v) => storage.set(k, v) } });
   const userHash = await hashUserId(456, "wh-secret");
   storage.set(`user:${userHash}`, { top: [
-    { id: "x1", ms: 50, config: "vless://u@mine.example.com:443#m" }] });
+    { id: "x1", ms: 50, config: "vless://55555555-5555-4555-8555-555555555555@mine.example.com:443#m" }] });
   const env3 = { TELEGRAM_WEBHOOK_SECRET: "wh-secret",
     PROXY_STORE: { idFromName: () => "id", get: () => ({
       fetch: (url, options = {}) => store.fetch(new Request(url, options)) }) } };
@@ -930,10 +930,10 @@ console.log("personal-test catalog/sub tests passed");
     alive_pool: [
       { id: "d1", alive: true, country_code: "DE", country_name_fa: "آلمان",
         flag: "🇩🇪", protocol: "vless", transport: "tcp", security: "tls",
-        pattern: "plain_domain_sni", config: "vless://u@de.example.com:443#d" },
+        pattern: "plain_domain_sni", config: "vless://11111111-1111-4111-8111-111111111111@de.example.com:443#d" },
       { id: "u1", alive: true, country_code: "US",
         protocol: "vless", transport: "tcp", security: "reality",
-        pattern: "reality_tcp", config: "vless://u@us.example.com:443#u" }],
+        pattern: "reality_tcp", config: "vless://77777777-7777-4777-8777-777777777777@us.example.com:443#u" }],
     speed_pool: [], items: [] };
   const fetchMock = async (url) => String(url).includes("latest_by_country")
     ? new Response("nf", { status: 404 })
@@ -978,11 +978,11 @@ console.log("session-token/catalog-fallback tests passed");
       { id: "a1", alive: true, country_code: "DE", display_name: "DE 1",
         protocol: "vless", transport: "tcp", security: "tls",
         pattern: "plain_domain_sni",
-        config: "vless://u@de.example.com:443#d" },
+        config: "vless://11111111-1111-4111-8111-111111111111@de.example.com:443#d" },
       { id: "a2", alive: true, country_code: "US", display_name: "US 1",
         protocol: "vless", transport: "tcp", security: "reality",
         pattern: "reality_tcp",
-        config: "vless://u@us.example.com:443#u" }] };
+        config: "vless://77777777-7777-4777-8777-777777777777@us.example.com:443#u" }] };
   const sent = [];
   const flowFetch = async (url, options = {}) => {
     if (String(url).includes("api.github.com")) {
@@ -1029,13 +1029,13 @@ console.log("session-token/catalog-fallback tests passed");
   assert.equal(mine.action, "mytop50");
   assert.equal(mine.count, 1);
   const mineText = sent.map((c) => JSON.parse(c.options.body).text).join("\n");
-  assert.ok(mineText.includes("vless://u@de.example.com:443"));
+  assert.ok(mineText.includes("vless://11111111-1111-4111-8111-111111111111@de.example.com:443"));
   assert.ok(mineText.includes("/sub/mine/"));
   const subPath = new URL(report.personal_sub_url).pathname;
   const subRes = await handleSubscription(
     new Request("https://x" + subPath), envF, flowFetch);
   const decoded = Buffer.from(await subRes.text(), "base64").toString();
-  assert.ok(decoded.includes("vless://u@de.example.com:443"));
+  assert.ok(decoded.includes("vless://11111111-1111-4111-8111-111111111111@de.example.com:443"));
   const page = testPageHtml();
   assert.match(page, /passedCard/);
   assert.match(page, /کپی کانفیگ/);
@@ -1064,7 +1064,7 @@ console.log("country pagination tests passed");
   assert.deepEqual(chunkGroups(["a".repeat(2000), "b".repeat(2000), "c"]),
     [[0], [1, 2]]);
   // Long scanner ids must keep single: callback_data <= 64 bytes.
-  const longId = itemId({ id: "a".repeat(64), config: "vless://u@h.example.com:443#x" });
+  const longId = itemId({ id: "a".repeat(64), config: "vless://77777777-7777-4777-8777-777777777777@h.example.com:443#x" });
   assert.ok(("single:" + longId).length <= 64);
   assert.equal(parseSingleCallback("single:" + longId), longId);
   // Proxy message with missing tcp stats must not crash.
@@ -1085,7 +1085,7 @@ console.log("country pagination tests passed");
   assert.match(subUrl({}, "??"), /\/sub\/%3F%3F$/);
   const qqCatalog = { generated_at: "g", total: 1, countries: {
     "??": { code: "??", name_fa: "نامشخص", flag: "", count: 1, alive_count: 1,
-      links: "vless://u@qq.example.com:443#q", flags: "2", types: "1" } } };
+      links: "vless://66666666-6666-4666-8666-666666666666@qq.example.com:443#q", flags: "2", types: "1" } } };
   const qqFetch = async () => new Response(JSON.stringify(qqCatalog), { status: 200 });
   const qqEnv = { GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t" };
   const qqRes = await handleSubscription(
@@ -1096,21 +1096,21 @@ console.log("country pagination tests passed");
   assert.equal(malformed.status, 404);
   // Catalog compact format: blank lines / CRLF must not shift flags.
   const blanky = catalogEntryItems({ code: "DE", name_fa: "آلمان", flag: "",
-    links: "vless://u@a.example.com:443#1\r\n\r\nvless://u@b.example.com:443#2",
+    links: "vless://77777777-7777-4777-8777-777777777777@a.example.com:443#1\r\n\r\nvless://77777777-7777-4777-8777-777777777777@b.example.com:443#2",
     flags: "002", types: "111" }, "DE");
   assert.equal(blanky.length, 2);
   assert.equal(blanky[1].alive, true);
   assert.ok(!blanky[0].config.includes("\r"));
   // Old items-format entries get country fields filled from entry.
   const filled = catalogEntryItems({ code: "DE", name_fa: "آلمان", flag: "🇩🇪",
-    items: [{ config: "vless://u@a.example.com:443#1", alive: true }] }, "DE");
+    items: [{ config: "vless://77777777-7777-4777-8777-777777777777@a.example.com:443#1", alive: true }] }, "DE");
   assert.equal(filled[0].country_code, "DE");
   assert.equal(filterSubscriptionItems(filled, { country: "DE" }).length, 1);
   // Country page: alive first even if scanner order is not, and
   // stale offsets clamp to the last page.
   const unsorted = { generated_at: "g", countries: { DE: {
     code: "DE", name_fa: "آلمان", flag: "🇩🇪", count: 2, alive_count: 1,
-    links: "vless://u@dead.example.com:443#d\nvless://u@alive.example.com:443#a",
+    links: "vless://77777777-7777-4777-8777-777777777777@dead.example.com:443#d\nvless://77777777-7777-4777-8777-777777777777@alive.example.com:443#a",
     flags: "02", types: "11" } } };
   const countryText = formatCountryMessages(unsorted, "DE").join("\n");
   assert.ok(countryText.indexOf("alive.example.com")
@@ -1118,12 +1118,12 @@ console.log("country pagination tests passed");
   const many = { generated_at: "g", countries: { DE: {
     code: "DE", name_fa: "آلمان", flag: "", count: 60, alive_count: 0,
     links: Array.from({ length: 60 },
-      (_, i) => `vless://u@h${i}.example.com:443#${i}`).join("\n"),
+      (_, i) => `vless://77777777-7777-4777-8777-777777777777@h${i}.example.com:443#${i}`).join("\n"),
     flags: "0".repeat(60), types: "1".repeat(60) } } };
   assert.match(formatCountryMessages(many, "DE", 9999)[0], /51 تا 60 از 60/);
   const typeItems = Array.from({ length: 60 }, (_, i) => ({
     id: `t${i}`, alive: true, type: "reality",
-    config: `vless://u@h${i}.example.com:443#${i}`, display_name: `c${i}` }));
+    config: `vless://77777777-7777-4777-8777-777777777777@h${i}.example.com:443#${i}`, display_name: `c${i}` }));
   assert.match(formatTypeMessages(typeItems, "reality", 9999)[0], /51 تا 60 از 60/);
   // Country keyboard stale offset clamps instead of empty keyboard.
   const countries = {};
@@ -1184,7 +1184,7 @@ console.log("qa unit regressions passed");
   // Failed answerCallbackQuery must not block the requested action.
   const topPayload = { generated_at: "g", items: Array.from({ length: 10 },
     (_, i) => ({ id: `c${i}`, display_name: `c${i}`,
-      config: `vless://u@h${i}.example.com:443#${i}`,
+      config: `vless://77777777-7777-4777-8777-777777777777@h${i}.example.com:443#${i}`,
       pattern: i < 5 ? "plain_domain_sni" : "ss",
       latency_ms: 50, speed_mbps: 10, alive: true })) };
   const sent2 = [];
@@ -1256,7 +1256,7 @@ console.log("qa update regressions passed");
   const userHash = await hashUserId(42, "wh");
   storage.set(`user:${userHash}`, { top: Array.from({ length: 5 }, (_, i) => ({
     id: `cfg${i}`, ms: 50 + i, ts: Date.now(),
-    config: `vless://u@h${i}.example.com:443?x=${"a".repeat(1100)}#${i}`,
+    config: `vless://77777777-7777-4777-8777-777777777777@h${i}.example.com:443?x=${"a".repeat(1100)}#${i}`,
     name: `c${i}` })) });
   const sent = [];
   const flowFetch = async (url, options = {}) => {
@@ -1297,13 +1297,13 @@ console.log("qa update regressions passed");
     updated_at: new Date(Date.now() - 20 * 86400e3).toISOString(),
     top: [
       { id: "keep", ms: 10, ts: Date.now() - 13 * 86400e3,
-        config: "vless://u@k.example.com:443#k" },
-      { id: "legacy", ms: 20, config: "vless://u@l.example.com:443#l" },
+        config: "vless://77777777-7777-4777-8777-777777777777@k.example.com:443#k" },
+      { id: "legacy", ms: 20, config: "vless://77777777-7777-4777-8777-777777777777@l.example.com:443#l" },
     ] });
   await store2.fetch(new Request("https://x/browser-report", {
     method: "POST", body: JSON.stringify({ asn: "1", user_hash: uh2,
       reports: [{ id: "keep", pattern: "unknown", outcome: "ok", ms: 99,
-        config: "vless://u@k.example.com:443#k" }] }) }));
+        config: "vless://77777777-7777-4777-8777-777777777777@k.example.com:443#k" }] }) }));
   const merged = storage2.get(`user:${uh2}`).top;
   assert.deepEqual(merged.map((t) => t.id), ["keep"]);
   assert.equal(merged[0].ms, 10);
@@ -1322,7 +1322,7 @@ console.log("qa update regressions passed");
   let ghCalls = 0;
   const catalog = { generated_at: "g", total: 1, countries: { DE: {
     code: "DE", name_fa: "آلمان", flag: "", count: 1, alive_count: 1,
-    links: "vless://u@de.example.com:443#d", flags: "2", types: "1" } } };
+    links: "vless://11111111-1111-4111-8111-111111111111@de.example.com:443#d", flags: "2", types: "1" } } };
   const countingFetch = async () => {
     ghCalls += 1;
     return new Response(JSON.stringify(catalog), { status: 200 });
@@ -1361,7 +1361,7 @@ console.log("qa update regressions passed");
   // Test-batch floors fractional offset/limit.
   const batchCatalog = { generated_at: "g", total: 3, countries: { DE: {
     code: "DE", name_fa: "آلمان", flag: "", count: 3, alive_count: 3,
-    links: [0, 1, 2].map((i) => `vless://u@h${i}.example.com:443#${i}`).join("\n"),
+    links: [0, 1, 2].map((i) => `vless://77777777-7777-4777-8777-777777777777@h${i}.example.com:443#${i}`).join("\n"),
     flags: "222", types: "111" } } };
   const batchRes = await handleTestBatch(
     new Request("https://x/api/test-batch?offset=1.9&limit=1.9"), envG,
@@ -1422,7 +1422,7 @@ console.log("qa proxy cooldown regression passed");
   // /sub/alive excludes untested configs (top50 header promise).
   const catalog = { generated_at: "g", total: 2, countries: { DE: {
     code: "DE", name_fa: "آلمان", flag: "", count: 2, alive_count: 1,
-    links: "vless://u@alive.example.com:443#a\nvless://u@dead.example.com:443#d",
+    links: "vless://77777777-7777-4777-8777-777777777777@alive.example.com:443#a\nvless://77777777-7777-4777-8777-777777777777@dead.example.com:443#d",
     flags: "20", types: "11" } } };
   const envG = { GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t" };
   const fetchMock = async () => new Response(JSON.stringify(catalog), { status: 200 });
@@ -1441,7 +1441,7 @@ console.log("qa proxy cooldown regression passed");
   assert.equal(validTestHost("0:0:0:0:0:0:0:1"), "");
   assert.equal(validTestHost("example.com."), "example.com");
   assert.equal(parseConfigHostPort(
-    { host: "example.com", port: 443.5, config: "vless://u@example.com:443#x" }).port, 443);
+    { host: "example.com", port: 443.5, config: "vless://77777777-7777-4777-8777-777777777777@example.com:443#x" }).port, 443);
 }
 console.log("qa alive-sub/host regressions passed");
 assert.match(testPageHtml(), /token_expired/);
@@ -1517,7 +1517,7 @@ console.log("qa auth-note page regression passed");
         generated_at: "g", countries: { DE: { count: 4000 } },
         alive_pool: [{ id: "d1", alive: true, country_code: "DE",
           country_name_fa: "آلمان", pattern: "plain_domain_sni",
-          config: "vless://u@de.example.com:443#d" }],
+          config: "vless://11111111-1111-4111-8111-111111111111@de.example.com:443#d" }],
         speed_pool: [], items: [] }) };
     }
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
@@ -1532,7 +1532,7 @@ console.log("qa auth-note page regression passed");
   // One failing chunk must not lose the rest of the list.
   const topPayload = { generated_at: "g", items: Array.from(
     { length: 10 }, (_, i) => ({ id: `c${i}`, display_name: `c${i}`,
-      config: `vless://u@h${i}.example.com:443#${i}`,
+      config: `vless://77777777-7777-4777-8777-777777777777@h${i}.example.com:443#${i}`,
       pattern: "plain_domain_sni", latency_ms: 50, speed_mbps: 10,
       alive: true })) };
   sent.length = 0;
@@ -1609,7 +1609,7 @@ console.log("qa2 update regressions passed");
   // Catalog test-target cache is per payload, not generated_at+total.
   const mkCat = (host) => ({ generated_at: "g", total: 1, countries: {
     DE: { code: "DE", name_fa: "x", flag: "", count: 1,
-      links: `vless://u@${host}:443#a`, flags: "2", types: "0" } } });
+      links: `vless://77777777-7777-4777-8777-777777777777@${host}:443#a`, flags: "2", types: "0" } } });
   assert.equal(extractCatalogTestTargets(mkCat("one.example.com"))[0].host,
     "one.example.com");
   assert.equal(extractCatalogTestTargets(mkCat("two.example.com"))[0].host,
@@ -1681,7 +1681,7 @@ console.log("qa2 unit regressions passed");
   // Personal single: never to a group, never after the 14d window.
   const userHash = await hashUserId(6, "wh");
   storage.set(`user:${userHash}`, { top: [{ id: "cfgX", ms: 10,
-    ts: Date.now(), config: "vless://u@personal.example.com:443#p" }] });
+    ts: Date.now(), config: "vless://77777777-7777-4777-8777-777777777777@personal.example.com:443#p" }] });
   const single = (chatId) => handleUpdate({ callback_query: {
     id: `s${chatId}`, data: "single:cfgX", from: { id: 6 },
     message: { chat: { id: chatId } } } }, envS, mockFetch);
@@ -1691,12 +1691,12 @@ console.log("qa2 unit regressions passed");
   assert.equal((await single(5)).action, "single");
   storage.set(`user:${userHash}`, { top: [{ id: "cfgX", ms: 10,
     ts: Date.now() - 20 * 86400e3,
-    config: "vless://u@personal.example.com:443#p" }] });
+    config: "vless://77777777-7777-4777-8777-777777777777@personal.example.com:443#p" }] });
   assert.equal((await single(5)).action, "single_missing");
 
   // Personal sub tolerates a trailing slash.
   storage.set(`user:${userHash}`, { top: [{ id: "cfgX", ms: 10,
-    ts: Date.now(), config: "vless://u@personal.example.com:443#p" }] });
+    ts: Date.now(), config: "vless://77777777-7777-4777-8777-777777777777@personal.example.com:443#p" }] });
   const tok = await personalSubToken(envS, userHash,
     Math.floor(Date.now() / 1000) + 3600);
   const slashRes = await handleSubscription(
@@ -1735,7 +1735,7 @@ console.log("qa2 unit regressions passed");
   // Test-batch: limit=0 clamps to 1 (not the 300 default), no-store.
   const batchCatalog = { generated_at: "g", total: 3, countries: { DE: {
     code: "DE", name_fa: "آلمان", flag: "", count: 3, alive_count: 3,
-    links: [0, 1, 2].map((i) => `vless://u@h${i}.example.com:443#${i}`)
+    links: [0, 1, 2].map((i) => `vless://77777777-7777-4777-8777-777777777777@h${i}.example.com:443#${i}`)
       .join("\n"), flags: "222", types: "111" } } };
   const batchRes = await handleTestBatch(
     new Request("https://x/api/test-batch?limit=0"),
@@ -1747,8 +1747,8 @@ console.log("qa2 unit regressions passed");
 
   // Type pagination totals use the deduped list: no phantom page.
   const dupLinks = [...Array.from({ length: 49 },
-    (_, i) => `vless://u@h${i}.example.com:443#${i}`),
-    ...Array(11).fill("vless://u@h0.example.com:443#0")];
+    (_, i) => `vless://77777777-7777-4777-8777-777777777777@h${i}.example.com:443#${i}`),
+    ...Array(11).fill("vless://77777777-7777-4777-8777-777777777777@h0.example.com:443#0")];
   const dupCatalog = { generated_at: "g", total: 60, countries: { DE: {
     code: "DE", name_fa: "آلمان", flag: "", count: 60, alive_count: 60,
     links: dupLinks.join("\n"), flags: "2".repeat(60),

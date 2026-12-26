@@ -1,24 +1,24 @@
-۱۰ کانفیگ برتر — 2026-12-26T04:04:17+00:00
+۱۰ کانفیگ برتر — 2026-12-26T10:57:49+00:00
 معیار: وصل‌شدن از ایران، بعد سرعت اندازه‌گیری‌شده
 ⚠️ هیچ کانفیگ کاملاً تأییدشده‌ای پیدا نشد؛ این‌ها گزینه‌های جایگزین با وضعیت نامشخص‌اند.
 
-1. 🇺🇸 آمریکا 1 — unknown — 1046ms — 95.29 Mbps
-vless://d2147855-9cea-445e-9e04-16e29f5cdbdb@5.161.16.83:443?security=reality&type=tcp&sni=www.oracle.com&fp=chrome&sid=bec997b2f7&pbk=LnZaCOjY8aYSxSHKUiXzZ7gOZPbl4QqDFsJ9KELcQC4&encryption=none#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%201
-2. 🇺🇸 آمریکا 2 — unknown — 1016ms — 91.47 Mbps
-ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@23.154.136.233:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%202
-3. 🇺🇸 آمریکا 3 — unknown — 1069ms — 88.37 Mbps
-vless://2785c8cb-a8c9-4233-a59f-ce43cf9b3a91@aws17-c3e7.ir-learn.com:443?path=/Cpanel/Api/Logs/key=t2pbubf3irftgbja1x7eh2o9i52nh6mi8z19uoz5p4jo5423x8550yywrdf3yove&security=tls&alpn=http/1.1&encryption=none&insecure=0&fp=chrome&type=ws&allowInsecure=0&sni=aws17-c3e7.ir-learn.com#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%203
-4. 🇺🇸 آمریکا 4 — unknown — 1018ms — 83.22 Mbps
-ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@23.154.136.86:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%204
-5. 🇺🇸 آمریکا 5 — unknown — 1286ms — 73.71 Mbps
-vless://3c86ce8d-764e-4268-8271-2b6315919a4c@5.161.18.186:443?type=tcp&security=reality&encryption=none&flow=xtls-rprx-vision&sni=www.ya.ru&fp=firefox&pbk=TIsfOQUxVJdRqqUCH9v_8G2lVHH59z99BjMrjgfFj1M&sid=82ac653a007b1ae8&fm=%7B%22tcp%22%3A%5B%7B%22settings%22%3A%7B%22delay%22%3A%221%22%2C%22length%22%3A%223%22%2C%22maxSplit%22%3A%220-5%22%2C%22packets%22%3A%22tlshello%22%7D%2C%22type%22%3A%22fragment%22%7D%5D%7D#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%205
-6. 🇺🇸 آمریکا 6 — unknown — 31ms — 60.80 Mbps
-ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpEWlJ5NFEzUUgwalVHZktGbDJqRENa@138.197.89.234:28960#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%206
-7. 🇺🇸 آمریکا 7 — unknown — 1136ms — 42.38 Mbps
-vless://1b4b11d5-4c2d-4533-9a55-636757cdee94@195.211.98.43:443?Telegram=@GozargahAzad,@GozargahAzad,@GozargahAzad,@GozargahAzad,@GozargahAzad,@GozargahAzad,@GozargahAzad&security=reality&encryption=none&pbk=xPnpkXu5qfwIArlHKvJsqKJnGdGbJK1tT2GzWMyLohA&host=/?TELEGRAM---MARAMBASHI---MARAMBASHI---MARAMBASHI---MARAMBASHI&headerType=none&fp=chrome&type=tcp&flow=xtls-rprx-vision&sni=www.cloudflare.com&sid=9c56fddf237e8eaf#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%207
-8. 🇺🇸 آمریکا 8 — unknown — 1113ms — 41.34 Mbps
-vless://3f1e9cf6-1c6f-40b2-a4df-cd2286e01a87@3.15.147.237:8080?encryption=none&fp=chrome&pbk=Wlzb9hVlZBIIGL1uPSIGuu2w10bdOqlGnmGvg1P3rFo&security=reality&sid=3dbcdd93beeda74f&sni=www.cloudflare.com&spx=/a3deab60542f993&support-x25519mlkem768=true&type=tcp#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%208
-9. 🇺🇸 آمریکا 9 — unknown — 1170ms — 40.76 Mbps
-vless://2818bf9f-edde-4fe2-aeb0-dd76ab33abb5@aws52-f20e.ir-learn.com:443?path=/Cpanel/Api/Logs/key=ia27a37ly3zhw4mimwjrbihd380fq704xnto3kdu6g4xk1d4gm5fe8e82k41me1q&security=tls&alpn=http/1.1&encryption=none&insecure=0&fp=chrome&type=ws&allowInsecure=0&sni=aws52-f20e.ir-learn.com#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%209
-10. 🇨🇦 کانادا 10 — unknown — 1154ms — 40.60 Mbps
-vless://96ef3729-5154-4be4-a050-92e7f1d7088e@aws48-a255.ir-learn.com:443?encryption=none&type=ws&security=tls&path=%2FCpanel%2FApi%2FLogs%2Fkey%3Dr8324wmvfdr2r5jzl5sd0dhxwu19h6dlpdw3xztiay6crnxjsblm2wo6bhhryulu&sni=aws48-a255.ir-learn.com&alpn=http%2F1.1&fp=chrome&insecure=1&allowInsecure=1#%F0%9F%87%A8%F0%9F%87%A6%20%DA%A9%D8%A7%D9%86%D8%A7%D8%AF%D8%A7%2010
+1. 🇺🇸 آمریکا 1 — unknown — 1038ms — 65.83 Mbps
+vless://48ff2b70-e180-582f-8866-d9a2edeed5f5@15.204.97.216:23576?security=reality&encryption=none&pbk=1y5h2FGWKXTJ9xLPCqPo6Mw7RxoZzh6fGkEQKNxpZ3s&host=%2F%3FTelegram---PLANB_NET---PLANB_NET---PLANB_NET---PLANB_NET&headerType=none&fp=chrome&type=tcp&flow=xtls-rprx-vision&sni=fuck.rkn&sid=01#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%201
+2. 🇺🇸 آمریکا 2 — unknown — 1031ms — 62.79 Mbps
+ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@15.204.106.165:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%202
+3. 🇺🇸 آمریکا 3 — unknown — 1097ms — 49.93 Mbps
+vless://9015c509-fcfe-46b9-b417-cebac4a0273b@aws36-dec3.ir-learn.com:443?path=%2FCpanel%2FApi%2FLogs%2Fkey%3Dai6vmhp33s654tgkqkt6iswsb1v3p4my2ootmzy8tpuo7wuxc5j18t30a5aldjud&security=tls&alpn=http%2F1.1&encryption=none&insecure=0&fp=chrome&type=ws&allowInsecure=0&sni=aws36-dec3.ir-learn.com#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%203
+4. 🇺🇸 آمریکا 4 — unknown — 288ms — 32.48 Mbps
+vless://327b1113-049e-4256-8d72-8815643dbb65@148.135.86.162:10000?security=reality&encryption=none&pbk=DCbnS4mIPc1W2-wI0MGHhykwzf2nVuZvBadErSE6MxU&headerType=none&fp=chrome&type=tcp&flow=xtls-rprx-vision&sni=addons.mozilla.org&sid=a1b2c3d4#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%204
+5. 🇺🇸 آمریکا 5 — unknown — 1206ms — 30.87 Mbps
+trojan://dHv013vydkcElOjBP24jhj@107.174.218.92:8443?sni=107.174.218.92&type=tcp#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%205
+6. 🇺🇸 آمریکا 6 — unknown — 138ms — 29.17 Mbps
+vless://07a4351f-f5c8-4739-b70a-f76c08c9c9a0@38.145.220.193:443?security=reality&encryption=none&pbk=vVI2d7f6Kor_qq5G9dj9Mgl3uzN0aN9EVndPbP3y5GY&headerType=none&type=tcp&flow=xtls-rprx-vision&sni=www.cloudflare.com&sid=446efed1ff571486#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%206
+7. 🇺🇸 آمریکا 7 — unknown — 5150ms — 27.55 Mbps
+ss://YWVzLTEyOC1nY206c2hhZG93c29ja3M@173.244.56.6:443#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%207
+8. 🇺🇸 آمریکا 8 — unknown — 1099ms — 25.49 Mbps
+ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@167.88.62.7:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%208
+9. 🇺🇸 آمریکا 9 — unknown — 1200ms — 25.22 Mbps
+vless://6f7f8708-5369-4412-9752-1b3b3b1bf39d@149.28.123.98:443?security=reality&encryption=none&pbk=14OEnWH97v3m1Ci4O-msl8OTwM7f6xt5bvpVKOdPih8&headerType=&fp=chrome&spx=%2Fd54c20ac3af2009&type=tcp&flow=xtls-rprx-vision&sni=dl.google.com&sid=e7024ef6#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%209
+10. 🇺🇸 آمریکا 10 — unknown — 1076ms — 24.29 Mbps
+ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@45.43.206.18:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%2010

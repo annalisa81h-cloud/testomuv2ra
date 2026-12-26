@@ -1,10 +1,10 @@
-۱۰ کانفیگ برتر — 2026-12-26T14:16:33+00:00
+۱۰ کانفیگ برتر — 2026-12-26T14:38:42+00:00
 معیار: وصل‌شدن از ایران، بعد سرعت اندازه‌گیری‌شده
 
 
-1. 🇫🇮 فنلاند 1 — iran_home_ok — 2027ms — 3.33 Mbps
+1. 🇫🇮 فنلاند 1 — iran_home_ok — 2028ms — 2.41 Mbps
 vless://VnexVpn@s.vnexjet.ir:9443?security=tls&type=tcp&sni=s.vnexjet.ir&fp=chrome#%F0%9F%87%AB%F0%9F%87%AE%20%D9%81%D9%86%D9%84%D8%A7%D9%86%D8%AF%201
-2. 🇺🇸 آمریکا 2 — iran_home_ok — 1992ms — 0.05 Mbps
-trojan://SvCfTrojanbcdd0a945ddc@proxy.csctvawtfagent.com:443?path=/trojan-cf&security=tls&insecure=0&host=proxy.csctvawtfagent.com&fp=chrome&type=ws&allowInsecure=0&sni=proxy.csctvawtfagent.com#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%202
-3. 🇺🇸 آمریکا 3 — iran_home_ok — 5351ms — 5.39 Mbps
-ss://YWVzLTEyOC1nY206c2hhZG93c29ja3M=@173.244.56.9:443#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%203
+2. 🇬🇧 بریتانیا 2 — iran_home_ok — 1595ms — 2.88 Mbps
+vless://50dbb011-4bed-4354-b657-eb464aea0a05@aws4873-91dd.ir-learn.com:443?path=%2FCpanel%2FApi%2FLogs%2Fkey%3Dqsjvsuzh7tr36o8vl73a4fd8s5el137j6j78n5e04ii7rkfuzq68npefs7w12gzx&security=tls&alpn=http%2F1.1&encryption=none&insecure=0&fp=chrome&type=ws&allowInsecure=0&sni=aws4873-91dd.ir-learn.com#%F0%9F%87%AC%F0%9F%87%A7%20%D8%A8%D8%B1%DB%8C%D8%AA%D8%A7%D9%86%DB%8C%D8%A7%202
+3. 🇺🇸 آمریکا 3 — iran_home_ok — 2302ms — 0.02 Mbps
+trojan://SvCfTrojanbcdd0a945ddc@proxy.csctvawtfagent.com:443?path=/trojan-cf&security=tls&insecure=0&host=proxy.csctvawtfagent.com&fp=chrome&type=ws&allowInsecure=0&sni=proxy.csctvawtfagent.com#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%203

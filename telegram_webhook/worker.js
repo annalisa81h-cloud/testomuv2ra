@@ -644,16 +644,16 @@ export const WORKER_BASE_URL =
 // Only the personal mine/<token> sub stays on this Worker.
 export function githubSubPath(path) {
   const p = String(path);
-  if (p === "all" || p === "alive") return `subs/${p}.txt`;
+  if (p === "all" || p === "alive") return `subs/${p}`;
   let m = p.match(/^type\/([a-z0-9]+)$/);
   if (m && CONFIG_TYPES.some(([k]) => k === m[1]))
-    return `subs/type/${m[1]}.txt`;
+    return `subs/type/${m[1]}`;
   m = p.match(/^([A-Z]{2}|\?\?)(?:\/([a-z0-9]+))?$/);
   if (m) {
     const name = m[1] === "??" ? "unknown" : m[1];
-    if (!m[2]) return `subs/country/${name}.txt`;
+    if (!m[2]) return `subs/country/${name}`;
     if (CONFIG_TYPES.some(([k]) => k === m[2]))
-      return `subs/country-type/${name}-${m[2]}.txt`;
+      return `subs/country-type/${name}-${m[2]}`;
   }
   return "";
 }
@@ -718,6 +718,18 @@ export function sanitizeConfigForSub(raw) {
   if(fp&&!["chrome","firefox","safari","ios","android","edge","360","qq","random","randomized"].includes(fp))u.searchParams.delete("fp");
   const flow=u.searchParams.get("flow")||"";
   if(flow&&flow!=="xtls-rprx-vision")u.searchParams.delete("flow");
+  if(sec==="reality"){
+    if(!/^[A-Za-z0-9_-]{43}$/.test(u.searchParams.get("pbk")||""))return "";
+    const sid=u.searchParams.get("sid")||"";
+    if(sid&&!/^[0-9a-fA-F]{2,16}$/.test(sid))return "";
+  }
+  if(!["none","http"].includes(u.searchParams.get("headerType")||"none"))u.searchParams.delete("headerType");
+  if(!["auto","gun","multi","packet-up","stream-one","stream-up"].includes(u.searchParams.get("mode")||"auto"))u.searchParams.delete("mode");
+  for(const k of ["allowInsecure","insecure"]){
+    const v=(u.searchParams.get(k)||"").toLowerCase();
+    if(v==="true")u.searchParams.set(k,"1");
+    if(v==="false")u.searchParams.set(k,"0");
+  }
   if(scheme==="vless"&&!u.searchParams.has("encryption"))u.searchParams.set("encryption","none");
   u.hash="";
   const out=u.toString();

@@ -4811,6 +4811,24 @@ def sanitize_config_for_sub(raw):
     sec = (pdict.get("security") or "").lower()
     if sec and sec not in ("none", "tls", "reality"):
         return ""
+    if sec == "reality":
+        # Reality without a valid public key / short id is
+        # unimportable in v2rayNG and can fail the whole sub.
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}",
+                            pdict.get("pbk") or ""):
+            return ""
+        sid = pdict.get("sid") or ""
+        if sid and not re.fullmatch(r"[0-9a-fA-F]{2,16}", sid):
+            return ""
+    if (pdict.get("headerType") or "none") not in ("none", "http"):
+        params = [(k, v) for k, v in params if k != "headerType"]
+    if (pdict.get("mode") or "auto") not in (
+            "auto", "gun", "multi", "packet-up", "stream-one",
+            "stream-up"):
+        params = [(k, v) for k, v in params if k != "mode"]
+    params = [(k, {"true": "1", "false": "0"}.get(v.lower(), v)
+               if k in ("allowInsecure", "insecure") else v)
+              for k, v in params]
     fp = (pdict.get("fp") or "").lower()
     if fp and fp not in _SUB_FP:
         params = [(k, v) for k, v in params if k != "fp"]
@@ -4909,6 +4927,11 @@ def build_github_sub_files(payload):
     for type_key in CATALOG_TYPE_KEYS:
         files["subs/type/%s.txt" % type_key] = subscription_body(
             [r[3] for r in rows if r[1] == type_key])
+    # No-extension alias for every sub (…/subs/country/DE):
+    # میلاد asked for URLs without .txt; .txt stays as the
+    # confirmed-working form. Same body, both updated per scan.
+    for rel in list(files):
+        files[rel[:-4]] = files[rel]
     return files
 
 
@@ -4930,8 +4953,6 @@ def write_github_sub_files(payload, directory):
     subs_dir = os.path.join(directory, "subs")
     for root, _dirs, names in os.walk(subs_dir):
         for name in names:
-            if not name.endswith(".txt"):
-                continue
             rel = os.path.relpath(os.path.join(root, name), directory)
             if rel.replace(os.sep, "/") not in files:
                 os.remove(os.path.join(root, name))

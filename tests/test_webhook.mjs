@@ -773,16 +773,16 @@ console.log("type filter tests passed");
   assert.ok(decoded.includes("de.example.com"));
   // All subs are GitHub-hosted; only mine/<token> stays on Worker.
   const gh = "https://raw.githubusercontent.com/annalisa81h-cloud/testomuv2ra/main";
-  assert.equal(subUrl({}, "DE"), `${gh}/subs/country/DE.txt`);
-  assert.equal(subUrl({}, "FI"), `${gh}/subs/country/FI.txt`);
-  assert.equal(subUrl({}, "??"), `${gh}/subs/country/unknown.txt`);
-  assert.equal(subUrl({}, "all"), `${gh}/subs/all.txt`);
-  assert.equal(subUrl({}, "alive"), `${gh}/subs/alive.txt`);
+  assert.equal(subUrl({}, "DE"), `${gh}/subs/country/DE`);
+  assert.equal(subUrl({}, "FI"), `${gh}/subs/country/FI`);
+  assert.equal(subUrl({}, "??"), `${gh}/subs/country/unknown`);
+  assert.equal(subUrl({}, "all"), `${gh}/subs/all`);
+  assert.equal(subUrl({}, "alive"), `${gh}/subs/alive`);
   for (const t of ["plain","reality","ws","grpc","xhttp","trojan",
                    "vmess","ss","hysteria2","other"])
-    assert.equal(subUrl({}, `type/${t}`), `${gh}/subs/type/${t}.txt`);
+    assert.equal(subUrl({}, `type/${t}`), `${gh}/subs/type/${t}`);
   assert.equal(subUrl({}, "DE/reality"),
-    `${gh}/subs/country-type/DE-reality.txt`);
+    `${gh}/subs/country-type/DE-reality`);
   assert.match(subUrl({}, "mine/abc"), /workers\.dev\/sub\/mine\/abc$/);
   // Endpoint shape with mocked catalog (GitHub contents fetch).
   const catalog = { generated_at: "2026-12-26T00:00:00Z", total: 4,

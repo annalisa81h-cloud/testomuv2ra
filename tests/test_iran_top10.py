@@ -2035,21 +2035,28 @@ class GithubSubTest(unittest.TestCase):
         self.assertNotIn("اسم", lines[0])
         # Every sub is built: all/alive, country, all 10 types and
         # all 10 country+type combos (empty ones included).
-        self.assertEqual(len(files), 2 + 1 + 10 + 10)
+        self.assertEqual(len(files), 2 * (2 + 1 + 10 + 10))
         self.assertIn("subs/all.txt", files)
         self.assertIn("subs/alive.txt", files)
         for t in run_scan.CATALOG_TYPE_KEYS:
             self.assertIn("subs/type/%s.txt" % t, files)
             self.assertIn("subs/country-type/DE-%s.txt" % t, files)
         self.assertEqual(files["subs/type/reality.txt"], "")
+        # No-extension alias of every sub, identical body.
+        self.assertEqual(files["subs/country/DE"], body)
+        self.assertEqual(files["subs/all"], files["subs/all.txt"])
         with tempfile.TemporaryDirectory() as tmp:
             stale = os.path.join(tmp, "subs/country/ZZ.txt")
+            stale_noext = os.path.join(tmp, "subs/country/YY")
             os.makedirs(os.path.dirname(stale))
             open(stale, "w").write("old")
+            open(stale_noext, "w").write("old")
             written = run_scan.write_github_sub_files(payload, tmp)
             self.assertEqual(written["subs/country/DE.txt"], 1)
             self.assertEqual(len(written), len(files))
             self.assertFalse(os.path.exists(stale))
+            self.assertFalse(os.path.exists(stale_noext))
+            self.assertEqual(written["subs/country/DE"], 1)
             for rel in files:
                 self.assertTrue(os.path.exists(os.path.join(tmp, rel)))
 

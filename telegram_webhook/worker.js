@@ -644,14 +644,45 @@ export function subUrl(env, path) {
     .map(encodeURIComponent).join("/");
   return `${base}/sub/${encoded}`;
 }
-export function subscriptionBody(items) {
+export function sanitizeConfigForSub(raw) {
+  let cfg = String(raw || "").trim();
+  if (!cfg || /[\r\n]/.test(cfg) || cfg.length > 2048) return "";
+  const scheme = cfg.split("://")[0].toLowerCase();
+  if (!["vless","vmess","trojan","ss","hysteria2","hy2"].includes(scheme)) return "";
+  // Encode fragment (name) so Persian/emoji/space names cannot break clients.
+  const hash = cfg.indexOf("#");
+  if (hash >= 0) {
+    let name = cfg.slice(hash + 1);
+    try { name = decodeURIComponent(name); } catch {}
+    cfg = cfg.slice(0, hash) + "#" + encodeURIComponent(name.slice(0, 80));
+  }
+  if (/[^\x00-\x7F]| /.test(cfg)) return "";
+  if (scheme === "vmess") {
+    try {
+      const payload = cfg.slice(8).split("#")[0];
+      const j = JSON.parse(atob(payload.replace(/-/g,"+").replace(/_/g,"/")));
+      if (!j.add || !j.port) return "";
+    } catch { return ""; }
+  } else if (scheme === "ss") {
+    if (!cfg.includes("@")) return "";
+    try { const u = new URL(cfg); if (!u.hostname || !u.port) return ""; } catch { return ""; }
+  } else {
+    try { const u = new URL(cfg); if (!u.hostname || !u.port) return ""; } catch { return ""; }
+  }
+  return cfg;
+}
+export function subscriptionLines(items, limit = 300) {
   const seen = new Set(); const lines = [];
   for (const item of items || []) {
-    const cfg = String(item?.config || "").trim();
-    // A newline inside one config would inject extra sub lines.
-    if (!cfg || /[\r\n]/.test(cfg) || seen.has(cfg)) continue;
+    const cfg = sanitizeConfigForSub(item?.config);
+    if (!cfg || seen.has(cfg)) continue;
     seen.add(cfg); lines.push(cfg);
+    if (lines.length >= limit) break;
   }
+  return lines;
+}
+export function subscriptionBody(items, limit = 300) {
+  const lines = subscriptionLines(items, limit);
   const bytes = new TextEncoder().encode(lines.join("\n"));
   let bin = "";
   for (let i = 0; i < bytes.length; i += 8192) {
@@ -698,7 +729,7 @@ export async function handleSubscription(request, env, fetchImpl = fetch) {
     return new Response(subscriptionBody(items), { headers: {
       "content-type": "text/plain; charset=utf-8",
       "cache-control": "private, no-store",
-      "profile-title": "My-Passed-Configs",
+      "profile-title": "base64:" + btoa("My-Passed-Configs"),
       "x-config-count": String(items.length) } });
   }
   let parts;
@@ -727,7 +758,8 @@ export async function handleSubscription(request, env, fetchImpl = fetch) {
     const all = catalogAllItems(payload, { country, type });
     const items = filterSubscriptionItems(all, { country, type })
       .filter((item) => !aliveOnly || isIranQualified(item))
-      .slice(0, country || type || aliveOnly ? 20000 : 5000);
+      .slice(0, Math.min(5000, Math.max(10,
+        parseInt(url.searchParams.get("limit") || "300", 10) || 300)));
     const plain = url.searchParams.get("format") === "plain";
     if (!items.length) {
       return new Response("No configs in this subscription yet. Try again after the next scan.", {
@@ -735,15 +767,23 @@ export async function handleSubscription(request, env, fetchImpl = fetch) {
         headers: { "content-type": "text/plain; charset=utf-8",
           "cache-control": "no-store", "x-config-count": "0" } });
     }
+    const lines = subscriptionLines(items, items.length);
+    if (!lines.length) {
+      return new Response("No valid configs in this subscription yet.", {
+        status: 404, headers: { "content-type": "text/plain; charset=utf-8",
+          "cache-control": "no-store", "x-config-count": "0" } });
+    }
     return new Response(plain
-      ? items.map((i) => i.config).join("\n")
-      : subscriptionBody(items), {
+      ? lines.join("\n")
+      : subscriptionBody(items, items.length), {
       headers: {
         "content-type": "text/plain; charset=utf-8",
-        "cache-control": "public, max-age=300",
-        "profile-title": title,
+        "cache-control": "public, max-age=60",
+        "profile-title": "base64:" + btoa(title),
         "profile-update-interval": "24",
-        "x-config-count": String(items.length),
+        "x-config-count": String(lines.length),
+        "subscription-userinfo": "upload=0; download=0; total=0; expire=0",
+        "content-disposition": `attachment; filename="${title}.txt"`,
       },
     });
   } catch {

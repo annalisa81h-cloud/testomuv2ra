@@ -56,7 +56,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-catalog-gzip-24"
+SCAN_VERSION = "2026-12-26-bot-quality-25"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -4300,18 +4300,41 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
         links = [x for x in str(entry.get("links") or "").split("\n") if x]
         flags = str(entry.get("flags") or "")
         types = str(entry.get("types") or "")
-        by_type = {}
-        for i, link in enumerate(links):
-            by_type.setdefault(types[i] if i < len(types) else "9",
-                               []).append(i)
+        def _flag(i):
+            return flags[i] if i < len(flags) else "0"
+        def _type(i):
+            return types[i] if i < len(types) else "9"
         picked = []
+        seen_pick = set()
+        def _take(idxs):
+            for i in idxs:
+                if len(picked) >= 300:
+                    return
+                if i not in seen_pick:
+                    seen_pick.add(i); picked.append(i)
+        # Alive plain first, then alive others, then TCP-only:
+        # plain-first must not be diluted by type round-robin.
+        _take([i for i in range(len(links))
+               if _flag(i) == "2" and _type(i) == "0"])
+        _take([i for i in range(len(links)) if _flag(i) == "2"])
+        _take([i for i in range(len(links)) if _flag(i) == "1"])
+        # Remaining slots: per-type round-robin so Reality/gRPC
+        # subs are never empty when the catalog has them.
+        by_type = {}
+        for i in range(len(links)):
+            if i not in seen_pick:
+                by_type.setdefault(_type(i), []).append(i)
         while len(picked) < min(300, len(links)):
             progressed = False
             for idxs in by_type.values():
                 if idxs and len(picked) < 300:
-                    picked.append(idxs.pop(0)); progressed = True
+                    i = idxs.pop(0)
+                    seen_pick.add(i); picked.append(i); progressed = True
             if not progressed:
                 break
+        picked.sort(key=lambda i: (
+            0 if _flag(i) == "2" else 1 if _flag(i) == "1" else 2,
+            0 if _type(i) == "0" else 1, i))
         embedded[code] = {
             **{k: entry.get(k) for k in
                ("code", "name_fa", "flag", "count", "alive_count")},
@@ -4323,6 +4346,8 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
             "embedded_count": len(picked),
         }
     payload["countries"] = embedded
+    payload["embedded_total"] = sum(
+        e.get("embedded_count", 0) for e in embedded.values())
     json_text = json.dumps(payload, ensure_ascii=False, indent=2) + chr(10)
     by_country_text = json.dumps(
         by_country, ensure_ascii=False, separators=(",", ":")) + chr(10)
@@ -4356,9 +4381,9 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     # inside latest_top10.json which is committed every scan.
     _qp = [r for r in (qualified_pool or [])
            if getattr(r, "tunnel_ok", False)]
-    _qp.sort(key=lambda r: (1 if getattr(r, "is_previous", False) else 0,
-                            quality_band(r), pattern_tier(r.config),
-                            -effective_speed(r)))
+    _qp.sort(key=lambda r: (pattern_tier(r.config),
+                            1 if getattr(r, "is_previous", False) else 0,
+                            quality_band(r), -effective_speed(r)))
     payload["alive_pool"] = _payload_items(_qp, limit=200)
     payload["qualified_pool"] = payload["alive_pool"]
     payload["alive_count"] = len(_qp)
@@ -4410,14 +4435,12 @@ def top10_reply_keyboard():
     """
     return {
         "keyboard": [[{"text": TOP10_BUTTON_TEXT},
-                      {"text": "۵۰ کانفیگ"}],
-                     [{"text": PROXY_BUTTON_TEXT},
-                      {"text": COUNTRIES_BUTTON_TEXT}],
-                     [{"text": "تست از اینترنت من",
-                       "web_app": {"url":
-                           "https://iran-config-scanner-bot"
-                           ".annalisa81h.workers.dev/test"}},
-                      {"text": "۵۰ تای برتر اینترنت من"}]],
+                      {"text": PROXY_BUTTON_TEXT}],
+                     [{"text": "۵۰ کانفیگ"},
+                      {"text": "۵۰ تای برتر اینترنت من"}],
+                     [{"text": COUNTRIES_BUTTON_TEXT},
+                      {"text": "نوع کانفیگ"}],
+                     [{"text": "تست از اینترنت من"}]],
         "resize_keyboard": True,
         "is_persistent": True,
     }
@@ -4935,6 +4958,22 @@ def main(argv=None):
     log("Catalog: %d configs in %d countries (%d alive-tested)"
         % (catalog["total"], len(catalog["countries"]),
            catalog["alive_total"]))
+    # Catalog shrink gate: a partial fetch/geo failure must not
+    # overwrite a good catalog and then lock in for ~20h via the
+    # daily guard. Keep previous files and fail the run instead.
+    try:
+        with open(os.path.join(BASE, LATEST_TOP10_JSON),
+                  encoding="utf-8") as _fh:
+            _prev_total = int(json.load(_fh).get("catalog_total") or 0)
+    except Exception:
+        _prev_total = 0
+    if _prev_total > 1000 and catalog["total"] < _prev_total * 0.5:
+        log("Catalog gate: new total %d < 50%% of previous %d; "
+            "keeping previous files" % (catalog["total"], _prev_total))
+        print(json.dumps({"ok": False, "skipped": "catalog_gate",
+                          "catalog_total": catalog["total"],
+                          "previous_total": _prev_total}))
+        return 2
     latest_payload = write_latest_top10(
         top10,
         [BASE, output_dir],

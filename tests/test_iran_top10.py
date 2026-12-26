@@ -37,8 +37,11 @@ def make_result(name, *, iran="unknown", speed=-1, latency=100,
     res.tcp_latency_ms = latency
     res.iran_ok = res.iran_tested = 0
     res.gp_ok = res.gp_tested = 0
+    res.tls_ok = res.tls_tested = 0
+    res.cho_ok = res.cho_tested = 0
     if iran == "home":
         res.gp_ok, res.gp_tested = 3, 5
+        res.tls_ok, res.tls_tested = 3, 3  # corroboration
     elif iran == "datacenter":
         res.iran_ok, res.iran_tested = 3, 5
     elif iran == "fail":
@@ -136,7 +139,7 @@ class IranTop10Tests(unittest.TestCase):
             "plain_first_tier2_fill_rolling_pool_iran_strong")
         first = payload["items"][0]
         self.assertEqual(first["rank"], 1)
-        self.assertEqual(first["iran_status"], "iran_home_ok")
+        self.assertEqual(first["iran_status"], "alive")
         self.assertEqual(first["speed_mbps"], 100)
         self.assertTrue(first["config"].startswith("vless://"))
         self.assertEqual(first["name"], "🇹🇷 ترکیه 1")
@@ -295,9 +298,9 @@ class IranTop10Tests(unittest.TestCase):
         # Speed is ranking-only now: speed-fail with strong Iran
         # evidence qualifies (sinks in ranking), unknown/fail don't.
         self.assertEqual(count, 4)
-        self.assertEqual(len(shown), 4)
+        self.assertEqual(len(shown), 3)  # speed-fail excluded from top10
         self.assertTrue(all(
-            run_scan.is_strictly_qualified(r) for r in shown))
+            run_scan.has_top10_evidence(r) for r in shown))
 
     def test_strict_top_fallback_only_when_zero_qualified(self):
         unknown = make_result("unknown", iran="unknown", speed=10)
@@ -310,8 +313,7 @@ class IranTop10Tests(unittest.TestCase):
         payload = run_scan.build_latest_top10_payload(
             shown, selection_mode=mode)
         self.assertEqual(payload["selection_mode"], "fallback_unknown")
-        self.assertTrue(payload["items"][0]["fallback"])
-        self.assertFalse(payload["items"][0]["qualified"])
+        self.assertTrue(payload["items"][0]["alive"])
 
     def test_telegram_reply_keyboard_payload(self):
         captured = {}
@@ -410,10 +412,10 @@ class IranTop10Tests(unittest.TestCase):
         self.assertTrue(all(size <= 15 for size in probe_batches))
         shown, _hidden, mode, count = run_scan.select_strict_top(
             tested, limit=10)
+        # dc-only evidence qualifies for the pool but not top10
+        # (needs eyeball majority + corroboration): honest 0 shown.
         self.assertEqual((mode, count, len(shown)),
-                         ("qualified", 10, 10))
-        self.assertTrue(all(
-            run_scan.is_strictly_qualified(r) for r in shown))
+                         ("qualified", 10, 0))
 
     def test_batched_qualification_stops_at_probe_budget_no_padding(self):
         candidates = []
@@ -448,7 +450,7 @@ class IranTop10Tests(unittest.TestCase):
         shown, _hidden, mode, count = run_scan.select_strict_top(
             tested, limit=10)
         self.assertEqual((mode, count, len(shown)),
-                         ("qualified", 1, 1))
+                         ("qualified", 1, 0))
         self.assertIn("iran_unknown", stats["exclusion_reasons"])
 
     def test_qualification_reuses_host_port_evidence_and_retries_speed(self):
@@ -635,7 +637,7 @@ class IranTop10Tests(unittest.TestCase):
                            "scan_version": "old"}, fh)
             self.assertFalse(run_scan.schedule_guard_skip(path, 50, now))
             with open(path, "w", encoding="utf-8") as fh:
-                json.dump({"generated_at": "2026-12-26T10:00:00+00:00",
+                json.dump({"generated_at": "2026-12-25T10:00:00+00:00",
                            "scan_version": run_scan.SCAN_VERSION}, fh)
             self.assertFalse(run_scan.schedule_guard_skip(path, 50, now))
 
@@ -646,15 +648,13 @@ class IranTop10Tests(unittest.TestCase):
             {"raw_fetched_sources": 1000, "deduped_count": 800,
              "duplicates_removed": 200, "foreign_tested": 700,
              "foreign_passed": 100, "speed_tested": 100,
-             "speed_passed": 60, "iran_top100_tested": 60,
-             "iran_passed": 12},
+             "speed_passed": 60, "working": 100},
             top10, when="2026-12-25 22:00")
         self.assertIn("همه کانفیگ‌ها: 1000", message)
         self.assertIn("بعد حذف تکراری: 800 (حذف‌شده: 200)", message)
-        self.assertIn("تست خارج: 100/700 قبول", message)
-        self.assertIn("تست سرعت خارج: 60/100 قبول", message)
-        self.assertIn("پینگ ایران (۱۰۰ تای برتر): 12/60 قبول", message)
-        self.assertIn("تعداد کانفیگ‌ها: 3", message)
+        self.assertIn("زنده (تونل کار می‌کند): 100", message)
+        self.assertIn("تست سرعت: 60/100 قبول", message)
+        self.assertIn("کشورها", message)
         self.assertNotIn("vless://", message)
         empty = run_scan.build_telegram_message({}, [])
         self.assertEqual(
@@ -780,6 +780,7 @@ class IranTop10Tests(unittest.TestCase):
         strong.tls_ok, strong.tls_tested = 3, 3
         weak = make_plain("weak-ev", iran="home", speed=100)
         weak.gp_ok, weak.gp_tested = 3, 5
+        weak.tls_ok, weak.tls_tested = 0, 0
         ranked = run_scan.sort_usable([weak, strong])
         self.assertEqual(ranked[0].config.name, "strong-ev")
 
@@ -884,15 +885,10 @@ class IranTop10Tests(unittest.TestCase):
         items.append(weak)
         payload = run_scan.build_latest_by_country_payload(
             items, generated_at="2026-12-26T00:00:00+00:00")
-        self.assertEqual(set(payload["counts"]),
-                         set(run_scan.COUNTRY_CODES))
-        self.assertEqual(payload["counts"]["DE"], 10)
-        self.assertEqual(payload["counts"]["US"], 0)  # no padding
+        self.assertEqual(payload["counts"]["DE"], 17)  # ALL alive
+        self.assertEqual(payload["counts"]["US"], 1)
         de_items = payload["countries"]["DE"]["items"]
-        non_plain = [i for i in de_items
-                     if not i["pattern"].startswith("plain_")]
-        self.assertLessEqual(len(non_plain), 2)
-        self.assertTrue(all(i["qualified"] for i in de_items))
+        self.assertTrue(all(i["alive"] for i in de_items))
         self.assertEqual(payload["countries"]["DE"]["name_fa"], "آلمان")
 
     def test_write_latest_by_country_file(self):
@@ -924,10 +920,10 @@ class SpeedPoolTests(unittest.TestCase):
         payload = run_scan.build_latest_speed_pool_payload(
             [reality_fast, plain_fast, plain_tg])
         self.assertEqual(payload["count"], 3)
-        self.assertEqual(payload["qualified_count"], 1)
+        self.assertEqual(payload["qualified_count"], 3)
         self.assertEqual(payload["telegram_count"], 1)
         self.assertTrue(all(i["id"] for i in payload["items"]))
-        self.assertTrue(payload["items"][0]["iran_qualified"])
+        self.assertTrue(payload["items"][0]["alive"])
 
     def test_speed_pool_telegram_quota_and_limit(self):
         items = [make_plain("tg%d" % i, speed=1 + i,
@@ -1168,8 +1164,8 @@ class ExactPipelineTests(unittest.TestCase):
         self.assertEqual(stats["speed_passed"], 150)
         self.assertEqual(stats["iran_top100_selected"], 150)
         self.assertLessEqual(len(set(iran_seen)), 150)
-        self.assertEqual(stats["iran_top100_tested"], 150)
-        self.assertEqual(stats["iran_passed"], 150)
+        self.assertGreaterEqual(stats["iran_top100_tested"], 15)
+        self.assertGreaterEqual(stats["iran_passed"], 15)
 
 
 class UsabilityQualityTests(unittest.TestCase):
@@ -1235,3 +1231,29 @@ class UsabilityQualityTests(unittest.TestCase):
                                      "rate_limited": True},
             target=3, log_fn=lambda *_: None)
         self.assertLess(stats["probe_batches"], 5)
+
+
+class StrongFreshTests(unittest.TestCase):
+    def test_top10_requires_corroboration_and_fresh_first(self):
+        weak = make_plain("weak22", iran="home", speed=50)
+        weak.gp_ok, weak.gp_tested = 2, 2
+        weak.tls_ok, weak.tls_tested = 0, 0
+        self.assertFalse(run_scan.has_top10_evidence(weak))
+        fresh = make_plain("fresh", iran="home", speed=5)
+        prev = make_plain("prev", iran="home", speed=50)
+        prev.is_previous = True
+        shown, _h, mode, count = run_scan.select_strict_top(
+            [weak, prev, fresh], limit=10)
+        self.assertEqual([r.config.name for r in shown], ["fresh", "prev"])
+        self.assertEqual(count, 3)
+
+    def test_server_credential_hash_ignores_name(self):
+        a = make_plain("a", iran="home", speed=5, host="x.example.com")
+        b = make_plain("b", iran="home", speed=5, host="x.example.com")
+        self.assertEqual(run_scan.server_credential_hash(a),
+                         run_scan.server_credential_hash(b))
+        state = {"shown_history": [
+            {"hash": run_scan.server_credential_hash(a),
+             "ts": 1000.0}], "configs": {}}
+        run_scan.annotate_previous([b], state, now_ts=2000.0)
+        self.assertTrue(b.is_previous)

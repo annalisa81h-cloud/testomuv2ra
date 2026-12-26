@@ -32,6 +32,9 @@ import {
   fetchSpeedPool,
   handleTestReport,
   testPageHtml,
+  configType,
+  typeKeyboard,
+  formatTypeMessages,
 } from "../telegram_webhook/worker.js";
 import { createHmac } from "node:crypto";
 
@@ -39,8 +42,8 @@ assert.equal(inlineKeyboard().inline_keyboard[0][0].callback_data, "top10");
 assert.deepEqual(replyKeyboard(), {
   keyboard: [[{ text: "دریافت ۱۰ کانفیگ برتر" }, { text: "پروکسی" }],
              [{ text: "۵۰ کانفیگ" }, { text: "۵۰ تای برتر اینترنت من" }],
-             [{ text: "کشورها" },
-              { text: "تست از اینترنت من",
+             [{ text: "کشورها" }, { text: "نوع کانفیگ" }],
+             [{ text: "تست از اینترنت من",
                 web_app: { url: "https://iran-config-scanner-bot.annalisa81h.workers.dev/test" } }]],
   resize_keyboard: true,
   is_persistent: true,
@@ -359,8 +362,8 @@ console.log("precomputed proxy tests passed");
   };
   const kb = countryKeyboard(byCountry);
   const flat = kb.inline_keyboard.flat();
-  assert.equal(flat.length, 10);
-  assert.match(flat.find((b) => b.callback_data === "country:DE").text, /\(2\)/);
+  assert.equal(flat.length, 1);
+  assert.match(flat.find((b) => b.callback_data === "country:DE:0").text, /\(2\)/);
   assert.match(formatCountryMessages(byCountry, "DE").join("\n"), /vless:\/\/de1/);
   assert.match(formatCountryMessages(byCountry, "US").join("\n"), /فعلاً/);
   assert.match(formatStatusMessage(
@@ -475,9 +478,9 @@ console.log("test-target tests passed");
     ["cfg8", "cfg9", "cfg10", "cfg11"]);
   const msgs = formatTop50Messages(pool);
   assert.equal(msgs.length, 2); // header + one chunk of 4
-  assert.match(msgs[0], /4 کانفیگ تأییدشده ایران/);
-  assert.match(msgs[0], /انباشته/);
-  assert.match(msgs[1], /✅ ایران/);
+  assert.match(msgs[0], /4 کانفیگ زنده/);
+  assert.match(msgs[0], /کاتالوگ روزانه/);
+  assert.match(msgs[1], /✅ زنده/);
   assert.match(msgs[1], /🇩🇪 آلمان DE — 88ms — 42\.00 Mbps/);
   assert.match(msgs[1], /<code>vless:\/\/uuid-8@/);
   assert.doesNotMatch(msgs.join(" "), /uuid-0@/);
@@ -634,8 +637,28 @@ console.log("test-target tests passed");
   assert.match(page, /VPN رو خاموش کن/);
   assert.match(page, /MTProto/);
   assert.match(page, /Telegram\.WebApp\.initData/);
-  assert.match(page, /Math\.min\(12/);
-  assert.match(page, /4000/);
+  assert.match(page, /Math\.min\(8/);
+  assert.match(page, /5000/); assert.match(page, /ms<2200/);
   assert.match(page, /barFill/);
 }
 console.log("top50/mytop50/initData tests passed");
+
+// Type filter: classification, counts, chunked messages.
+{
+  const items = [
+    { id: "a", alive: true, protocol: "vless", transport: "tcp", security: "tls", pattern: "plain_domain_sni", speed_mbps: 10, config: "vless://a", display_name: "A" },
+    { id: "b", alive: true, protocol: "vless", transport: "tcp", security: "reality", pattern: "reality_tcp", speed_mbps: 20, config: "vless://b", display_name: "B" },
+    { id: "c", alive: true, protocol: "vless", transport: "ws", security: "tls", pattern: "tls_transport", speed_mbps: 5, config: "vless://c", display_name: "C" },
+    { id: "d", alive: true, protocol: "trojan", transport: "grpc", security: "tls", pattern: "tls_transport", speed_mbps: 5, config: "trojan://d", display_name: "D" },
+    { id: "e", alive: true, protocol: "ss", transport: "tcp", security: "", pattern: "ss", speed_mbps: 5, config: "ss://e", display_name: "E" },
+    { id: "f", alive: true, protocol: "hysteria2", transport: "udp", security: "tls", pattern: "other", speed_mbps: 5, config: "hysteria2://f", display_name: "F" },
+    { id: "g", alive: true, protocol: "vmess", transport: "xhttp", security: "tls", pattern: "tls_transport", speed_mbps: 5, config: "vmess://g", display_name: "G" },
+  ];
+  assert.deepEqual(items.map(configType),
+    ["plain", "reality", "ws", "grpc", "ss", "hysteria2", "xhttp"]);
+  const kb = typeKeyboard(items).inline_keyboard.flat();
+  assert.ok(kb.some((b) => b.callback_data === "type:plain:0" && /\(1\)/.test(b.text)));
+  assert.match(formatTypeMessages(items, "reality").join("\n"), /vless:\/\/b/);
+  assert.doesNotMatch(formatTypeMessages(items, "reality").join("\n"), /vless:\/\/a/);
+}
+console.log("type filter tests passed");

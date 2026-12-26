@@ -36,6 +36,7 @@ const PROXY_BUTTON_TEXT = "پروکسی";
 const TOP50_BUTTON_TEXT = "۵۰ کانفیگ";
 const MYTOP50_BUTTON_TEXT = "۵۰ تای برتر اینترنت من";
 const COUNTRIES_BUTTON_TEXT = "کشورها";
+const TYPES_BUTTON_TEXT = "نوع کانفیگ";
 const TEST_BUTTON_TEXT = "تست از اینترنت من";
 const DEFAULT_TEST_PAGE_URL = "https://iran-config-scanner-bot.annalisa81h.workers.dev/test";
 const COUNTRY_CODES = ["US","GB","DE","FR","FI","NL","CA","SE","CH","TR"];
@@ -69,8 +70,8 @@ export function replyKeyboard(env = {}) {
   return {
     keyboard: [[{ text: BUTTON_TEXT }, { text: PROXY_BUTTON_TEXT }],
                [{ text: TOP50_BUTTON_TEXT }, { text: MYTOP50_BUTTON_TEXT }],
-               [{ text: COUNTRIES_BUTTON_TEXT },
-                { text: TEST_BUTTON_TEXT, web_app: { url: env.TEST_PAGE_URL || DEFAULT_TEST_PAGE_URL } }]],
+               [{ text: COUNTRIES_BUTTON_TEXT }, { text: TYPES_BUTTON_TEXT }],
+               [{ text: TEST_BUTTON_TEXT, web_app: { url: env.TEST_PAGE_URL || DEFAULT_TEST_PAGE_URL } }]],
     resize_keyboard: true,
     is_persistent: true,
   };
@@ -174,8 +175,10 @@ export function itemId(item) {
 }
 
 export function isIranQualified(item) {
-  return item?.iran_qualified === true
-    || /_ok$/.test(String(item?.iran_status || ""));
+  // Pivot: alive (tunnel works) is the gate; no Iran probing.
+  return item?.alive === true || item?.qualified === true
+    || item?.iran_qualified === true
+    || item?.iran_status === "alive";
 }
 
 export function effectiveSpeed(item) {
@@ -196,17 +199,30 @@ export function qualityBand(item) {
   return 2;
 }
 export function isUsableQualified(item) {
-  // میلاد: the 50 must ALL be Iran-qualified + usable speed/
-  // YouTube. Speed-pool filler is only for his browser ping test.
-  return isIranQualified(item) && qualityBand(item) < 3
-    && (effectiveSpeed(item) >= 2 || item?.youtube_ok);
+  return isIranQualified(item) && qualityBand(item) < 3;
+}
+const PATTERN_RANK = { plain_domain_sni: 0, plain_ip_no_sni: 1,
+  tls_transport: 2, tls_other: 3, ss: 4, reality_tcp: 5,
+  reality_other: 6, other: 7 };
+export function aliveRank(item) {
+  return [item?.is_previous ? 1 : 0, qualityBand(item),
+    PATTERN_RANK[item?.pattern] ?? 7,
+    String(item?.source || "").startsWith("TG:") ? 0 : 1,
+    -effectiveSpeed(item)];
 }
 export function sortTop50Items(items) {
-  const list = (Array.isArray(items) ? [...items] : [])
-    .filter(isUsableQualified);
-  return list.sort((a, b) =>
-    (qualityBand(a) - qualityBand(b))
-    || (effectiveSpeed(b) - effectiveSpeed(a)));
+  const seen = new Set(); const list = [];
+  for (const item of (Array.isArray(items) ? items : [])
+      .filter(isUsableQualified)) {
+    const key = itemId(item);
+    if (seen.has(key)) continue;
+    seen.add(key); list.push(item);
+  }
+  return list.sort((a, b) => {
+    const ra = aliveRank(a), rb = aliveRank(b);
+    for (let i = 0; i < ra.length; i += 1) if (ra[i] !== rb[i]) return ra[i] - rb[i];
+    return 0;
+  });
 }
 
 function speedText(item) {
@@ -225,8 +241,8 @@ function countryText(item) {
 }
 
 export function formatConfigEntry(item, index, myMs = null) {
-  const label = isIranQualified(item)
-    ? "✅ ایران" : "⚡ تست سرعت";
+  const label = (isIranQualified(item) ? "✅ زنده" : "⚡ تست سرعت")
+    + (item?.is_previous ? " — ♻️ قبلی/تکراری" : "");
   const country = countryText(item);
   const mine = myMs == null ? "" : ` — پینگ اینترنت تو: ${pingText(myMs)}`;
   return `<b>${index + 1}. ${escapeHtml(item.display_name || item.name || "کانفیگ")}</b>\n` +
@@ -240,14 +256,13 @@ export const CONFIG_CHUNK_SIZE = 5;
 export function formatTop50Messages(payload) {
   const items = sortTop50Items(payload?.items).slice(0, 50);
   if (!items.length) {
-    return ["فعلاً کانفیگی در آخرین اسکن پیدا نشده. بعد از اسکن بعدی دوباره دکمه «۵۰ کانفیگ» رو بزن."];
+    return ["فعلاً کانفیگ زنده‌ای در کاتالوگ روزانه نیست. بعد از به‌روزرسانی روزانه دوباره دکمه «۵۰ کانفیگ» رو بزن."];
   }
   const qualified = items.length;
   const messages = [
-    `🏆 <b>${items.length} کانفیگ تأییدشده ایران</b> ` +
-    `(پینگ ایران + سرعت/یوتیوب قابل استفاده)` +
+    `🏆 <b>${items.length} کانفیگ زنده</b> (سریع‌ترین‌ها، تازه‌ها اول)` +
     (items.length < 50
-      ? `\nفعلاً ${items.length} تا تأیید شده؛ بقیه در اسکن‌های بعدی انباشته می‌شن و با کانفیگ تأییدنشده پر نمی‌کنم.`
+      ? `\nفعلاً ${items.length} کانفیگ زنده در کاتالوگ روزانه هست.`
       : "") + `\n` +
     `آخرین اسکن: <code>${escapeHtml(payload.generated_at || "نامشخص")}</code>`,
   ];
@@ -290,29 +305,110 @@ export function parseSingleCallback(data) {
 
 export function countryKeyboard(payload) {
   const countries = payload?.countries || {};
-  const rows = [];
-  let row = [];
-  for (const code of COUNTRY_CODES) {
+  const codes = Object.keys(countries)
+    .filter((c) => (countries[c]?.count ?? countries[c]?.items?.length ?? 0) > 0)
+    .sort((a, b) => (countries[b].count || 0) - (countries[a].count || 0));
+  const rows = []; let row = [];
+  for (const code of codes.slice(0, 40)) {
     const entry = countries[code] || {};
     const count = entry.count ?? entry.items?.length ?? 0;
-    row.push({
-      text: `${entry.flag || ""} ${entry.name_fa || code} (${count})`.trim(),
-      callback_data: `country:${code}`,
-    });
+    row.push({ text: `${entry.flag || ""} ${entry.name_fa || code} (${count})`.trim(),
+      callback_data: `country:${code}:0` });
     if (row.length === 2) { rows.push(row); row = []; }
   }
   if (row.length) rows.push(row);
   return { inline_keyboard: rows };
 }
 
-export function formatCountryMessages(payload, code) {
+export function formatCountryMessages(payload, code, offset = 0) {
   const entry = payload?.countries?.[code];
-  const items = Array.isArray(entry?.items) ? entry.items.slice(0, 10) : [];
+  const all = Array.isArray(entry?.items) ? entry.items : [];
+  const items = all.slice(offset, offset + 50);
   if (!items.length) {
-    return [`برای ${entry?.flag || ""} ${entry?.name_fa || code} فعلاً کانفیگ تأییدشده‌ای در آخرین اسکن نیست؛ بعد از اسکن بعدی دوباره امتحان کن.`];
+    return [`برای ${entry?.flag || ""} ${entry?.name_fa || code} فعلاً کانفیگ زنده‌ای در کاتالوگ روزانه نیست.`];
   }
-  const header = `${entry.flag || ""} <b>${items.length} کانفیگ ${escapeHtml(entry.name_fa || code)}</b>\nآخرین اسکن: <code>${escapeHtml(payload.generated_at || "نامشخص")}</code>`;
-  return [header, ...formatTop10Messages({ items }).slice(1)];
+  const header = `${entry.flag || ""} <b>کانفیگ‌های زنده ${escapeHtml(entry.name_fa || code)}</b> — ${offset + 1} تا ${offset + items.length} از ${all.length}\nبه‌روزرسانی روزانه: <code>${escapeHtml(payload.generated_at || "نامشخص")}</code>`;
+  const messages = [header];
+  for (let i = 0; i < items.length; i += CONFIG_CHUNK_SIZE) {
+    messages.push(items.slice(i, i + CONFIG_CHUNK_SIZE)
+      .map((item, j) => formatConfigEntry(item, offset + i + j)).join("\n\n"));
+  }
+  return messages;
+}
+export function countryMoreKeyboard(code, offset, total) {
+  if (offset + 50 >= total) return null;
+  return { inline_keyboard: [[{ text: `۵۰ تای بعدی (${offset + 51} تا ${Math.min(offset + 100, total)} از ${total})`,
+    callback_data: `country:${code}:${offset + 50}` }]] };
+}
+
+export const CONFIG_TYPES = [
+  ["plain", "TCP+TLS ساده"], ["reality", "Reality"], ["ws", "WS"],
+  ["grpc", "gRPC"], ["xhttp", "XHTTP/HTTPUpgrade"],
+  ["trojan", "Trojan"], ["vmess", "VMess"], ["ss", "Shadowsocks"],
+  ["hysteria2", "Hysteria2"], ["other", "سایر"],
+];
+export function configType(item) {
+  const proto = String(item?.protocol || "").toLowerCase();
+  const transport = String(item?.transport || "").toLowerCase();
+  const security = String(item?.security || "").toLowerCase();
+  const pattern = String(item?.pattern || "");
+  if (proto === "hysteria2" || proto === "hy2") return "hysteria2";
+  if (proto === "ss") return "ss";
+  if (transport === "grpc") return "grpc";
+  if (transport === "xhttp" || transport === "httpupgrade") return "xhttp";
+  if (transport === "ws") return "ws";
+  if (security === "reality" || pattern.startsWith("reality")) return "reality";
+  if (pattern.startsWith("plain_")) return "plain";
+  if (proto === "trojan") return "trojan";
+  if (proto === "vmess") return "vmess";
+  if (transport === "tcp" && security === "tls") return "plain";
+  return "other";
+}
+export function groupByType(items) {
+  const groups = {};
+  for (const item of sortTop50Items(items || [])) {
+    const t = configType(item);
+    (groups[t] = groups[t] || []).push(item);
+  }
+  // sortTop50Items caps at usable; alive catalog may exceed: include rest
+  const seen = new Set(Object.values(groups).flat().map(itemId));
+  for (const item of (items || []).filter(isIranQualified)) {
+    if (seen.has(itemId(item))) continue;
+    seen.add(itemId(item));
+    const t = configType(item);
+    (groups[t] = groups[t] || []).push(item);
+  }
+  return groups;
+}
+export function typeKeyboard(items) {
+  const groups = groupByType(items);
+  const rows = []; let row = [];
+  for (const [key, label] of CONFIG_TYPES) {
+    const count = groups[key]?.length || 0;
+    if (!count) continue;
+    row.push({ text: `${label} (${count})`, callback_data: `type:${key}:0` });
+    if (row.length === 2) { rows.push(row); row = []; }
+  }
+  if (row.length) rows.push(row);
+  return { inline_keyboard: rows };
+}
+export function formatTypeMessages(items, type, offset = 0, generatedAt = "") {
+  const label = (CONFIG_TYPES.find(([k]) => k === type) || [type, type])[1];
+  const all = groupByType(items)[type] || [];
+  const chunk = all.slice(offset, offset + 50);
+  if (!chunk.length) return [`کانفیگ زنده‌ای از نوع ${label} در کاتالوگ روزانه نیست.`];
+  const messages = [`<b>کانفیگ‌های زنده ${escapeHtml(label)}</b> — ${offset + 1} تا ${offset + chunk.length} از ${all.length}` +
+    (generatedAt ? `\nبه‌روزرسانی روزانه: <code>${escapeHtml(generatedAt)}</code>` : "")];
+  for (let i = 0; i < chunk.length; i += CONFIG_CHUNK_SIZE) {
+    messages.push(chunk.slice(i, i + CONFIG_CHUNK_SIZE)
+      .map((item, j) => formatConfigEntry(item, offset + i + j)).join("\n\n"));
+  }
+  return messages;
+}
+export function typeMoreKeyboard(type, offset, total) {
+  if (offset + 50 >= total) return null;
+  return { inline_keyboard: [[{ text: `۵۰ تای بعدی (${offset + 51} تا ${Math.min(offset + 100, total)} از ${total})`,
+    callback_data: `type:${type}:${offset + 50}` }]] };
 }
 
 export function githubContentsUrl(env, filePath) {
@@ -716,8 +812,13 @@ export class ProxyStore {
               pattern: FEEDBACK_PATTERNS.has(r?.pattern) ? r.pattern : "unknown" });
           }
         }
+        const prev = await this.state.storage.get(`user:${userHash}`);
+        for (const t of (prev?.top || [])) {
+          const cur = bestById.get(t.id);
+          if (!cur || t.ms < cur.ms) bestById.set(t.id, t);
+        }
         const top = [...bestById.values()]
-          .sort((a, b) => a.ms - b.ms).slice(0, 50);
+          .sort((a, b) => a.ms - b.ms).slice(0, 100);
         await this.state.storage.put(`user:${userHash}`, {
           updated_at: new Date().toISOString(), asn, top,
           tested: reports.length, ok_count: okCount,
@@ -1021,17 +1122,16 @@ export async function fetchSpeedPool(env, fetchImpl = fetch) {
 }
 
 async function fetchByCountry(env, fetchImpl = fetch) {
-  try {
-    return await fetchGithubJson(
-      env, env.BY_COUNTRY_PATH || "latest_by_country.json", fetchImpl);
-  } catch (_error) {
-    // Fallback: country lists embedded in latest_top10.json.
-    const top10 = await fetchLatestTop10(env, fetchImpl);
-    if (!top10.countries) throw _error;
+  // Embedded catalog in latest_top10.json is committed every scan
+  // and is the freshest; separate file is fallback.
+  const top10 = await fetchLatestTop10(env, fetchImpl);
+  if (top10.countries && Object.keys(top10.countries).length) {
     return { generated_at: top10.generated_at,
              counts: top10.country_counts || {},
              countries: top10.countries };
   }
+  return fetchGithubJson(
+    env, env.BY_COUNTRY_PATH || "latest_by_country.json", fetchImpl);
 }
 
 async function sendConfigMessages(env, chatId, messages, items, fetchImpl) {
@@ -1065,9 +1165,24 @@ async function sendLatestTop10(env, chatId, fetchImpl) {
   }
 }
 
+export async function fetchAliveCatalog(env, fetchImpl = fetch) {
+  const top10 = await fetchLatestTop10(env, fetchImpl);
+  const items = [];
+  const push = (list) => { if (Array.isArray(list)) items.push(...list); };
+  push(top10.alive_pool); push(top10.qualified_pool); push(top10.items);
+  push(top10.speed_pool);
+  for (const entry of Object.values(top10.countries || {})) push(entry?.items);
+  if (!items.length) {
+    const pool = await fetchSpeedPool(env, fetchImpl);
+    return { generated_at: pool.generated_at, items: pool.items || [] };
+  }
+  return { generated_at: top10.generated_at, items,
+           countries: top10.countries, country_counts: top10.country_counts };
+}
+
 async function sendTop50(env, chatId, fetchImpl) {
   try {
-    const payload = await fetchSpeedPool(env, fetchImpl);
+    const payload = await fetchAliveCatalog(env, fetchImpl);
     const items = sortTop50Items(payload.items).slice(0, 50);
     const messages = formatTop50Messages(payload);
     for (let i = 0; i < messages.length; i += 1) {
@@ -1102,7 +1217,7 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
     return { ok: true, action: "mytop50_empty", count: 0 };
   }
   try {
-    const payload = await fetchSpeedPool(env, fetchImpl);
+    const payload = await fetchAliveCatalog(env, fetchImpl);
     const byId = new Map((payload.items || []).map((i) => [itemId(i), i]));
     const entries = [...stored.top]
       .sort((a, b) => a.ms - b.ms)
@@ -1142,7 +1257,7 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
 
 async function sendSingle(env, chatId, id, fetchImpl) {
   try {
-    const payload = await fetchSpeedPool(env, fetchImpl);
+    const payload = await fetchAliveCatalog(env, fetchImpl);
     const item = (payload.items || []).find((i) => itemId(i) === id);
     if (!item) {
       await telegram(env, "sendMessage", {
@@ -1173,7 +1288,7 @@ async function sendCountries(env, chatId, fetchImpl) {
     const payload = await fetchByCountry(env, fetchImpl);
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "کشور موردنظرت رو انتخاب کن (عدد داخل پرانتز = تعداد کانفیگ تأییدشده آخرین اسکن):",
+      text: "کشور موردنظرت رو انتخاب کن (عدد داخل پرانتز = تعداد کانفیگ زنده کاتالوگ روزانه):",
       reply_markup: countryKeyboard(payload),
     }, fetchImpl);
     return { ok: true, action: "countries" };
@@ -1187,13 +1302,23 @@ async function sendCountries(env, chatId, fetchImpl) {
   }
 }
 
-async function sendCountry(env, chatId, code, fetchImpl) {
+async function sendCountry(env, chatId, code, fetchImpl, offset = 0) {
   try {
     const payload = await fetchByCountry(env, fetchImpl);
-    const items = (payload.countries?.[code]?.items || []).slice(0, 10);
-    await sendConfigMessages(
-      env, chatId, formatCountryMessages(payload, code), items, fetchImpl);
-    return { ok: true, action: "country", code, count: items.length };
+    const all = payload.countries?.[code]?.items || [];
+    const items = all.slice(offset, offset + 50);
+    const messages = formatCountryMessages(payload, code, offset);
+    for (let i = 0; i < messages.length; i += 1) {
+      const more = i === messages.length - 1
+        ? countryMoreKeyboard(code, offset, all.length) : null;
+      await telegram(env, "sendMessage", {
+        chat_id: chatId, text: messages[i], parse_mode: "HTML",
+        disable_web_page_preview: true,
+        reply_markup: more || replyKeyboard(env),
+      }, fetchImpl);
+    }
+    return { ok: true, action: "country", code, count: items.length,
+             total: all.length, offset };
   } catch (_error) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
@@ -1201,6 +1326,48 @@ async function sendCountry(env, chatId, code, fetchImpl) {
       reply_markup: replyKeyboard(env),
     }, fetchImpl);
     return { ok: false, action: "country_error", code };
+  }
+}
+
+async function sendTypes(env, chatId, fetchImpl) {
+  try {
+    const payload = await fetchAliveCatalog(env, fetchImpl);
+    await telegram(env, "sendMessage", {
+      chat_id: chatId,
+      text: "نوع کانفیگ رو انتخاب کن (عدد داخل پرانتز = تعداد زنده کاتالوگ روزانه):",
+      reply_markup: typeKeyboard(payload.items),
+    }, fetchImpl);
+    return { ok: true, action: "types" };
+  } catch (_error) {
+    await telegram(env, "sendMessage", {
+      chat_id: chatId, text: "کاتالوگ روزانه هنوز آماده نیست؛ بعداً دوباره امتحان کن.",
+      reply_markup: replyKeyboard(env),
+    }, fetchImpl);
+    return { ok: false, action: "types_error" };
+  }
+}
+
+async function sendType(env, chatId, type, fetchImpl, offset = 0) {
+  try {
+    const payload = await fetchAliveCatalog(env, fetchImpl);
+    const all = groupByType(payload.items)[type] || [];
+    const messages = formatTypeMessages(payload.items, type, offset, payload.generated_at);
+    for (let i = 0; i < messages.length; i += 1) {
+      const more = i === messages.length - 1
+        ? typeMoreKeyboard(type, offset, all.length) : null;
+      await telegram(env, "sendMessage", {
+        chat_id: chatId, text: messages[i], parse_mode: "HTML",
+        disable_web_page_preview: true,
+        reply_markup: more || replyKeyboard(env),
+      }, fetchImpl);
+    }
+    return { ok: true, action: "type", type, count: Math.min(50, Math.max(0, all.length - offset)), total: all.length, offset };
+  } catch (_error) {
+    await telegram(env, "sendMessage", {
+      chat_id: chatId, text: "فعلاً نتونستم کاتالوگ رو بخونم. بعداً دوباره امتحان کن.",
+      reply_markup: replyKeyboard(env),
+    }, fetchImpl);
+    return { ok: false, action: "type_error", type };
   }
 }
 
@@ -1283,6 +1450,31 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     return sendCountries(env, chatId, fetchImpl);
   }
 
+  if (message?.text?.trim() === TYPES_BUTTON_TEXT ||
+      /^\/types(?:@\w+)?(?:\s|$)/.test(message?.text || "")) {
+    const chatId = message.chat?.id;
+    const userId = message.from?.id;
+    if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
+    return sendTypes(env, chatId, fetchImpl);
+  }
+
+  const typeMatch = /^type:([a-z0-9]+):(\d+)$/.exec(callback?.data || "");
+  if (typeMatch && CONFIG_TYPES.some(([k]) => k === typeMatch[1])) {
+    const chatId = callback.message?.chat?.id;
+    const userId = callback.from?.id;
+    if (!isAllowed(env, chatId, userId)) {
+      await telegram(env, "answerCallbackQuery", {
+        callback_query_id: callback.id,
+        text: "این ربات برای این چت فعال نیست.", show_alert: true,
+      }, fetchImpl);
+      return { ok: true, ignored: true };
+    }
+    await telegram(env, "answerCallbackQuery", {
+      callback_query_id: callback.id, text: "دارم کانفیگ‌های این نوع رو می‌فرستم…",
+    }, fetchImpl);
+    return sendType(env, chatId, typeMatch[1], fetchImpl, Number(typeMatch[2]));
+  }
+
   if (/^\/status(?:@\w+)?(?:\s|$)/.test(message?.text || "")) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
@@ -1318,8 +1510,8 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     return { ok: true, action: "feedback", ...feedback };
   }
 
-  const countryMatch = /^country:([A-Z]{2})$/.exec(callback?.data || "");
-  if (countryMatch && COUNTRY_CODES.includes(countryMatch[1])) {
+  const countryMatch = /^country:([A-Z?]{2})(?::(\d+))?$/.exec(callback?.data || "");
+  if (countryMatch) {
     const chatId = callback.message?.chat?.id;
     const userId = callback.from?.id;
     if (!isAllowed(env, chatId, userId)) {
@@ -1333,7 +1525,8 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
       callback_query_id: callback.id,
       text: "دارم کانفیگ‌های این کشور رو می‌فرستم…",
     }, fetchImpl);
-    return sendCountry(env, chatId, countryMatch[1], fetchImpl);
+    return sendCountry(env, chatId, countryMatch[1], fetchImpl,
+                       Number(countryMatch[2] || 0));
   }
 
   // Old inline buttons on earlier hourly messages.
@@ -1363,7 +1556,12 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
 // Only id/host/port/pattern/name/speed leave the Worker — never
 // config links or credentials.
 export function extractTestTargets(payload, limit = 500) {
-  const items = Array.isArray(payload?.items) ? payload.items : [];
+  const rawItems = Array.isArray(payload?.items) ? payload.items : [];
+  const items = [...rawItems].sort((a, b) => {
+    const ra = aliveRank(a), rb = aliveRank(b);
+    for (let i = 0; i < ra.length; i += 1) if (ra[i] !== rb[i]) return ra[i] - rb[i];
+    return 0;
+  });
   const targets = [];
   const seen = new Set();
   for (const item of items) {
@@ -1376,8 +1574,9 @@ export function extractTestTargets(payload, limit = 500) {
       if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|0\.|169\.254\.)/.test(host)) continue;
       if (host === "localhost" || host.endsWith(".local")) continue;
       const id = itemId(item);
-      if (seen.has(id)) continue;
-      seen.add(id);
+      const hp = `${host.toLowerCase()}:${port}`;
+      if (seen.has(id) || seen.has(hp)) continue;
+      seen.add(id); seen.add(hp);
       targets.push({ id, host, port,
         pattern: FEEDBACK_PATTERNS.has(item.pattern) ? item.pattern : "unknown",
         name: String(item.display_name || item.name || "کانفیگ").slice(0, 40),
@@ -1445,13 +1644,18 @@ async function loadBatch(){
 async function probe(t){
  var t0=performance.now();
  try{
-  var c=new AbortController();var to=setTimeout(function(){c.abort();},4000);
+  var c=new AbortController();var to=setTimeout(function(){c.abort();},5000);
   await fetch('https://'+t.host+':'+t.port+'/',{mode:'no-cors',cache:'no-store',signal:c.signal});
   clearTimeout(to);
   return {id:t.id,pattern:t.pattern,outcome:'ok',ms:Math.round(performance.now()-t0),name:t.name};
  }catch(e){
   var ms=Math.round(performance.now()-t0);
-  return {id:t.id,pattern:t.pattern,outcome:ms<2500?'fast_reject':'timeout',ms:ms,name:t.name};
+  // Raw TCP/TLS config servers don't speak HTTPS: a fast rejection
+  // means the server answered (reachable); only a timeout means
+  // filtered/unreachable. Counting fast_reject as failure left
+  // only 1 "pinging" config.
+  if(ms<2200)return {id:t.id,pattern:t.pattern,outcome:'ok',ms:ms,name:t.name};
+  return {id:t.id,pattern:t.pattern,outcome:'timeout',ms:ms,name:t.name};
  }
 }
 function renderResults(okList){
@@ -1476,7 +1680,7 @@ $('start').onclick=async function(){
    $('barFill').style.width=(targets.length?Math.round(done*100/targets.length):100)+'%';
   }
  }
- var workers=[];for(var i=0;i<Math.min(12,targets.length);i++)workers.push(worker());
+ var workers=[];for(var i=0;i<Math.min(8,targets.length);i++)workers.push(worker());
  await Promise.all(workers);
  var initData=(window.Telegram&&window.Telegram.WebApp)?window.Telegram.WebApp.initData:'';
  try{
@@ -1502,8 +1706,8 @@ export async function handleTestBatch(request, env, fetchImpl = fetch) {
     asn: request.cf?.asn ? String(request.cf.asn) : "",
     org: request.cf?.asOrganization || "" };
   try {
-    const payload = await fetchSpeedPool(env, fetchImpl);
-    return Response.json({ targets: extractTestTargets(payload), exit },
+    const payload = await fetchAliveCatalog(env, fetchImpl);
+    return Response.json({ targets: extractTestTargets(payload, 300), exit },
       { headers: CORS });
   } catch { return Response.json({ targets: [], exit }, { headers: CORS }); }
 }

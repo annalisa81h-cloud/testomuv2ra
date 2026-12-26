@@ -53,7 +53,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-usability-15"
+SCAN_VERSION = "2026-12-26-alive-daily-17"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -71,7 +71,7 @@ STAGE1_CAP = 100000     # tunnel-test ALL TCP-alive configs
 # left only ~5m for Iran probing (37/100 tested). Plain shapes
 # are ordered first, so a 10m tunnel cap loses no plain configs
 # and buys Iran-probe time, which is the binding constraint.
-STAGE1_DEADLINE_SECONDS = 10 * 60
+STAGE1_DEADLINE_SECONDS = 8 * 60
 FINALIST_CAP = 60       # legacy first-batch size / compatibility
 QUALIFICATION_POOL_CAP = 100000  # ALL foreign-passed configs
 QUALIFICATION_BATCH_SIZE = 120  # speed-test batch size
@@ -127,10 +127,10 @@ UDP_PROTOCOLS = ("hysteria2", "tuic", "wireguard")
 # Iran has only a small probe pool, so concurrency/creation rate
 # are deliberately low. NOTE: per-location limit and the global
 # limit are mutually exclusive in the API; sending both is a 400.
-GLOBALPING_MAX = 100
+GLOBALPING_MAX = 70
 GLOBALPING_BATCH_SIZE = 25
-GLOBALPING_PROBES = 2  # 2/2 unanimous; 100 candidates within 250/hr
-GLOBALPING_TLS_MAX = 10
+GLOBALPING_PROBES = 3  # 70x3 TCP + 12x3 TLS = 246 < 250/hr unauth
+GLOBALPING_TLS_MAX = 12
 GLOBALPING_TLS_PROBES = 3
 TOP_MAX_NON_PLAIN = 10    # no hard cap: plain first, tier-2 fills to 10
 POOL_TTL_HOURS = 72       # accumulate qualified toward 50       # rolling qualified pool lifetime
@@ -142,7 +142,8 @@ MIN_SPEED_MBPS = 0.5      # drop very slow when alternatives exist
 # YouTube, speeds low): top candidates get a 3MB sustained
 # download + YouTube/HTTPS reachability through the tunnel.
 # 256KB burst speed no longer decides the shown lists.
-DEEP_TEST_MAX = 300
+DEEP_TEST_MAX = 150
+SPEED_PHASE_MAX = 720  # speed-test cap before deep+Iran (was: all pool, deep never ran)
 DEEP_TEST_BYTES = 3 * 1024 * 1024
 DEEP_WORKERS = 30
 PREFERRED_SPEED_MBPS = 5.0   # sustained; preferred for shown lists
@@ -168,7 +169,7 @@ GLOBALPING_CREATE_DELAY = 0.4   # seconds between creations
 # (8 checks/run, hourly) to stay far under the daily cap; used to
 # rescue candidates Globalping/check-host left weak or unknown.
 # Only host:port is sent, never config credentials.
-CHECKHOST_ONE_MAX = 8
+CHECKHOST_ONE_MAX = 12
 CHECKHOST_ONE_PROBES = 5
 CHECKHOST_ONE_CREATE_DELAY = 3.5
 CHECKHOST_ONE_DEADLINE_SECONDS = 60
@@ -2217,6 +2218,7 @@ def sort_usable(results):
         # (YouTube + sustained speed) ranks heavily.
         -round(evidence_score(r) / 30.0),
         quality_band(r),
+        1 if getattr(r, "is_previous", False) else 0,
         -iran_reachability_score(r.config),
         -effective_speed(r),
         -evidence_score(r),
@@ -2497,6 +2499,67 @@ def is_strictly_qualified(res):
         and has_strong_iran_evidence(res))
 
 
+def has_top10_evidence(res):
+    """Strongest evidence for the top-10 (میلاد: all 10 must ping
+    on his ISP): Iran eyeball majority over >=3 probes PLUS
+    corroboration (TLS/SNI handshake majority, or a second Iran
+    provider majority). 2/2 alone put 4 non-pinging configs in."""
+    if int(getattr(res, "tls_tested", 0) or 0) >= 2 and not (getattr(res, "tls_ok", 0) or 0):
+        return False
+    gp_ok = int(getattr(res, "gp_ok", 0) or 0)
+    gp_t = int(getattr(res, "gp_tested", 0) or 0)
+    if not (gp_t >= 3 and gp_ok >= 2 and gp_ok * 2 > gp_t):
+        return False
+    tls_ok = int(getattr(res, "tls_ok", 0) or 0)
+    tls_t = int(getattr(res, "tls_tested", 0) or 0)
+    if tls_t >= 2 and tls_ok >= 2 and tls_ok * 2 > tls_t:
+        return True
+    if _strong_probe_evidence(getattr(res, "cho_ok", 0), getattr(res, "cho_tested", 0)):
+        return True
+    if _strong_probe_evidence(getattr(res, "iran_ok", 0), getattr(res, "iran_tested", 0)):
+        return True
+    return False
+
+
+def server_credential_hash(res_or_raw):
+    """Hash of protocol+host+port+credential (name/fragment and
+    query order ignored) for cross-run duplicate detection."""
+    cfg = getattr(res_or_raw, "config", None)
+    if cfg is not None:
+        key = "%s|%s|%s|%s" % (cfg.protocol, cfg.host.lower(), cfg.port, cfg.credential or "")
+    else:
+        raw = str(res_or_raw or "").split("#")[0]
+        try:
+            parsed = core.parse_config(raw)
+            key = "%s|%s|%s|%s" % (parsed.protocol, parsed.host.lower(), parsed.port, parsed.credential or "")
+        except Exception:
+            key = raw
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def annotate_previous(results, state, now_ts=None):
+    """Mark configs shown in previous runs (state shown_history /
+    configs sent_count) so fresh configs rank first and repeats
+    only fill, labelled قبلی/تکراری."""
+    now_ts = time.time() if now_ts is None else now_ts
+    history = {}
+    for entry in (state or {}).get("shown_history") or []:
+        if isinstance(entry, dict) and entry.get("hash"):
+            history[entry["hash"]] = float(entry.get("ts") or 0)
+    for h, entry in ((state or {}).get("configs") or {}).items():
+        if isinstance(entry, dict) and int(entry.get("sent_count") or 0) > 0:
+            history.setdefault(h, float(entry.get("last_seen") or 0))
+    cutoff = now_ts - 72 * 3600
+    marked = 0
+    for res in results:
+        ts = max(history.get(server_credential_hash(res), 0),
+                 history.get(config_hash(res), 0))
+        res.is_previous = bool(ts and ts >= cutoff)
+        res.is_fresh = not res.is_previous
+        marked += 1 if res.is_previous else 0
+    return marked
+
+
 def select_strict_top(items, limit=TOP_N):
     """Return (shown, hidden, mode, qualified_count).
 
@@ -2509,17 +2572,22 @@ def select_strict_top(items, limit=TOP_N):
     items = list(items)
     qualified = [r for r in items if is_strictly_qualified(r)]
     if qualified:
-        # Quality gate: proven-bad (YouTube failed / sustained
-        # <2Mbps) only fills when fewer than `limit` better
-        # qualified configs exist.
-        good_q = [r for r in qualified if quality_band(r) < 3]
-        if len(good_q) >= min(limit, 5):
-            qualified = good_q
-        preferred = [r for r in qualified if quality_band(r) <= 1]
-        if len(preferred) >= limit:
-            qualified = preferred
-        shown, _hidden = select_top(
-            qualified, limit=limit, max_non_plain=TOP_MAX_NON_PLAIN)
+        # Top-10 gate (میلاد: 10/10 must ping; do not pad): only
+        # strongest-evidence, usable-quality configs. Fewer than
+        # `limit` honest configs beats weak-evidence filler.
+        strong = [r for r in qualified
+                  if has_top10_evidence(r) and quality_band(r) < 3
+                  and effective_speed(r) >= 0.5]
+        # Fresh first; previous-run configs only fill remaining
+        # slots (labelled in payload/bot).
+        fresh = [r for r in strong if not getattr(r, "is_previous", False)]
+        previous = [r for r in strong if getattr(r, "is_previous", False)]
+        shown, _h = select_top(fresh, limit=limit,
+                               max_non_plain=TOP_MAX_NON_PLAIN)
+        if len(shown) < limit:
+            fill, _h2 = select_top(previous, limit=limit - len(shown),
+                                   max_non_plain=TOP_MAX_NON_PLAIN)
+            shown = sort_usable(shown) + sort_usable(fill)
         return shown, max(0, len(items) - len(shown)), "qualified", len(qualified)
     working = [r for r in items if getattr(r, "tunnel_ok", False)]
     pool = working or items
@@ -2588,7 +2656,7 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
         [r for r in pool
          if r.config.protocol not in UDP_PROTOCOLS
          and getattr(r, "speed_status", "") == "ok"
-         and not has_strong_iran_evidence(r)],
+         and not has_top10_evidence(r)],
         key=lambda r: (pattern_tier(r.config), quality_band(r),
                        country_need(r), -evidence_score(r),
                        -iran_reachability_score(r.config),
@@ -2893,7 +2961,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                 gp_batch = [
                     r for r in batch
                     if host_port_key(r) not in gp_tested
-                    and not has_strong_iran_evidence(r)][:gp_budget]
+                    and not has_top10_evidence(r)][:gp_budget]
                 if gp_batch and time_left():
                     result = globalping_fn(gp_batch) or {}
                     gp_spent += len(gp_batch)
@@ -2931,13 +2999,9 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                     # evidence is already strong (handshake is the
                     # DPI-relevant step); other patterns only when
                     # TLS could corroborate weak TCP evidence.
-                    confirm_plain = (
-                        config_pattern_class(r.config)
-                        == "plain_domain_sni")
                     if (key in seen_tls or key in tls_tested
                             or (getattr(r, "gp_ok", 0) or 0) < 2
-                            or (has_strong_iran_evidence(r)
-                                and not confirm_plain)
+                            or has_top10_evidence(r)
                             or not tls_applicable(r.config)):
                         continue
                     seen_tls.add(key)
@@ -2974,7 +3038,9 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                 dc_batch = [
                     r for r in batch
                     if host_port_key(r) not in dc_tested
-                    and not has_strong_iran_evidence(r)
+                    and not has_top10_evidence(r)
+                    and (not tls_applicable(r.config)
+                         or not (getattr(r, "gp_tested", 0) or 0))
                     and globalping_status(r) != "fail"]
                 dc_batch = dc_batch[:dc_budget]
                 if dc_batch and time_left():
@@ -3004,8 +3070,12 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                 cho_batch = [
                     r for r in batch
                     if host_port_key(r) not in cho_tested
-                    and not has_strong_iran_evidence(r)
-                    and globalping_status(r) != "fail"][:cho_budget]
+                    and not has_top10_evidence(r)
+                    and globalping_status(r) != "fail"]
+                cho_batch.sort(key=lambda r: (
+                    0 if (getattr(r, "gp_ok", 0) or 0) >= 2 else 1,
+                    pattern_tier(r.config), -effective_speed(r)))
+                cho_batch = cho_batch[:cho_budget]
                 if cho_batch:
                     result = cho_fn(cho_batch) or {}
                     cho_spent += len(cho_batch)
@@ -3044,7 +3114,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
 
         if speed_phase_done:
             break
-        if speed_index >= len(pool):
+        if speed_index >= min(len(pool), SPEED_PHASE_MAX):
             speed_phase_done = True
             run_deep_phase()
             iran_top100 = select_iran_top100()
@@ -3061,11 +3131,11 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
             break
         # Skip configs whose speed is already known from a prior
         # stage/test; they were considered for probing above.
-        while (speed_index < len(pool)
+        while (speed_index < min(len(pool), SPEED_PHASE_MAX)
                and getattr(pool[speed_index], "speed_status", "")
                in ("ok", "failed")):
             speed_index += 1
-        if speed_index >= len(pool):
+        if speed_index >= min(len(pool), SPEED_PHASE_MAX):
             speed_phase_done = True
             run_deep_phase()
             iran_top100 = select_iran_top100()
@@ -3394,6 +3464,9 @@ def update_state(state, shown, now_ts=None):
         entry["best_latency_ms"] = best
         entry["sent_count"] = int(entry.get("sent_count") or 0) + 1
         configs[h] = entry
+        history = state.setdefault("shown_history", [])
+        history.append({"hash": server_credential_hash(res), "ts": now_ts})
+        state["shown_history"] = history[-500:]
         # Aggregate source/pattern learning for next scans.
         source_stats = state.setdefault("source_stats", {})
         sentry = source_stats.setdefault(source_id(res), {})
@@ -3443,6 +3516,8 @@ def stamp_pool_evidence(results, state, now_ts=None):
             res.pool_member = True
             ev = entry.get("evidence") or {}
             if float(entry.get("last_qualified") or 0) >= cutoff:
+                if int(ev.get("gp_tested") or 0) < 3:
+                    ev = {**ev, "gp_ok": 0, "gp_tested": 0}
                 for field in ("gp_ok", "gp_tested", "iran_ok",
                               "iran_tested", "tls_ok", "tls_tested",
                               "cho_ok", "cho_tested"):
@@ -3484,6 +3559,9 @@ def update_pool(state, qualified, now_ts=None):
             "last_qualified": now_ts,
             "country": (res.country or "").upper(),
             "exit_ip": res.exit_ip or "",
+            "is_fresh": not bool(getattr(res, "is_previous", False)),
+            "is_previous": bool(getattr(res, "is_previous", False)),
+            "strong_evidence": has_top10_evidence(res),
             "source": source_label(res),
             "pattern": config_pattern_class(res.config),
             "tier": pattern_tier(res.config),
@@ -3526,6 +3604,26 @@ def update_evidence_cache(state, results, now_ts=None):
     return state["evidence_cache"]
 
 
+def select_alive_top(items, limit=TOP_N):
+    """Fastest alive configs, fresh first (no Iran probing)."""
+    alive = [r for r in items if getattr(r, "tunnel_ok", False)]
+    alive.sort(key=lambda r: (
+        1 if getattr(r, "is_previous", False) else 0,
+        quality_band(r), pattern_tier(r.config),
+        0 if source_label(r).startswith("TG:") else 1,
+        -effective_speed(r),
+        r.latency_ms if r.latency_ms >= 0 else 1e9))
+    seen, out = set(), []
+    for r in alive:
+        key = server_credential_hash(r)
+        if key in seen:
+            continue
+        seen.add(key); out.append(r)
+        if len(out) >= limit:
+            break
+    return out, max(0, len(alive) - len(out)), "alive", len(alive)
+
+
 def select_message_configs(clean, risky=None, use_state=False):
     """Select the durable top 10.
 
@@ -3533,8 +3631,8 @@ def select_message_configs(clean, risky=None, use_state=False):
     configs: the button must always be able to return the current
     best 10, even if some were present in the previous hour.
     """
-    usable = sort_usable(list(clean) + list(risky or []))
-    top10, hidden, mode, qualified_count = select_strict_top(
+    usable = list(clean) + list(risky or [])
+    top10, hidden, mode, qualified_count = select_alive_top(
         usable, limit=TOP_N)
     return {"selection_mode": mode,
             "qualified_count": qualified_count,
@@ -3563,20 +3661,17 @@ def build_telegram_message(funnel, clean, risky=None, when="",
         except Exception:
             return fallback
     return (
-        "✅ اسکن انجام شد\n"
+        "✅ کاتالوگ روزانه کانفیگ‌های زنده به‌روز شد\n"
         "همه کانفیگ‌ها: %d\n"
         "بعد حذف تکراری: %d (حذف‌شده: %d)\n"
-        "تست خارج: %d/%d قبول\n"
-        "تست سرعت خارج: %d/%d قبول\n"
-        "پینگ ایران (۱۰۰ تای برتر): %d/%d قبول\n"
-        "تعداد کانفیگ‌ها: %d\n" % (
+        "زنده (تونل کار می‌کند): %d\n"
+        "تست سرعت: %d/%d قبول\n"
+        "از دکمه «کشورها» بر اساس کشور بگیر.\n" % (
             n("raw_fetched_sources", n("raw_fetched")),
             n("deduped_count", n("after_dedup")),
             n("duplicates_removed"),
-            n("foreign_passed"), n("foreign_tested"),
-            n("speed_passed", n("speed_ok")), n("speed_tested"),
-            n("iran_passed"), n("iran_top100_tested"),
-            len(top10)))
+            n("working"),
+            n("speed_passed", n("speed_ok")), n("speed_tested")))
 
 def iran_status_label(res):
     """Human/machine label combining home and datacenter probes."""
@@ -3627,7 +3722,7 @@ def _payload_items(results, limit=TOP_N):
             "country_name_fa": country_name,
             "country_flag": country_flag,
             "country_source": "exit_ip" if country_code else "unknown",
-            "iran_status": iran_status_label(res),
+            "iran_status": "alive",
             "iran_home_ok": int(getattr(res, "gp_ok", 0) or 0),
             "iran_home_tested": int(getattr(res, "gp_tested", 0) or 0),
             "iran_datacenter_ok": int(getattr(res, "iran_ok", 0) or 0),
@@ -3660,9 +3755,10 @@ def _payload_items(results, limit=TOP_N):
             "usability_status": getattr(
                 res, "usability_status", "unknown"),
             "quality_band": quality_band(res),
-            "qualified": is_strictly_qualified(res),
-            "iran_qualified": is_strictly_qualified(res),
-            "fallback": not is_strictly_qualified(res),
+            "alive": bool(getattr(res, "tunnel_ok", False)),
+            "qualified": bool(getattr(res, "tunnel_ok", False)),
+            "iran_qualified": False,
+            "fallback": False,
             "source": source_label(res),
             "source_id": source_id(res),
         })
@@ -3748,7 +3844,7 @@ def build_latest_speed_pool_payload(results, generated_at=None,
         "scan_version": SCAN_VERSION,
         "criteria": "speed_passed_plain_first_telegram_priority",
         "count": len(items),
-        "qualified_count": sum(1 for i in items if i["iran_qualified"]),
+        "qualified_count": sum(1 for i in items if i["alive"]),
         "telegram_count": sum(
             1 for i in items if str(i.get("source", "")).startswith("TG:")),
         "items": items,
@@ -3779,18 +3875,24 @@ def build_latest_top10_payload(top10, generated_at=None, funnel=None,
     }
 
 
-def select_by_country(items, limit=TOP_N):
-    """{code: [results]} strictly qualified only, exit-IP country
-    bucket, plain-first with non-plain capped at 2 per country.
-    Countries with no qualified configs map to [] (never padded)."""
-    qualified = [r for r in items if is_strictly_qualified(r)]
-    out = {}
-    for code in COUNTRY_CODES:
-        bucket = [r for r in qualified
-                  if (r.country or "").upper() == code]
-        shown, _hidden = select_top(
-            bucket, limit=limit, max_non_plain=TOP_MAX_NON_PLAIN)
-        out[code] = shown
+def select_by_country(items, limit=None):
+    """{code: [all alive results]} by exit-IP country, fresh +
+    fastest first, deduped by server+credential."""
+    alive = [r for r in items if getattr(r, "tunnel_ok", False)]
+    alive.sort(key=lambda r: (
+        1 if getattr(r, "is_previous", False) else 0,
+        quality_band(r), -effective_speed(r),
+        r.latency_ms if r.latency_ms >= 0 else 1e9))
+    out, seen = {}, set()
+    for r in alive:
+        key = server_credential_hash(r)
+        if key in seen:
+            continue
+        seen.add(key)
+        code = (r.country or "").upper() or "??"
+        out.setdefault(code, []).append(r)
+    if limit:
+        out = {k: v[:limit] for k, v in out.items()}
     return out
 
 
@@ -3801,9 +3903,10 @@ def build_latest_by_country_payload(items, generated_at=None,
             datetime.timezone.utc).isoformat(timespec="seconds")
     by_country = select_by_country(items)
     countries = {}
-    for code in COUNTRY_CODES:
+    for code in sorted(by_country, key=lambda c: -len(by_country[c])):
         _cc, name_fa, country_flag, _dn = country_display(code, 1)
-        country_items = _payload_items(by_country[code])
+        country_items = _payload_items(by_country[code],
+                                       limit=len(by_country[code]))
         countries[code] = {
             "code": code, "name_fa": name_fa, "flag": country_flag,
             "count": len(country_items), "items": country_items,
@@ -3815,7 +3918,7 @@ def build_latest_by_country_payload(items, generated_at=None,
         "criteria": "plain_first_tier2_fill_rolling_pool_iran_strong",
         "country_source": "exit_ip",
         "counts": {code: countries[code]["count"]
-                   for code in COUNTRY_CODES},
+                   for code in countries},
         "countries": countries,
         "funnel": dict(funnel or {}),
     }
@@ -3875,6 +3978,15 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     # Embedded copy: workflow commit list cannot be updated via
     # GitHub App (no Workflows permission), so speed pool rides
     # inside latest_top10.json which is committed every scan.
+    _qp = [r for r in (qualified_pool or [])
+           if getattr(r, "tunnel_ok", False)]
+    _qp.sort(key=lambda r: (1 if getattr(r, "is_previous", False) else 0,
+                            quality_band(r), pattern_tier(r.config),
+                            -effective_speed(r)))
+    payload["alive_pool"] = _payload_items(_qp, limit=200)
+    payload["qualified_pool"] = payload["alive_pool"]
+    payload["alive_count"] = len(_qp)
+    payload["qualified_count"] = len(_qp)
     payload["speed_pool"] = speed_pool["items"]
     payload["speed_pool_count"] = speed_pool["count"]
     payload["speed_pool_qualified"] = speed_pool["qualified_count"]
@@ -4094,7 +4206,9 @@ def schedule_guard_skip(latest_path, guard_minutes, now=None):
         return False
     now = now or datetime.datetime.now(datetime.timezone.utc)
     age = (now - generated).total_seconds()
-    return 0 <= age < guard_minutes * 60
+    # Daily alive catalog: scheduled hourly attempts are deduped
+    # to one full scan per ~20h (manual force bypasses guard).
+    return 0 <= age < max(guard_minutes, 20 * 60) * 60
 
 
 def main(argv=None):
@@ -4245,10 +4359,10 @@ def main(argv=None):
 
     def usability_batch(batch):
         remaining = deadline - time.time()
-        if remaining <= IRAN_RESERVE_SECONDS:
+        if remaining <= 5 * 60:
             return
         batch_deadline = min(
-            deadline - IRAN_RESERVE_SECONDS, time.time() + 240)
+            deadline - 5 * 60, time.time() + 180)
         parallel(batch,
                  lambda r: speed_tester.measure_usability(
                      r, max_bytes=DEEP_TEST_BYTES, timeout=15),
@@ -4303,12 +4417,13 @@ def main(argv=None):
                 GLOBALPING_TLS_DEADLINE_SECONDS, remaining))
 
     try:
-        gp_max = 120 if os.environ.get("GLOBALPING_TOKEN") else GLOBALPING_MAX
+        # میلاد pivot: NO Iran probing. Alive = tunnel works.
+        # Speed/deep-test only for ranking info.
         finalists, qualification = qualify_candidates(
             usable, speed_batch, iran_batch, globalping_batch,
             tls_fn=tls_batch, cho_fn=cho_batch, deadline=deadline,
             usability_fn=usability_batch,
-            globalping_max=gp_max)
+            globalping_max=0, iran_max=0, tls_max=0, cho_max=0)
     finally:
         speed_tester.kill_all()
     funnel["finalists"] = len(finalists)
@@ -4372,9 +4487,12 @@ def main(argv=None):
         "retried": funnel["speed_retried"],
         "retry_ok": funnel["speed_retry_ok"]}
 
+    annotate_previous(usable, state)
+    funnel["previous_marked"] = sum(
+        1 for r in usable if getattr(r, "is_previous", False))
     ranked_pool = finalists if finalists else usable
-    top10, _hidden, selection_mode, qualified_count = select_strict_top(
-        ranked_pool, limit=TOP_N)
+    top10, _hidden, selection_mode, qualified_count = select_alive_top(
+        usable, limit=TOP_N)
     funnel["top10"] = len(top10)
     funnel["qualified"] = qualified_count
     funnel["selection_mode"] = selection_mode
@@ -4402,7 +4520,7 @@ def main(argv=None):
         [BASE, output_dir],
         generated_at=generated_at, funnel=funnel,
         selection_mode=selection_mode,
-        qualified_pool=finalists if finalists else usable,
+        qualified_pool=usable,
         speed_pool_results=usable)
     funnel["country_counts"] = latest_payload.get("country_counts", {})
     log("Country counts: %s" % (funnel["country_counts"],))
@@ -4436,8 +4554,8 @@ def main(argv=None):
 
     state_saved = False
     try:
-        qualified_pool = [r for r in finalists
-                          if is_strictly_qualified(r)]
+        qualified_pool = [r for r in usable
+                          if getattr(r, "tunnel_ok", False)][:200]
         update_pool(state, qualified_pool)
         update_evidence_cache(state, finalists)
         funnel["pool_size"] = len(state.get("pool") or [])

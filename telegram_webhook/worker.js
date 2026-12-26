@@ -90,14 +90,14 @@ const SEED_PROXIES = null;
 export const BOT_COMMANDS = [
   { command: "test", description: "📶 تست از اینترنت من" },
   { command: "mine", description: "🏆 کانفیگ‌های قبول‌شده اینترنت من" },
-  { command: "top50", description: "۵۰ کانفیگ برتر" },
-  { command: "configs", description: "۱۰ کانفیگ برتر" },
+  { command: "top50", description: "🔥 ۵۰ کانفیگ برتر" },
+  { command: "configs", description: "⭐ ۱۰ کانفیگ برتر" },
   { command: "countries", description: "🌍 کانفیگ بر اساس کشور" },
-  { command: "types", description: "نوع کانفیگ (Reality/TCP/…)" },
-  { command: "proxy", description: "پروکسی تلگرام" },
-  { command: "status", description: "وضعیت اسکنر" },
-  { command: "help", description: "راهنما" },
-  { command: "start", description: "شروع و دکمه‌ها" },
+  { command: "types", description: "🧩 نوع کانفیگ (Reality/TCP/…)" },
+  { command: "proxy", description: "🔌 پروکسی تلگرام" },
+  { command: "status", description: "📊 وضعیت اسکنر" },
+  { command: "help", description: "❓ راهنما" },
+  { command: "start", description: "👋 شروع و دکمه‌ها" },
 ];
 
 let botMenuSetupAt = 0;
@@ -136,12 +136,14 @@ export function replyKeyboard(env = {}, testUrl = "") {
     ? { text: TEST_BUTTON_TEXT, web_app: { url: testUrl } }
     : { text: TEST_BUTTON_TEXT };
   return {
-    keyboard: [[{ text: BUTTON_TEXT }, { text: PROXY_BUTTON_TEXT }],
-               [{ text: TOP50_BUTTON_TEXT }, { text: MYTOP50_BUTTON_TEXT }],
-               [{ text: COUNTRIES_BUTTON_TEXT }, { text: TYPES_BUTTON_TEXT }],
-               [testButton]],
+    // Primary action full-width first; related lists paired below.
+    keyboard: [[testButton],
+               [{ text: BUTTON_TEXT }, { text: TOP50_BUTTON_TEXT }],
+               [{ text: MYTOP50_BUTTON_TEXT }, { text: PROXY_BUTTON_TEXT }],
+               [{ text: COUNTRIES_BUTTON_TEXT }, { text: TYPES_BUTTON_TEXT }]],
     resize_keyboard: true,
     is_persistent: true,
+    input_field_placeholder: "یه دکمه رو انتخاب کن…",
   };
 }
 
@@ -234,7 +236,7 @@ export function formatTop10Messages(payload) {
   const items = (Array.isArray(payload?.items) ? payload.items : [])
     .filter((item) => item?.config).slice(0, 10);
   if (items.length === 0) {
-    return ["فعلاً کانفیگی در آخرین اسکن پیدا نشده. بعد از اسکن ساعتی بعدی دوباره دکمه رو بزن."];
+    return ["📭 فعلاً کانفیگی در آخرین اسکن پیدا نشده.\nبعد از اسکن ساعتی بعدی، دوباره «دریافت ۱۰ کانفیگ برتر» رو بزن."];
   }
   const generated = payload.generated_at || "نامشخص";
   const fallbackNote = payload.selection_mode === "fallback_unknown"
@@ -376,7 +378,7 @@ export function chunkEntries(entries) {
 export function formatTop50Messages(payload) {
   const items = sortTop50Items(payload?.items).slice(0, 50);
   if (!items.length) {
-    return ["فعلاً کانفیگ زنده‌ای در کاتالوگ روزانه نیست. بعد از به‌روزرسانی روزانه دوباره دکمه «۵۰ کانفیگ» رو بزن."];
+    return ["📭 فعلاً کانفیگ زنده‌ای در کاتالوگ روزانه نیست.\nبعد از به‌روزرسانی روزانه، دوباره «۵۰ کانفیگ» رو بزن."];
   }
   const qualified = items.length;
   const messages = [
@@ -396,7 +398,7 @@ export function formatTop50Messages(payload) {
 export function formatMyTop50Messages(entries, generatedAt = "") {
   const list = (Array.isArray(entries) ? entries : []).slice(0, 50);
   if (!list.length) {
-    return ["هنوز نتیجه تستی برای اینترنت تو ندارم."];
+    return ["📭 هنوز نتیجه تستی برای اینترنت تو ندارم.\nVPN رو خاموش کن و اول «تست از اینترنت من» رو بزن."];
   }
   const messages = [
     `📶 <b>${list.length} تای برتر اینترنت تو</b> (کمترین پینگ از تست خودت)\n` +
@@ -516,10 +518,10 @@ export function countryKeyboard(payload, offset = 0) {
   }
   if (row.length) rows.push(row);
   const nav = [];
-  if (offset > 0) nav.push({ text: "⬅️ کشور‌های قبلی",
+  if (offset > 0) nav.push({ text: "⬅️ کشورهای قبلی",
     callback_data: `countrylist:${Math.max(0, offset - COUNTRY_PAGE_SIZE)}` });
   if (offset + COUNTRY_PAGE_SIZE < codes.length) {
-    nav.push({ text: `کشور‌های بعدی (${offset + COUNTRY_PAGE_SIZE + 1} تا ${Math.min(offset + COUNTRY_PAGE_SIZE * 2, codes.length)} از ${codes.length}) ➡️`,
+    nav.push({ text: `کشورهای بعدی (${offset + COUNTRY_PAGE_SIZE + 1} تا ${Math.min(offset + COUNTRY_PAGE_SIZE * 2, codes.length)} از ${codes.length}) ➡️`,
       callback_data: `countrylist:${offset + COUNTRY_PAGE_SIZE}` });
   }
   if (nav.length) rows.push(nav);
@@ -543,7 +545,7 @@ export function formatCountryMessages(payload, code, offset = 0) {
     : 0;
   const items = all.slice(offset, offset + 50);
   if (!items.length) {
-    return [`برای ${entry?.flag || ""} ${entry?.name_fa || code} فعلاً کانفیگی در کاتالوگ روزانه نیست.`];
+    return [`📭 برای ${entry?.flag || ""} ${entry?.name_fa || code} فعلاً کانفیگی در کاتالوگ روزانه نیست.\nیه کشور دیگه رو انتخاب کن یا بعد از به‌روزرسانی روزانه دوباره امتحان کن.`];
   }
   const header = `${escapeHtml(entry.flag || "")} <b>همه کانفیگ‌های ${escapeHtml(entry.name_fa || code)}</b> — ${offset + 1} تا ${offset + items.length} از ${all.length}` +
     (entry.alive_count != null ? ` (✅ ${Number(entry.alive_count) || 0} زنده تست‌شده اول لیست)` : "") +
@@ -620,7 +622,7 @@ export function formatTypeMessages(items, type, offset = 0, generatedAt = "") {
                Math.floor((all.length - 1) / 50) * 50)
     : 0;
   const chunk = all.slice(offset, offset + 50);
-  if (!chunk.length) return [`کانفیگی از نوع ${label} در کاتالوگ روزانه نیست.`];
+  if (!chunk.length) return [`📭 کانفیگی از نوع ${label} در کاتالوگ روزانه نیست.\nیه نوع دیگه رو انتخاب کن یا بعد از به‌روزرسانی روزانه دوباره امتحان کن.`];
   const messages = [`<b>همه کانفیگ‌های ${escapeHtml(label)}</b> (✅ زنده تست‌شده اول) — ${offset + 1} تا ${offset + chunk.length} از ${all.length}` +
     (generatedAt ? `\nبه‌روزرسانی روزانه: <code>${escapeHtml(generatedAt)}</code>` : "")];
   for (const part of chunkEntries(chunk.map((item, i) => formatConfigEntry(item, offset + i)))) {
@@ -1258,8 +1260,8 @@ export function formatProxyMessages(result) {
     .filter((p) => p?.link);
   if (!items.length) {
     return [result?.rateLimited || result?.unavailable
-      ? "تست پروکسی از ایران موقتاً در دسترس نیست؛ چند دقیقه دیگه دوباره دکمه پروکسی رو بزن."
-      : "از آخرین پروکسی‌های کانال‌ها هیچ‌کدوم از پروب‌های ایران تأیید نشدن. بعداً دوباره امتحان کن."];
+      ? "⚠️ تست پروکسی از ایران موقتاً در دسترس نیست.\nچند دقیقه دیگه دوباره «پروکسی» رو بزن."
+      : "📭 از آخرین پروکسی‌های کانال‌ها هیچ‌کدوم از پروب‌های ایران تأیید نشدن.\nبعداً دوباره «پروکسی» رو بزن."];
   }
   const age = proxyAgeText(result.generated_at);
   const messages = [`🔌 <b>${items.length} پروکسی تأییدشده از ایران</b>${age ? `\n${age}` : ""}\nروی هر لینک بزن تا در تلگرام وصل بشه:`];
@@ -1806,26 +1808,26 @@ export function formatStatusMessage(top10, storeStatus, now = Date.now()) {
   const num = (x) => finiteNumberOrNull(x) ?? 0;
   const lines = ["📊 <b>وضعیت اسکنر</b>"];
   if (top10) {
-    lines.push(`کانفیگ‌های برتر: ${top10.items?.length || 0} — آخرین اسکن: <code>${escapeHtml(top10.generated_at || "نامشخص")}</code>`);
+    lines.push(`⭐ کانفیگ‌های برتر: ${top10.items?.length || 0} — آخرین اسکن: <code>${escapeHtml(top10.generated_at || "نامشخص")}</code>`);
     if (top10.catalog_total) {
-      lines.push(`کاتالوگ کامل: ${num(top10.catalog_total)} کانفیگ یکتا` +
+      lines.push(`🗂️ کاتالوگ کامل: ${num(top10.catalog_total)} کانفیگ یکتا` +
         (top10.catalog_alive_total != null ? ` — ✅ ${num(top10.catalog_alive_total)} زنده تست‌شده` : ""));
     }
     const tc = top10.type_counts || {};
     const typeLine = CONFIG_TYPES.filter(([k]) => tc[k])
       .map(([k, label]) => `${label}: ${num(tc[k])}`).join(" | ");
-    if (typeLine) lines.push(typeLine);
+    if (typeLine) lines.push(`🧩 ${typeLine}`);
   } else {
-    lines.push("کانفیگ‌ها: آخرین اسکن در دسترس نیست");
+    lines.push("⚠️ کانفیگ‌ها: آخرین اسکن در دسترس نیست؛ بعد از اسکن بعدی دوباره /status رو بزن.");
   }
   if (storeStatus?.proxy_generated_at) {
     const age = proxyAgeText(storeStatus.proxy_generated_at, now);
-    lines.push(`پروکسی‌ها: ${num(storeStatus.proxy_count)}${age ? ` — ${age}` : ""}`);
+    lines.push(`🔌 پروکسی‌ها: ${num(storeStatus.proxy_count)}${age ? ` — ${age}` : ""}`);
   } else {
-    lines.push("پروکسی‌ها: هنوز لیست ذخیره‌شده‌ای نیست");
+    lines.push("🔌 پروکسی‌ها: هنوز لیست ذخیره‌شده‌ای نیست؛ دکمه «پروکسی» رو بزن تا ساخته بشه.");
   }
   if (storeStatus?.proxy_tested != null) {
-    lines.push(`تست پروکسی: ${num(storeStatus.proxy_tested)} تست، ` +
+    lines.push(`🧪 تست پروکسی: ${num(storeStatus.proxy_tested)} تست، ` +
       `${num(storeStatus.proxy_passing)} قبول، ` +
       `${num(storeStatus.proxy_unavailable)} بدون پاسخ پروب` +
       (storeStatus.proxy_carried_count
@@ -1840,8 +1842,8 @@ export function formatStatusMessage(top10, storeStatus, now = Date.now()) {
       totals[listType].bad += num(counts?.bad);
     }
   }
-  lines.push(`بازخورد کانفیگ: ✅ ${totals.config.ok} / ❌ ${totals.config.bad}`);
-  lines.push(`بازخورد پروکسی: ✅ ${totals.proxy.ok} / ❌ ${totals.proxy.bad}`);
+  lines.push(`💬 بازخورد کانفیگ: ✅ ${totals.config.ok} / ❌ ${totals.config.bad}`);
+  lines.push(`💬 بازخورد پروکسی: ✅ ${totals.proxy.ok} / ❌ ${totals.proxy.bad}`);
   const byPattern = Object.entries(feedback)
     .filter(([, c]) => num(c?.ok) + num(c?.bad) > 0)
     .sort((a, b) => (num(b[1]?.ok) + num(b[1]?.bad)) - (num(a[1]?.ok) + num(a[1]?.bad)))
@@ -2495,7 +2497,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     await setupBotMenu(env, fetchImpl, chatId);
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "سلام! 👋\n\n📶 <b>تست از اینترنت من</b>: VPN رو خاموش کن و تست بگیر؛ قبول‌شده‌ها ذخیره می‌شن.\n🏆 <b>۵۰ تای برتر اینترنت من</b>: بهترین‌های تست خودت + ساب شخصی.\n🌍 <b>کشورها / نوع کانفیگ</b>: همه کانفیگ‌ها با لینک ساب جدا.\n🔌 <b>پروکسی</b>: پروکسی تلگرام تست‌شده از ایران.\n\nدکمه‌های پایین صفحه یا منوی کنار کادر پیام رو بزن:",
+      text: "سلام! 👋\n\n📶 <b>تست از اینترنت من</b>: VPN رو خاموش کن و تست بگیر؛ قبول‌شده‌ها ذخیره می‌شن.\n🏆 <b>۵۰ تای برتر اینترنت من</b>: بهترین‌های تست خودت + ساب شخصی.\n⭐ <b>۱۰ کانفیگ برتر</b> و 🔥 <b>۵۰ کانفیگ</b>: آماده و تست‌شده، بدون تست شخصی.\n🌍 <b>کشورها</b> و 🧩 <b>نوع کانفیگ</b>: همه کانفیگ‌ها با لینک ساب جدا.\n🔌 <b>پروکسی</b>: پروکسی تلگرام تست‌شده از ایران.\n\nاز دکمه‌های پایین صفحه انتخاب کن؛ 📊 وضعیت اسکنر و ❓ راهنما توی منوی کنار کادر پیامه.",
       parse_mode: "HTML",
       reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
@@ -2658,7 +2660,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
       return { ok: true, ignored: true };
     }
     await telegram(env, "answerCallbackQuery", {
-      callback_query_id: callback.id, text: "کشور‌های بعدی…",
+      callback_query_id: callback.id, text: "کشورهای بعدی…",
     }, fetchImpl);
     return sendCountries(env, chatId, fetchImpl, userId,
                          Number(countryListMatch[1]));
@@ -2708,7 +2710,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "راهنما:\n📶 تست از اینترنت من — با VPN خاموش\n🏆 ۵۰ تای برتر اینترنت من — قبول‌شده‌های تست تو\n۵۰ کانفیگ / ۱۰ کانفیگ برتر\n🌍 کشورها — ساب هر کشور\nنوع کانفیگ — ساب Reality/TCP/WS و…\n🔌 پروکسی تلگرام\n📊 وضعیت اسکنر",
+      text: "❓ راهنما\n\n📶 تست از اینترنت من — VPN رو خاموش کن، بعد تست بگیر\n🏆 ۵۰ تای برتر اینترنت من — قبول‌شده‌های تست تو + ساب شخصی\n⭐ ۱۰ کانفیگ برتر / 🔥 ۵۰ کانفیگ — آماده، بدون تست شخصی\n🌍 کشورها — کانفیگ و ساب هر کشور\n🧩 نوع کانفیگ — ساب Reality/TCP/WS و…\n🔌 پروکسی — پروکسی تلگرام تست‌شده از ایران\n📊 وضعیت اسکنر — آخرین اسکن و تعداد کانفیگ‌ها\n\n💡 لینک ساب رو کپی کن توی برنامه‌ت؛ زیر هر لیست هم با ✅/❌ بگو کار کرد یا نه تا لیست‌ها بهتر بشن.",
       reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: true, action: "help" };
@@ -2720,7 +2722,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "از دکمه‌های پایین صفحه یا منوی کنار کادر پیام استفاده کن؛ برای راهنما /help رو بزن.",
+      text: "🤔 این پیام رو نفهمیدم. از دکمه‌های پایین صفحه یا منوی کنار کادر پیام استفاده کن؛ برای راهنما /help رو بزن.",
       reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: true, action: "unknown_text_help" };
@@ -3006,10 +3008,10 @@ details{margin:2px 0}summary{cursor:pointer;color:var(--acc);font-size:13px}
 🧪 نتیجه‌ها همون‌طور که میان ذخیره می‌شن؛ اگه وسط تست صفحه رو ببندی، قبول‌شده‌های تا اون لحظه از دست نمی‌رن.</div>
 <div class="card"><div id="exit" class="muted">در حال بررسی خروجی اینترنت تو…</div>
 <div id="count" class="muted"></div></div>
-<button id="start" disabled>شروع تست 🚀</button>
+<button id="start" disabled>🚀 شروع تست</button>
 <div class="stats" id="stats" hidden>
-<div class="stat"><b class="num" id="stDone">0</b><span>تست‌شده</span></div>
-<div class="stat"><b class="num ok" id="stOk">0</b><span>موفق ✅</span></div>
+<div class="stat"><b class="num" id="stDone">۰</b><span>تست‌شده</span></div>
+<div class="stat"><b class="num ok" id="stOk">۰</b><span>موفق ✅</span></div>
 <div class="stat"><b class="num" id="stBest">—</b><span>بهترین پینگ</span></div></div>
 <div class="card" id="progressCard" hidden>
 <div class="ringWrap">
@@ -3018,11 +3020,11 @@ details{margin:2px 0}summary{cursor:pointer;color:var(--acc);font-size:13px}
 <stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#34d399"/></linearGradient></defs>
 <circle class="bgc" cx="46" cy="46" r="40"/><circle class="fgc" id="ringFg" cx="46" cy="46" r="40"/></svg>
 <div class="ringTxt" id="ringTxt">۰٪</div></div>
-<div>پیشرفت: <b class="num" id="done">0</b> از <b class="num" id="total">0</b>
-<br>موفق: <b class="num ok" id="okCount">0</b>
+<div>پیشرفت: <b class="num" id="done">۰</b> از <b class="num" id="total">۰</b>
+<br>موفق: <b class="num ok" id="okCount">۰</b>
 <div id="status" class="muted" aria-live="polite"></div>
 <div id="phaseNote" class="phaseNote"></div></div></div>
-<div class="bar" role="progressbar" aria-label="پیشرفت تست"><i id="barFill"></i></div></div>
+<div class="bar" role="progressbar" aria-label="پیشرفت تست" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="bar"><i id="barFill"></i></div></div>
 <div class="card" id="resultsCard" hidden><b>🏆 بهترین‌ها روی اینترنت تو (کمترین پینگ)</b>
 <div class="phaseNote">پینگ اینجا زمان اتصال مرورگر تو به سروره؛ داخل برنامهٔ VPN ممکنه کمی فرق کنه.</div>
 <div id="results"></div></div>
@@ -3095,13 +3097,13 @@ function renderResults(okList){
    '<div class="meta"><div class="nm">'+esc(r.name)+'</div>'+
    (badges?'<div class="badges">'+badges+'</div>':'')+'</div>'+
    '<span class="'+cls+'">'+fa(r.ms)+'ms</span></div>';}).join('')||
-   '<div class="muted">هنوز نتیجه موفقی نیومده…</div>';
+   '<div class="muted">📭 هنوز نتیجه موفقی نیومده؛ تست ادامه داره…</div>';
 }
 $('start').onclick=async function(){
  if(running)return;
- running=true;$('start').disabled=true;$('start').textContent='در حال تست… ⏳';
+ running=true;$('start').disabled=true;$('start').textContent='⏳ در حال تست…';
  $('progressCard').hidden=false;$('resultsCard').hidden=false;$('stats').hidden=false;
- $('results').innerHTML='<div class="muted">در حال تست…</div>';
+ $('results').innerHTML='<div class="muted">⏳ در حال تست…</div>';
  $('phaseNote').textContent='مرحلهٔ ۱ از ۲: چک سریع کانفیگ‌ها…';
  var okList=[];var done=0;var offset=0;var personal=false;var authNote='';var stored=0;var passedById={};var personalSub='';
  var reportChain=Promise.resolve();var startedAt=Date.now();var lastRender=0;var passedSig='';var scanTotal=0;
@@ -3160,7 +3162,7 @@ async function report(reports){
   var pct=scanTotal?Math.min(100,Math.round(done*100/scanTotal)):0;
   $('done').textContent=fa(done);$('okCount').textContent=fa(okList.length);
   $('stDone').textContent=fa(done);$('stOk').textContent=fa(okList.length);
-  $('barFill').style.width=pct+'%';$('ringTxt').textContent=fa(pct)+'٪';
+  $('barFill').style.width=pct+'%';$('bar').setAttribute('aria-valuenow',pct);$('ringTxt').textContent=fa(pct)+'٪';
   $('ringFg').style.strokeDashoffset=String(251.3*(1-pct/100));
   renderResults(okList);
  }
@@ -3182,7 +3184,7 @@ async function report(reports){
    if(b.exit&&b.exit.country&&b.exit.country!=='IR'){
     await reportChain;
     $('status').innerHTML='<span class="bad">⚠️ خروجی تو ایران نیست (VPN روشنه؟)؛ تست شروع نشد. VPN رو خاموش کن و دوباره امتحان کن.</span>';
-    $('start').textContent='تست دوباره 🔄';$('start').disabled=false;running=false;return;}
+    $('start').textContent='🔄 تست دوباره';$('start').disabled=false;running=false;return;}
    var targets=b.targets||[];if(!targets.length)break;
    scanTotal=Math.min(b.total||targets.length,2000);
    $('total').textContent=fa(scanTotal);
@@ -3217,7 +3219,7 @@ async function report(reports){
    // the median of the 3 samples. Two round-robin passes spread
    // the samples over time instead of one burst per target.
    var top=okList.slice().sort(function(a,b){return a.ms-b.ms;}).slice(0,30);
-   $('start').textContent='سنجش دقیق‌تر… ⏳';
+   $('start').textContent='⏳ سنجش دقیق‌تر…';
    $('phaseNote').textContent='مرحلهٔ ۲ از ۲: سنجش دقیق‌تر پینگ '+fa(top.length)+' تای برتر — نتیجهٔ مرحلهٔ ۱ ذخیره شده، این مرحله فقط رتبه‌بندی رو دقیق‌تر می‌کنه.';
    var samples={};top.forEach(function(r){samples[r.id]=[r.ms];});
    var refineDone=0;
@@ -3257,7 +3259,7 @@ async function report(reports){
    ?fa(stored)+' کانفیگ قبول‌شده ذخیره شد و پایین همین صفحه با دکمه کپی و لینک ساب اومده؛ توی ربات هم دکمه «۵۰ تای برتر اینترنت من» همونا رو می‌فرسته.'
    :(authNote==='token_expired'?'ولی لینک تستت منقضی شده بود و نتیجه شخصی ذخیره نشد؛ توی ربات /start رو بزن تا دکمه تست تازه بشه و دوباره تست بگیر.':'آمار کلی ثبت شد. برای لیست شخصی، این صفحه رو از دکمه «تست از اینترنت من» داخل ربات باز کن.'));
  }catch(e){await reportChain;$('status').innerHTML='<span class="bad">خطا در تست ('+esc(e&&e.message||e)+')؛ دوباره امتحان کن.</span>';}
- $('start').textContent='تست دوباره 🔄';$('start').disabled=false;running=false;batch=null;
+ $('start').textContent='🔄 تست دوباره';$('start').disabled=false;running=false;batch=null;
 };
 if(window.Telegram&&window.Telegram.WebApp){try{window.Telegram.WebApp.ready();window.Telegram.WebApp.expand();}catch(e){}}
 loadBatch().catch(function(e){$('exit').innerHTML='<span class="bad">خطا در گرفتن لیست کانفیگ‌ها ('+esc(e&&e.message||e)+')؛ دکمه شروع رو بزن تا دوباره تلاش بشه.</span>';$('start').disabled=false;});

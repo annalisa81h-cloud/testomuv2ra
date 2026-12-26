@@ -54,6 +54,7 @@ import {
   verifyPersonalSubToken,
   validTestHost,
   setupBotMenu,
+  BOT_COMMANDS,
   testPageUrlForUser,
   storeProxies,
   mergeProxyPayloads,
@@ -66,13 +67,18 @@ import { createHmac } from "node:crypto";
 
 assert.equal(inlineKeyboard().inline_keyboard[0][0].callback_data, "top10");
 assert.deepEqual(replyKeyboard(), {
-  keyboard: [[{ text: "دریافت ۱۰ کانفیگ برتر" }, { text: "پروکسی" }],
-             [{ text: "۵۰ کانفیگ" }, { text: "۵۰ تای برتر اینترنت من" }],
-             [{ text: "کشورها" }, { text: "نوع کانفیگ" }],
-             [{ text: "تست از اینترنت من" }]],
+  keyboard: [[{ text: "تست از اینترنت من" }],
+             [{ text: "دریافت ۱۰ کانفیگ برتر" }, { text: "۵۰ کانفیگ" }],
+             [{ text: "۵۰ تای برتر اینترنت من" }, { text: "پروکسی" }],
+             [{ text: "کشورها" }, { text: "نوع کانفیگ" }]],
   resize_keyboard: true,
   is_persistent: true,
+  input_field_placeholder: "یه دکمه رو انتخاب کن…",
 });
+// Every menu entry carries an icon; empty states name the next step.
+assert.ok(BOT_COMMANDS.every((c) => /^\p{Extended_Pictographic}/u.test(c.description)));
+assert.match(formatMyTop50Messages([])[0], /📭.*تست از اینترنت من/s);
+assert.match(formatTop50Messages({ items: [] })[0], /📭.*۵۰ کانفیگ/s);
 assert.equal(isAllowed({ ALLOWED_CHAT_IDS: "123" }, 123, 999), true);
 assert.equal(isAllowed({ ALLOWED_CHAT_IDS: "123" }, 999, 999), false);
 // Empty/unset allowlists = owner + friends/everyone can use button.
@@ -149,6 +155,8 @@ assert.ok(calls.some((call) => {
   if (!call.url.includes("sendMessage")) return false;
   const body = JSON.parse(call.options.body);
   return body.reply_markup?.keyboard?.[0]?.[0]?.text ===
+      "تست از اینترنت من" &&
+    body.reply_markup?.keyboard?.[1]?.[0]?.text ===
       "دریافت ۱۰ کانفیگ برتر" &&
     body.reply_markup?.resize_keyboard === true &&
     body.reply_markup?.is_persistent === true;

@@ -1,18 +1,18 @@
-۱۰ کانفیگ برتر — 2026-12-26T15:21:46+00:00
+۱۰ کانفیگ برتر — 2026-12-26T16:03:55+00:00
 معیار: وصل‌شدن از ایران، بعد سرعت اندازه‌گیری‌شده
 
 
-1. 🇫🇮 فنلاند 1 — iran_home_ok — 2711ms — 2.41 Mbps
+1. 🇫🇮 فنلاند 1 — iran_home_ok — 2750ms — 2.41 Mbps
 vless://VnexVpn@s.vnexjet.ir:9443?security=tls&type=tcp&sni=s.vnexjet.ir&fp=chrome#%F0%9F%87%AB%F0%9F%87%AE%20%D9%81%D9%86%D9%84%D8%A7%D9%86%D8%AF%201
-2. 🇬🇧 بریتانیا 2 — iran_home_ok — 5461ms — 4.65 Mbps
-ss://YWVzLTEyOC1nY206c2hhZG93c29ja3M@141.98.101.179:443#%F0%9F%87%AC%F0%9F%87%A7%20%D8%A8%D8%B1%DB%8C%D8%AA%D8%A7%D9%86%DB%8C%D8%A7%202
-3. 🇩🇪 آلمان 3 — iran_home_ok — 8797ms — 2.46 Mbps
+2. 🇺🇸 آمریکا 2 — iran_home_ok — 5218ms — 9.08 Mbps
+ss://YWVzLTEyOC1nY206c2hhZG93c29ja3M@173.244.56.6:443#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%202
+3. 🇩🇪 آلمان 3 — iran_home_ok — 2511ms — سرعت نامشخص
 vless://03fcc618-b93d-6796-6aed-8a38c975d581@216.106.187.170:443?encryption=none&type=tcp&security=tls&headerType=none&sni=kuruish.org&fp=chrome&spx=/?TELEGRAM--B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub--TELEGRAM&insecure=1&allowInsecure=1#%F0%9F%87%A9%F0%9F%87%AA%20%D8%A2%D9%84%D9%85%D8%A7%D9%86%203
-4. 🇺🇸 آمریکا 4 — iran_home_ok — 1027ms — 25.10 Mbps
-ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@23.154.136.233:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%204
-5. 🇬🇧 بریتانیا 5 — iran_home_ok — 1375ms — 2.88 Mbps
+4. 🇺🇸 آمریکا 4 — iran_home_ok — 5235ms — 8.86 Mbps
+ss://YWVzLTEyOC1nY206c2hhZG93c29ja3M@173.244.56.9:443?#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%204
+5. 🇬🇧 بریتانیا 5 — iran_home_ok — 1636ms — 2.88 Mbps
 vless://50dbb011-4bed-4354-b657-eb464aea0a05@aws4873-91dd.ir-learn.com:443?path=%2FCpanel%2FApi%2FLogs%2Fkey%3Dqsjvsuzh7tr36o8vl73a4fd8s5el137j6j78n5e04ii7rkfuzq68npefs7w12gzx&security=tls&alpn=http%2F1.1&encryption=none&insecure=0&fp=chrome&type=ws&allowInsecure=0&sni=aws4873-91dd.ir-learn.com#%F0%9F%87%AC%F0%9F%87%A7%20%D8%A8%D8%B1%DB%8C%D8%AA%D8%A7%D9%86%DB%8C%D8%A7%205
-6. 🇺🇸 آمریکا 6 — iran_home_ok — 2143ms — 0.02 Mbps
+6. 🇺🇸 آمریکا 6 — iran_home_ok — 2037ms — 0.02 Mbps
 trojan://SvCfTrojanbcdd0a945ddc@proxy.csctvawtfagent.com:443?path=/trojan-cf&security=tls&insecure=0&host=proxy.csctvawtfagent.com&fp=chrome&type=ws&allowInsecure=0&sni=proxy.csctvawtfagent.com#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%206
-7. 🇳🇱 هلند 7 — iran_home_ok — 471ms — 2.89 Mbps
+7. 🇳🇱 هلند 7 — iran_home_ok — 912ms — 2.89 Mbps
 vless://c90395e6-2140-47ad-a54d-9b166729d3ef@xinnusvpn.duckdns.org:8443?encryption=none&fp=ios&host=xinnusvpn.duckdns.org&path=/wsnl&security=tls&sni=xinnusvpn.duckdns.org&type=ws#%F0%9F%87%B3%F0%9F%87%B1%20%D9%87%D9%84%D9%86%D8%AF%207

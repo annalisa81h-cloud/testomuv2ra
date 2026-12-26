@@ -53,7 +53,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-quantity-fix-7"
+SCAN_VERSION = "2026-12-26-checkhost-one-8"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -138,6 +138,18 @@ GLOBALPING_DEADLINE_SECONDS = 120
 GLOBALPING_POLL_TIMEOUT = 35    # per measurement, create + polling
 GLOBALPING_POLL_INTERVAL = 1.5  # API allows 2 GET/s per measurement
 GLOBALPING_CREATE_DELAY = 1.0   # seconds between creations
+# Third Iran-evidence provider: check-host.one documented JSON API
+# (no key; ~20 checks/min and ~200/day per client). Its Iran
+# servers include eyeball and datacenter networks. Budget is tiny
+# (8 checks/run, hourly) to stay far under the daily cap; used to
+# rescue candidates Globalping/check-host left weak or unknown.
+# Only host:port is sent, never config credentials.
+CHECKHOST_ONE_MAX = 8
+CHECKHOST_ONE_PROBES = 5
+CHECKHOST_ONE_CREATE_DELAY = 3.5
+CHECKHOST_ONE_DEADLINE_SECONDS = 90
+CHECKHOST_ONE_POLL_TIMEOUT = 25
+CHECKHOST_ONE_POLL_INTERVAL = 1.5
 GLOBALPING_MAGIC = "IR+eyeball-network"
 # Memory between scans: state.json in the repo root, committed back
 # by the workflow (contents: write). Without the updated workflow
@@ -1854,6 +1866,144 @@ def annotate_globalping_tls(usable, candidates, opener=None,
     return stats
 
 
+class CheckHostOneRateLimited(Exception):
+    """check-host.one answered 429: stop this provider for the run."""
+
+
+def _checkhost_one_request(method, path, body, opener, timeout):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        "https://check-host.one" + path, data=data, method=method,
+        headers={"Content-Type": "application/json",
+                 "Accept": "application/json",
+                 "User-Agent": "iran-config-scanner/1.0"})
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            raise CheckHostOneRateLimited("check-host.one 429")
+        raise
+
+
+def parse_checkhost_one_result(data):
+    """{ok, tested, eyeball_ok, eyeball_tested} from a finished
+    check-host.one TCP-ping measurement. A probe counts ok when it
+    received at least one TCP reply; only IR probes count."""
+    ok = tested = eye_ok = eye_tested = 0
+    for entry in (data or {}).get("results") or []:
+        probe = entry.get("probe") or {}
+        if str(probe.get("country", "")).upper() != "IR":
+            continue
+        result = entry.get("result") or {}
+        stats = result.get("stats") or {}
+        if result.get("status") not in (None, "finished") \
+                and not stats:
+            continue
+        tested += 1
+        received = int(stats.get("rcv") or 0)
+        if received > 0:
+            ok += 1
+        if "eyeball-network" in (probe.get("tags") or []):
+            eye_tested += 1
+            if received > 0:
+                eye_ok += 1
+    return {"ok": ok, "tested": tested,
+            "eyeball_ok": eye_ok, "eyeball_tested": eye_tested}
+
+
+def checkhost_one_tcp(host, port, opener=None, deadline=None,
+                      clock=None, sleep_fn=None,
+                      probes=CHECKHOST_ONE_PROBES,
+                      poll_timeout=CHECKHOST_ONE_POLL_TIMEOUT,
+                      poll_interval=CHECKHOST_ONE_POLL_INTERVAL):
+    """TCP-ping host:port from Iranian check-host.one servers."""
+    clock = clock or time.time
+    sleep_fn = sleep_fn or time.sleep
+    created = _checkhost_one_request(
+        "POST", "/api/v1/measurements",
+        {"type": "ping", "target": host, "limit": probes,
+         "locations": [{"country": "IR"}],
+         "measurementOptions": {"protocol": "TCP", "port": int(port),
+                                "packets": 2}},
+        opener, timeout=15)
+    mid = created.get("id")
+    if not mid:
+        return {"ok": 0, "tested": 0, "error": "no_id"}
+    end = clock() + poll_timeout
+    if deadline is not None:
+        end = min(end, deadline)
+    while True:
+        data = _checkhost_one_request(
+            "GET", "/api/v1/measurements/" + str(mid), None,
+            opener, timeout=15)
+        if data.get("status") != "in-progress":
+            return parse_checkhost_one_result(data)
+        if clock() >= end:
+            return {"ok": 0, "tested": 0, "error": "poll_timeout"}
+        sleep_fn(poll_interval)
+
+
+def annotate_checkhost_one_reachability(
+        usable, candidates, opener=None, log_fn=None, clock=None,
+        sleep_fn=None, deadline_seconds=CHECKHOST_ONE_DEADLINE_SECONDS,
+        max_checks=CHECKHOST_ONE_MAX):
+    """Serial, paced third-provider stage; stamps cho_ok/cho_tested
+    (and eyeball split) on results sharing the tested host:port."""
+    log_fn = log_fn or log
+    clock = clock or time.time
+    sleep_fn = sleep_fn or time.sleep
+    stats = {"checked": 0, "reachable": 0, "unreachable": 0,
+             "unknown": 0, "rate_limited": False, "errors": {}}
+    deadline = clock() + deadline_seconds
+    outcomes = {}
+    for res in list(candidates)[:max_checks]:
+        if clock() > deadline:
+            stats["unknown"] += 1
+            stats["errors"]["deadline"] = \
+                stats["errors"].get("deadline", 0) + 1
+            continue
+        try:
+            outcome = checkhost_one_tcp(
+                res.config.host, res.config.port, opener=opener,
+                deadline=deadline, clock=clock, sleep_fn=sleep_fn)
+        except CheckHostOneRateLimited:
+            stats["rate_limited"] = True
+            stats["unknown"] += 1
+            break
+        except Exception as exc:
+            outcome = {"ok": 0, "tested": 0,
+                       "error": type(exc).__name__}
+        outcomes[(res.config.host.lower(), res.config.port)] = outcome
+        sleep_fn(CHECKHOST_ONE_CREATE_DELAY)
+    for res in usable:
+        outcome = outcomes.get((res.config.host.lower(),
+                                res.config.port))
+        if outcome and outcome.get("tested"):
+            res.cho_ok = outcome["ok"]
+            res.cho_tested = outcome["tested"]
+            res.cho_eyeball_ok = outcome.get("eyeball_ok", 0)
+            res.cho_eyeball_tested = outcome.get("eyeball_tested", 0)
+    for outcome in outcomes.values():
+        if outcome.get("tested"):
+            stats["checked"] += 1
+            if outcome["ok"]:
+                stats["reachable"] += 1
+            else:
+                stats["unreachable"] += 1
+        else:
+            stats["unknown"] += 1
+            err = outcome.get("error", "no_outcome")
+            stats["errors"][err] = stats["errors"].get(err, 0) + 1
+    log_fn("check-host.one Iran: %d host:port tested: %d reachable, "
+           "%d unreachable, %d unknown errors=%s%s"
+           % (stats["checked"], stats["reachable"],
+              stats["unreachable"], stats["unknown"], stats["errors"],
+              " (stopped: 429)" if stats["rate_limited"] else ""))
+    return stats
+
+
 def globalping_status(res):
     """'ok' reachable from Iranian home networks, 'fail' from none
     that answered, else 'unknown' (untested/UDP/no probes)."""
@@ -1876,6 +2026,8 @@ def combined_iran_rank(res):
     dc = iran_status(res)
     if gp == "ok":
         return 0
+    if (getattr(res, "cho_ok", 0) or 0) > 0 and gp != "fail":
+        return 1
     if gp == "unknown" and dc == "ok":
         return 1
     if gp == "unknown" and dc == "unknown":
@@ -2169,6 +2321,9 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN,
 def has_positive_iran_evidence(res):
     if (getattr(res, "gp_ok", 0) or 0) > 0:
         return True
+    if ((getattr(res, "cho_ok", 0) or 0) > 0
+            and globalping_status(res) != "fail"):
+        return True
     return ((getattr(res, "iran_ok", 0) or 0) > 0
             and globalping_status(res) != "fail")
 
@@ -2198,6 +2353,9 @@ def evidence_score(res):
     dc_t = int(getattr(res, "iran_tested", 0) or 0)
     if dc_t:
         score += 10.0 * (getattr(res, "iran_ok", 0) or 0) / dc_t
+    cho_t = int(getattr(res, "cho_tested", 0) or 0)
+    if cho_t:
+        score += 30.0 * (getattr(res, "cho_ok", 0) or 0) / cho_t
     return score
 
 
@@ -2209,6 +2367,13 @@ def has_strong_iran_evidence(res):
         return False
     if _strong_probe_evidence(getattr(res, "gp_ok", 0),
                               getattr(res, "gp_tested", 0)):
+        return True
+    # check-host.one majority (mixed eyeball/datacenter Iran
+    # servers) rescues weak/unknown Globalping evidence, but never
+    # overrides an all-fail eyeball result.
+    if (globalping_status(res) != "fail"
+            and _strong_probe_evidence(getattr(res, "cho_ok", 0),
+                                       getattr(res, "cho_tested", 0))):
         return True
     # TLS/SNI handshake corroboration: at least 2 eyeball TCP
     # successes plus majority TLS handshake success from Iran.
@@ -2296,7 +2461,8 @@ def _apply_iran_evidence(pool, cache):
 
 
 def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
-                        gp_budget, limit):
+                        gp_budget, limit, cho_tested=frozenset(),
+                        cho_budget=0):
     """Next speed-ok TCP batch, source-round-robin, unique host:port."""
     candidates = []
     seen = set()
@@ -2338,7 +2504,8 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
                     and key not in gp_tested
                     and globalping_status(res) != "fail")
         needs_gp = gp_budget > 0 and key not in gp_tested
-        if needs_dc or needs_gp:
+        needs_cho = cho_budget > 0 and key not in cho_tested
+        if needs_dc or needs_gp or needs_cho:
             seen.add(key)
             candidates.append(res)
     return _round_robin_by_source(candidates, limit)
@@ -2346,6 +2513,7 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
 
 def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                        tls_fn=None, tls_max=GLOBALPING_TLS_MAX,
+                       cho_fn=None, cho_max=CHECKHOST_ONE_MAX,
                        target=QUALIFICATION_TARGET,
                        pool_cap=QUALIFICATION_POOL_CAP,
                        batch_size=QUALIFICATION_BATCH_SIZE,
@@ -2395,6 +2563,11 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         res.gp_tested = getattr(res, "gp_tested", 0) or 0
         res.tls_ok = getattr(res, "tls_ok", 0) or 0
         res.tls_tested = getattr(res, "tls_tested", 0) or 0
+        res.cho_ok = getattr(res, "cho_ok", 0) or 0
+        res.cho_tested = getattr(res, "cho_tested", 0) or 0
+        res.cho_eyeball_ok = getattr(res, "cho_eyeball_ok", 0) or 0
+        res.cho_eyeball_tested = \
+            getattr(res, "cho_eyeball_tested", 0) or 0
         if not getattr(res, "speed_status", ""):
             res.speed_status = "unknown"
     cache = {}
@@ -2432,15 +2605,30 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         "gp_rate_limited": False, "gp_errors": {},
         "tls_checked": 0, "tls_reachable": 0, "tls_unreachable": 0,
         "tls_unknown": 0, "tls_rate_limited": False, "tls_errors": {},
+        "cho_checked": 0, "cho_reachable": 0, "cho_unreachable": 0,
+        "cho_unknown": 0, "cho_rate_limited": False, "cho_errors": {},
         "exclusion_reasons": {},
     }
-    dc_spent = gp_spent = tls_spent = retries = speed_index = 0
+    dc_spent = gp_spent = tls_spent = cho_spent = 0
+    retries = speed_index = 0
+    cho_tested, cho_cache = set(), {}
+    for res in pool:
+        if res.cho_tested:
+            cho_tested.add(host_port_key(res))
+            cho_cache[host_port_key(res)] = (
+                res.cho_ok, res.cho_tested, res.cho_eyeball_ok,
+                res.cho_eyeball_tested)
 
     def time_left():
         return deadline is None or clock() < deadline
 
     def refresh_qualified():
         _apply_iran_evidence(pool, cache)
+        for res in pool:
+            values = cho_cache.get(host_port_key(res))
+            if values:
+                (res.cho_ok, res.cho_tested, res.cho_eyeball_ok,
+                 res.cho_eyeball_tested) = values
         stats["qualified"] = _qualified_distinct_count(pool)
         stats["plain_qualified"] = _qualified_distinct_count(
             pool, plain_only=True)
@@ -2502,9 +2690,13 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
             0, iran_max - dc_spent)
         gp_budget = 0 if stats["gp_rate_limited"] else max(
             0, globalping_max - gp_spent)
+        cho_budget = 0 if (cho_fn is None
+                           or stats["cho_rate_limited"]) else max(
+            0, cho_max - cho_spent)
         batch = _select_probe_batch(
             pool, dc_tested, gp_tested, dc_budget, gp_budget,
-            probe_batch_size)
+            probe_batch_size, cho_tested=cho_tested,
+            cho_budget=cho_budget)
         if batch:
             stats["batches"] += 1
             stats["probe_batches"] += 1
@@ -2618,6 +2810,38 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                         cache[host_port_key(res)] = (
                             res.iran_ok, res.iran_tested, old[2], old[3],
                             old[4], old[5])
+                    refresh_qualified()
+            # Third provider: rescue still-unqualified candidates
+            # (weak/unknown Globalping) within its small budget.
+            cho_budget = 0 if (cho_fn is None
+                               or stats["cho_rate_limited"]) else max(
+                0, cho_max - cho_spent)
+            if cho_budget and not goal_met() and time_left():
+                cho_batch = [
+                    r for r in batch
+                    if host_port_key(r) not in cho_tested
+                    and not has_strong_iran_evidence(r)
+                    and globalping_status(r) != "fail"][:cho_budget]
+                if cho_batch:
+                    result = cho_fn(cho_batch) or {}
+                    cho_spent += len(cho_batch)
+                    cho_tested.update(
+                        host_port_key(r) for r in cho_batch)
+                    for key in ("checked", "reachable",
+                                "unreachable", "unknown"):
+                        stats["cho_" + key] += int(result.get(key, 0))
+                    for err, n in (result.get("errors") or {}).items():
+                        stats["cho_errors"][err] = (
+                            stats["cho_errors"].get(err, 0) + int(n))
+                    stats["cho_rate_limited"] = bool(
+                        stats["cho_rate_limited"]
+                        or result.get("rate_limited"))
+                    for res in cho_batch:
+                        if res.cho_tested:
+                            cho_cache[host_port_key(res)] = (
+                                res.cho_ok, res.cho_tested,
+                                res.cho_eyeball_ok,
+                                res.cho_eyeball_tested)
                     refresh_qualified()
             log_fn(
                 "Qualification probe batch %d: qualified=%d/%d "
@@ -3006,6 +3230,8 @@ def iran_status_label(res):
         return ("iran_probe_ok"
                 if getattr(res, "gp_network", "eyeball") == "iran_any"
                 else "iran_home_ok")
+    if (getattr(res, "cho_ok", 0) or 0) > 0 and gp != "fail":
+        return "iran_probe_ok"
     if dc == "ok" and gp == "unknown":
         return "iran_datacenter_ok"
     if gp == "fail" and dc == "fail":
@@ -3045,6 +3271,10 @@ def _payload_items(results, limit=TOP_N):
             "iran_datacenter_ok": int(getattr(res, "iran_ok", 0) or 0),
             "iran_datacenter_tested": int(
                 getattr(res, "iran_tested", 0) or 0),
+            "iran_checkhost_one_ok": int(
+                getattr(res, "cho_ok", 0) or 0),
+            "iran_checkhost_one_tested": int(
+                getattr(res, "cho_tested", 0) or 0),
             "iran_tls_ok": int(getattr(res, "tls_ok", 0) or 0),
             "iran_tls_tested": int(getattr(res, "tls_tested", 0) or 0),
             "transport": config_transport(res.config),
@@ -3547,6 +3777,15 @@ def main(argv=None):
                 GLOBALPING_DEADLINE_SECONDS, remaining),
             max_checks=len(batch), candidates=batch, reset=False)
 
+    def cho_batch(batch):
+        remaining = deadline - time.time()
+        if remaining <= 5:
+            return {"checked": 0, "reachable": 0, "unreachable": 0,
+                    "unknown": len(batch), "rate_limited": False}
+        return annotate_checkhost_one_reachability(
+            usable, batch, deadline_seconds=min(
+                CHECKHOST_ONE_DEADLINE_SECONDS, remaining))
+
     def tls_batch(batch):
         remaining = deadline - time.time()
         if remaining <= 5:
@@ -3559,7 +3798,7 @@ def main(argv=None):
     try:
         finalists, qualification = qualify_candidates(
             usable, speed_batch, iran_batch, globalping_batch,
-            tls_fn=tls_batch, deadline=deadline)
+            tls_fn=tls_batch, cho_fn=cho_batch, deadline=deadline)
     finally:
         speed_tester.kill_all()
     funnel["finalists"] = len(finalists)
@@ -3587,7 +3826,9 @@ def main(argv=None):
     funnel["gp_rate_limited"] = qualification["gp_rate_limited"]
     funnel["gp_errors"] = qualification.get("gp_errors", {})
     for _k in ("tls_checked", "tls_reachable", "tls_unreachable",
-               "tls_unknown", "tls_rate_limited", "tls_errors"):
+               "tls_unknown", "tls_rate_limited", "tls_errors",
+               "cho_checked", "cho_reachable", "cho_unreachable",
+               "cho_unknown", "cho_rate_limited", "cho_errors"):
         funnel[_k] = qualification.get(_k)
     funnel["exclusion_reasons"] = qualification["exclusion_reasons"]
     iran_stats = {

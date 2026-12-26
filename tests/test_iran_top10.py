@@ -928,3 +928,68 @@ class QuantityFixTests(unittest.TestCase):
                           for r in pool},
             dc_budget=20, gp_budget=0, limit=15)
         self.assertEqual(batch, [])
+
+
+class CheckHostOneTests(unittest.TestCase):
+    def _measurement(self):
+        def entry(country, tags, rcv):
+            return {"probe": {"country": country, "tags": tags},
+                    "result": {"status": "finished",
+                               "stats": {"rcv": rcv, "total": 2}}}
+        return {"status": "finished", "results": [
+            entry("IR", ["eyeball-network"], 2),
+            entry("IR", ["datacenter-network"], 2),
+            entry("IR", ["datacenter-network"], 0),
+            entry("IR", ["eyeball-network"], 1),
+            entry("DE", ["eyeball-network"], 2)]}
+
+    def test_parse_counts_only_iran_probes(self):
+        out = run_scan.parse_checkhost_one_result(self._measurement())
+        self.assertEqual(out, {"ok": 3, "tested": 4,
+                               "eyeball_ok": 2, "eyeball_tested": 2})
+
+    def test_majority_rescues_weak_globalping_but_not_all_fail(self):
+        weak = make_plain("cho-weak", speed=10)
+        weak.gp_ok, weak.gp_tested = 1, 3
+        weak.cho_ok, weak.cho_tested = 3, 5
+        self.assertTrue(run_scan.has_strong_iran_evidence(weak))
+        self.assertTrue(run_scan.is_strictly_qualified(weak))
+        failed = make_plain("cho-fail", speed=10)
+        failed.gp_ok, failed.gp_tested = 0, 3
+        failed.cho_ok, failed.cho_tested = 4, 5
+        self.assertFalse(run_scan.has_strong_iran_evidence(failed))
+
+    def test_annotate_stamps_and_stops_on_429(self):
+        import io
+        import urllib.error
+        res = make_plain("cho-live", speed=10)
+        calls = []
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        def opener(req, timeout=None):
+            calls.append(req.full_url)
+            if req.get_method() == "POST":
+                return Resp(json.dumps({"id": "m1"}).encode())
+            return Resp(json.dumps(self._measurement()).encode())
+
+        stats = run_scan.annotate_checkhost_one_reachability(
+            [res], [res], opener=opener, sleep_fn=lambda s: None,
+            log_fn=lambda m: None)
+        self.assertEqual(stats["checked"], 1)
+        self.assertEqual((res.cho_ok, res.cho_tested), (3, 4))
+        self.assertEqual(res.cho_eyeball_ok, 2)
+
+        def limited(req, timeout=None):
+            raise urllib.error.HTTPError(
+                req.full_url, 429, "limited", {}, None)
+
+        stats = run_scan.annotate_checkhost_one_reachability(
+            [res], [res], opener=limited, sleep_fn=lambda s: None,
+            log_fn=lambda m: None)
+        self.assertTrue(stats["rate_limited"])

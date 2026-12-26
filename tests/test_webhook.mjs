@@ -35,6 +35,10 @@ import {
   configType,
   typeKeyboard,
   formatTypeMessages,
+  subscriptionBody,
+  filterSubscriptionItems,
+  handleSubscription,
+  subUrl,
 } from "../telegram_webhook/worker.js";
 import { createHmac } from "node:crypto";
 
@@ -447,7 +451,8 @@ console.log("countries/feedback/status tests passed");
   ]});
   assert.equal(targets.length, 1);
   assert.deepEqual(targets[0], { id: "abc123", host: "example.com", port: 9443,
-    pattern: "plain_domain_sni", name: "فنلاند 1", speed_mbps: 42.5 });
+    pattern: "plain_domain_sni", name: "فنلاند 1", country: "",
+    type: "plain_domain_sni", speed_mbps: 42.5 });
   assert.ok(!JSON.stringify(targets).includes("uuid-secret"));
   assert.ok(!JSON.stringify(targets).includes("vless://"));
   const many = extractTestTargets({ items: Array.from({ length: 600 },
@@ -662,3 +667,49 @@ console.log("top50/mytop50/initData tests passed");
   assert.doesNotMatch(formatTypeMessages(items, "reality").join("\n"), /vless:\/\/a/);
 }
 console.log("type filter tests passed");
+
+
+// --- subscription links per country/type ---
+{
+  const items = [
+    { id: "a1", alive: true, country_code: "DE", protocol: "vless",
+      transport: "tcp", security: "reality", pattern: "reality_tcp",
+      config: "vless://u@de.example.com:443#de" },
+    { id: "a2", alive: true, country_code: "DE", protocol: "vless",
+      transport: "ws", security: "tls", pattern: "tls_transport",
+      config: "vless://u@de2.example.com:443#de2" },
+    { id: "a3", alive: true, country_code: "FI", protocol: "vless",
+      transport: "tcp", security: "reality", pattern: "reality_tcp",
+      config: "vless://u@fi.example.com:443#fi" },
+    { id: "a4", alive: false, country_code: "DE", config: "vless://u@dead:443#x" },
+  ];
+  assert.equal(filterSubscriptionItems(items, { country: "DE" }).length, 2);
+  assert.equal(filterSubscriptionItems(items, { type: "reality" }).length, 2);
+  assert.equal(filterSubscriptionItems(items,
+    { country: "DE", type: "reality" }).length, 1);
+  const decoded = Buffer.from(subscriptionBody(items.slice(0, 2)), "base64")
+    .toString("utf8");
+  assert.ok(decoded.includes("de.example.com"));
+  assert.equal(subUrl({}, "DE"),
+    "https://iran-config-scanner-bot.annalisa81h.workers.dev/sub/DE");
+  // Endpoint shape with mocked catalog (GitHub contents fetch).
+  const catalog = { generated_at: "2026-12-26T00:00:00Z", items,
+    alive_pool: items, countries: {} };
+  const fetchMock = async () => new Response(JSON.stringify(catalog),
+    { status: 200, headers: { "content-type": "application/json" } });
+  const env = { GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t" };
+  const res = await handleSubscription(
+    new Request("https://x.workers.dev/sub/DE"), env, fetchMock);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type"), /text\/plain/);
+  assert.equal(res.headers.get("x-config-count"), "2");
+  const body = Buffer.from(await res.text(), "base64").toString("utf8");
+  assert.ok(body.includes("de.example.com") && !body.includes("fi.example.com"));
+  const resType = await handleSubscription(
+    new Request("https://x.workers.dev/sub/type/reality"), env, fetchMock);
+  assert.equal(resType.headers.get("x-config-count"), "2");
+  const resBad = await handleSubscription(
+    new Request("https://x.workers.dev/sub/nope/x"), env, fetchMock);
+  assert.equal(resBad.status, 404);
+}
+console.log("subscription tests passed");

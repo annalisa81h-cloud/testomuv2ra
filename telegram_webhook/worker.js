@@ -411,6 +411,79 @@ export function typeMoreKeyboard(type, offset, total) {
     callback_data: `type:${type}:${offset + 50}` }]] };
 }
 
+export const WORKER_BASE_URL =
+  "https://iran-config-scanner-bot.annalisa81h.workers.dev";
+export function subUrl(env, path) {
+  const base = String(env?.WORKER_URL || WORKER_BASE_URL).replace(/\/$/, "");
+  return `${base}/sub/${path}`;
+}
+export function subscriptionBody(items) {
+  const seen = new Set(); const lines = [];
+  for (const item of items || []) {
+    const cfg = String(item?.config || "").trim();
+    if (!cfg || seen.has(cfg)) continue;
+    seen.add(cfg); lines.push(cfg);
+  }
+  const bytes = new TextEncoder().encode(lines.join("\n"));
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 8192) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(bin);
+}
+export function filterSubscriptionItems(items, { country = "", type = "" } = {}) {
+  const seen = new Set(); const out = [];
+  for (const item of items || []) {
+    if (!isIranQualified(item) || !item?.config) continue;
+    if (country && String(item.country_code || "").toUpperCase() !== country) continue;
+    if (type && configType(item) !== type) continue;
+    const id = itemId(item);
+    if (seen.has(id)) continue;
+    seen.add(id); out.push(item);
+  }
+  return out.sort((a, b) => {
+    const ra = aliveRank(a), rb = aliveRank(b);
+    for (let i = 0; i < ra.length; i += 1) if (ra[i] !== rb[i]) return ra[i] - rb[i];
+    return 0;
+  });
+}
+export async function handleSubscription(request, env, fetchImpl = fetch) {
+  const url = new URL(request.url);
+  const parts = url.pathname.split("/").filter(Boolean).slice(1)
+    .map((x) => decodeURIComponent(x).toLowerCase());
+  let country = "", type = "", title = "Alive-All";
+  const typeKeys = new Set(CONFIG_TYPES.map(([k]) => k));
+  if (parts.length === 1 && parts[0] === "all") {
+    // all alive
+  } else if (parts.length === 1 && /^[a-z]{2}$/.test(parts[0])) {
+    country = parts[0].toUpperCase(); title = `Alive-${country}`;
+  } else if (parts.length === 2 && parts[0] === "type" && typeKeys.has(parts[1])) {
+    type = parts[1]; title = `Alive-${type}`;
+  } else if (parts.length === 2 && /^[a-z]{2}$/.test(parts[0]) && typeKeys.has(parts[1])) {
+    country = parts[0].toUpperCase(); type = parts[1];
+    title = `Alive-${country}-${type}`;
+  } else {
+    return new Response("Not found", { status: 404 });
+  }
+  try {
+    const payload = await fetchAliveCatalog(env, fetchImpl);
+    const items = filterSubscriptionItems(payload.items, { country, type })
+      .slice(0, 1000);
+    return new Response(subscriptionBody(items), {
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "cache-control": "public, max-age=300",
+        "profile-title": title,
+        "profile-update-interval": "24",
+        "x-config-count": String(items.length),
+      },
+    });
+  } catch {
+    return new Response("", { status: 503,
+      headers: { "content-type": "text/plain; charset=utf-8" } });
+  }
+}
+
 export function githubContentsUrl(env, filePath) {
   const owner = encodeURIComponent(env.GITHUB_OWNER || "");
   const repo = encodeURIComponent(env.GITHUB_REPO || "");
@@ -1185,6 +1258,9 @@ async function sendTop50(env, chatId, fetchImpl) {
     const payload = await fetchAliveCatalog(env, fetchImpl);
     const items = sortTop50Items(payload.items).slice(0, 50);
     const messages = formatTop50Messages(payload);
+    if (messages.length) {
+      messages[0] += `\n🔗 لینک ساب همه کانفیگ‌های زنده:\n<code>${escapeHtml(subUrl(env, "all"))}</code>`;
+    }
     for (let i = 0; i < messages.length; i += 1) {
       await telegram(env, "sendMessage", {
         chat_id: chatId, text: messages[i], parse_mode: "HTML",
@@ -1308,6 +1384,9 @@ async function sendCountry(env, chatId, code, fetchImpl, offset = 0) {
     const all = payload.countries?.[code]?.items || [];
     const items = all.slice(offset, offset + 50);
     const messages = formatCountryMessages(payload, code, offset);
+    if (offset === 0 && messages.length) {
+      messages[0] += `\n🔗 لینک ساب این کشور (کپی کن توی برنامه‌ت):\n<code>${escapeHtml(subUrl(env, code))}</code>`;
+    }
     for (let i = 0; i < messages.length; i += 1) {
       const more = i === messages.length - 1
         ? countryMoreKeyboard(code, offset, all.length) : null;
@@ -1352,6 +1431,9 @@ async function sendType(env, chatId, type, fetchImpl, offset = 0) {
     const payload = await fetchAliveCatalog(env, fetchImpl);
     const all = groupByType(payload.items)[type] || [];
     const messages = formatTypeMessages(payload.items, type, offset, payload.generated_at);
+    if (offset === 0 && messages.length) {
+      messages[0] += `\n🔗 لینک ساب این نوع (کپی کن توی برنامه‌ت):\n<code>${escapeHtml(subUrl(env, `type/${type}`))}</code>`;
+    }
     for (let i = 0; i < messages.length; i += 1) {
       const more = i === messages.length - 1
         ? typeMoreKeyboard(type, offset, all.length) : null;
@@ -1580,6 +1662,8 @@ export function extractTestTargets(payload, limit = 500) {
       targets.push({ id, host, port,
         pattern: FEEDBACK_PATTERNS.has(item.pattern) ? item.pattern : "unknown",
         name: String(item.display_name || item.name || "کانفیگ").slice(0, 40),
+        country: String(item.country_code || item.country || "").slice(0, 8),
+        type: String(item.type || item.pattern || "").slice(0, 24),
         speed_mbps: item.speed_mbps == null
           ? null : Number(item.speed_mbps) });
     } catch { /* skip unparseable */ }
@@ -1589,37 +1673,86 @@ export function extractTestTargets(payload, limit = 500) {
 
 export function testPageHtml(apiBase = "") {
   return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>تست از اینترنت من</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-*{box-sizing:border-box}body{margin:0;font-family:system-ui,Tahoma,sans-serif;background:#0f1420;color:#e8ecf4;line-height:1.9;padding:16px}
-.wrap{max-width:640px;margin:0 auto}h1{font-size:22px;margin:8px 0}
-.card{background:#1a2233;border:1px solid #2a3650;border-radius:16px;padding:16px;margin:12px 0}
-.warn{border-color:#8a6d1f;background:#2a2312}.ok{color:#4ade80}.bad{color:#f87171}.muted{color:#9aa7bd}
-button{width:100%;font-size:18px;padding:14px;border:0;border-radius:14px;background:#2f7cf6;color:#fff;cursor:pointer}
-button:disabled{background:#3a4a66;color:#9aa7bd}
-.bar{height:12px;background:#2a3650;border-radius:99px;overflow:hidden;margin:10px 0}
-.bar>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#2f7cf6,#4ade80);transition:width .2s}
-.row{display:flex;justify-content:space-between;gap:8px;padding:8px 10px;border-bottom:1px solid #2a3650}
-.row:last-child{border-bottom:0}.ping{font-variant-numeric:tabular-nums;white-space:nowrap}
+:root{--bg:#0b1020;--card:rgba(255,255,255,.06);--line:rgba(255,255,255,.12);
+--txt:#eef2ff;--muted:#9aa7c7;--acc:#38bdf8;--acc2:#a78bfa;--ok:#34d399;--bad:#fb7185;--warn:#fbbf24}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:system-ui,Tahoma,sans-serif;color:var(--txt);line-height:1.9;
+background:radial-gradient(900px 500px at 85% -10%,rgba(56,189,248,.28),transparent 60%),
+radial-gradient(800px 500px at 0% 0%,rgba(167,139,250,.25),transparent 55%),var(--bg);
+min-height:100vh;padding:18px 14px 40px}
+.wrap{max-width:640px;margin:0 auto;animation:fade .5s ease both}
+@keyframes fade{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@keyframes pop{from{opacity:0;transform:translateY(6px) scale(.98)}to{opacity:1;transform:none}}
+h1{font-size:24px;margin:6px 0 2px;letter-spacing:-.3px}
+.sub{color:var(--muted);margin:0 0 14px;font-size:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:20px;
+padding:16px;margin:12px 0;backdrop-filter:blur(10px);box-shadow:0 12px 32px rgba(0,0,0,.35)}
+.warn{border-color:rgba(251,191,36,.45);background:rgba(251,191,36,.08)}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.muted{color:var(--muted)}
+button{width:100%;font-size:18px;font-weight:700;padding:15px;border:0;border-radius:16px;
+background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;cursor:pointer;
+box-shadow:0 10px 24px rgba(56,189,248,.35);transition:transform .15s,opacity .15s}
+button:active{transform:scale(.98)}button:disabled{background:#2a3350;color:var(--muted);box-shadow:none}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:12px 0}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:10px;text-align:center}
+.stat b{display:block;font-size:20px;font-variant-numeric:tabular-nums}
+.stat span{color:var(--muted);font-size:12px}
+.ringWrap{display:flex;align-items:center;gap:16px}
+.ring{width:92px;height:92px;flex:0 0 auto;transform:rotate(-90deg)}
+.ring circle{fill:none;stroke-width:9;stroke-linecap:round}
+.ring .bgc{stroke:rgba(255,255,255,.12)}
+.ring .fgc{stroke:url(#grad);stroke-dasharray:251.3;stroke-dashoffset:251.3;transition:stroke-dashoffset .3s ease}
+.ringBox{position:relative;width:92px;height:92px;flex:0 0 auto}
+.ringTxt{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+font-weight:800;font-size:18px;font-variant-numeric:tabular-nums}
+.bar{height:10px;background:rgba(255,255,255,.1);border-radius:99px;overflow:hidden;margin:12px 0 4px}
+.bar>i{display:block;height:100%;width:0;border-radius:99px;
+background:linear-gradient(90deg,var(--acc),var(--ok));transition:width .25s ease}
+.row{display:flex;align-items:center;gap:10px;padding:10px 8px;border-bottom:1px solid var(--line);animation:pop .3s ease both}
+.row:last-child{border-bottom:0}
+.rank{width:30px;height:30px;flex:0 0 auto;border-radius:10px;display:flex;align-items:center;justify-content:center;
+background:rgba(56,189,248,.15);color:var(--acc);font-weight:800;font-size:13px}
+.row.top3 .rank{background:linear-gradient(135deg,#f59e0b,#fbbf24);color:#231a02}
+.meta{flex:1;min-width:0}.meta .nm{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.badges{display:flex;gap:6px;flex-wrap:wrap;margin-top:2px}
+.badge{font-size:11px;line-height:1.6;padding:1px 8px;border-radius:99px;
+background:rgba(255,255,255,.08);border:1px solid var(--line);color:var(--muted)}
+.badge.cc{color:var(--acc);border-color:rgba(56,189,248,.4)}
+.ping{font-variant-numeric:tabular-nums;white-space:nowrap;font-weight:800;color:var(--ok)}
+.ping.mid{color:var(--warn)}.ping.slow{color:var(--bad)}
 b.num{font-variant-numeric:tabular-nums}
+.foot{font-size:13px;color:var(--muted)}
 </style></head><body><div class="wrap">
 <h1>📶 تست کانفیگ‌ها از اینترنت تو</h1>
+<p class="sub">بهترین کانفیگ‌ها روی اینترنت خودت، زنده و مرتب‌شده بر اساس پینگ</p>
 <div class="card warn"><b>قبل از شروع:</b><br>
 🔴 <b>VPN رو خاموش کن</b> تا تست روی اینترنت واقعی خودت انجام بشه.<br>
 ✅ پروکسی تلگرام (MTProto) رو لازم نیست خاموش کنی؛ اون فقط ترافیک خود تلگرام رو می‌بره و روی این صفحه و تست‌ها اثری نداره.</div>
 <div class="card"><div id="exit" class="muted">در حال بررسی خروجی اینترنت تو…</div>
 <div id="count" class="muted"></div></div>
-<button id="start" disabled>شروع تست</button>
+<button id="start" disabled>شروع تست 🚀</button>
+<div class="stats" id="stats" hidden>
+<div class="stat"><b class="num" id="stDone">0</b><span>تست‌شده</span></div>
+<div class="stat"><b class="num ok" id="stOk">0</b><span>موفق ✅</span></div>
+<div class="stat"><b class="num" id="stBest">—</b><span>بهترین پینگ</span></div></div>
 <div class="card" id="progressCard" hidden>
+<div class="ringWrap">
+<div class="ringBox"><svg class="ring" viewBox="0 0 92 92">
+<defs><linearGradient id="grad" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#34d399"/></linearGradient></defs>
+<circle class="bgc" cx="46" cy="46" r="40"/><circle class="fgc" id="ringFg" cx="46" cy="46" r="40"/></svg>
+<div class="ringTxt" id="ringTxt">۰٪</div></div>
 <div>پیشرفت: <b class="num" id="done">0</b> از <b class="num" id="total">0</b>
- — موفق: <b class="num ok" id="okCount">0</b></div>
-<div class="bar"><i id="barFill"></i></div>
-<div id="status" class="muted"></div></div>
+<br>موفق: <b class="num ok" id="okCount">0</b>
+<div id="status" class="muted"></div></div></div>
+<div class="bar"><i id="barFill"></i></div></div>
 <div class="card" id="resultsCard" hidden><b>🏆 بهترین‌ها روی اینترنت تو (کمترین پینگ)</b>
 <div id="results"></div></div>
-<p class="muted">این صفحه از مرورگر خودت به سرورهای کانفیگ وصل می‌شه (سرورها آی‌پی تو رو می‌بینن).
+<p class="foot">این صفحه از مرورگر خودت به سرورهای کانفیگ وصل می‌شه (سرورها آی‌پی تو رو می‌بینن).
 اگه از داخل ربات بازش کرده باشی، نتیجه با آیدی تلگرامت (به‌صورت هش‌شده) ذخیره می‌شه تا دکمه
 «۵۰ تای برتر اینترنت من» بهترین‌های خودت رو بفرسته؛ وگرنه فقط آمار کلی ثبت می‌شه.</p>
 </div><script>
@@ -1628,13 +1761,14 @@ var batch=null,running=false;
 var $=function(id){return document.getElementById(id);};
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){
  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+var FA='۰۱۲۳۴۵۶۷۸۹';function fa(n){return String(n).replace(/[0-9]/g,function(d){return FA[d];});}
 async function loadBatch(){
  batch=await (await fetch(API+'/api/test-batch')).json();
  var ex=batch.exit||{};
  $('exit').innerHTML='خروجی اینترنت تو: <b>'+esc(ex.country||'?')+'</b>'+
   (ex.org||ex.asn?' — '+esc(ex.org||('ASN '+ex.asn)):'')+
   (ex.asn&&ex.org?' (ASN '+esc(ex.asn)+')':'');
- $('count').textContent=(batch.targets?batch.targets.length:0)+' کانفیگ برای تست آماده‌ست.';
+ $('count').textContent=fa(batch.targets?batch.targets.length:0)+' کانفیگ برای تست آماده‌ست.';
  if(ex.country&&ex.country!=='IR'){
   $('exit').innerHTML+='<br><span class="bad">⚠️ خروجی تو ایران نیست (VPN روشنه؟)؛ نتیجه ثبت نمی‌شه. VPN رو خاموش کن و صفحه رو دوباره باز کن.</span>';
   $('start').disabled=true;return false;}
@@ -1647,37 +1781,43 @@ async function probe(t){
   var c=new AbortController();var to=setTimeout(function(){c.abort();},5000);
   await fetch('https://'+t.host+':'+t.port+'/',{mode:'no-cors',cache:'no-store',signal:c.signal});
   clearTimeout(to);
-  return {id:t.id,pattern:t.pattern,outcome:'ok',ms:Math.round(performance.now()-t0),name:t.name};
+  return {id:t.id,pattern:t.pattern,outcome:'ok',ms:Math.round(performance.now()-t0),name:t.name,country:t.country,type:t.type};
  }catch(e){
   var ms=Math.round(performance.now()-t0);
-  // Raw TCP/TLS config servers don't speak HTTPS: a fast rejection
-  // means the server answered (reachable); only a timeout means
-  // filtered/unreachable. Counting fast_reject as failure left
-  // only 1 "pinging" config.
-  if(ms<2200)return {id:t.id,pattern:t.pattern,outcome:'ok',ms:ms,name:t.name};
-  return {id:t.id,pattern:t.pattern,outcome:'timeout',ms:ms,name:t.name};
+  if(ms<2200)return {id:t.id,pattern:t.pattern,outcome:'ok',ms:ms,name:t.name,country:t.country,type:t.type};
+  return {id:t.id,pattern:t.pattern,outcome:'timeout',ms:ms,name:t.name,country:t.country,type:t.type};
  }
 }
 function renderResults(okList){
  var top=okList.slice().sort(function(a,b){return a.ms-b.ms;}).slice(0,50);
+ $('stBest').textContent=top.length?fa(top[0].ms)+'ms':'—';
  $('results').innerHTML=top.map(function(r,i){
-  return '<div class="row"><span>'+(i+1)+'. '+esc(r.name)+'</span>'+
-   '<span class="ping ok">'+r.ms+'ms</span></div>';}).join('')||
+  var cls=r.ms<250?'ping':(r.ms<600?'ping mid':'ping slow');
+  var badges='';
+  if(r.country)badges+='<span class="badge cc">'+esc(r.country)+'</span>';
+  if(r.type||r.pattern)badges+='<span class="badge">'+esc(r.type||r.pattern)+'</span>';
+  return '<div class="row'+(i<3?' top3':'')+'"><div class="rank">'+fa(i+1)+'</div>'+
+   '<div class="meta"><div class="nm">'+esc(r.name)+'</div>'+
+   (badges?'<div class="badges">'+badges+'</div>':'')+'</div>'+
+   '<span class="'+cls+'">'+fa(r.ms)+'ms</span></div>';}).join('')||
    '<div class="muted">هنوز نتیجه موفقی نیومده…</div>';
 }
 $('start').onclick=async function(){
  if(running)return;
  if(!batch){try{if(!(await loadBatch()))return;}catch(e){$('status').textContent='خطا در گرفتن لیست؛ دوباره امتحان کن.';return;}}
- running=true;$('start').disabled=true;$('start').textContent='در حال تست…';
- $('progressCard').hidden=false;$('resultsCard').hidden=false;
+ running=true;$('start').disabled=true;$('start').textContent='در حال تست… ⏳';
+ $('progressCard').hidden=false;$('resultsCard').hidden=false;$('stats').hidden=false;
  var targets=batch.targets||[];var reports=[];var okList=[];var done=0;var idx=0;
- $('total').textContent=targets.length;$('status').textContent='در حال تست از اینترنت تو…';
+ $('total').textContent=fa(targets.length);$('status').textContent='در حال تست از اینترنت تو…';
  async function worker(){
   while(idx<targets.length){
    var t=targets[idx++];var r=await probe(t);reports.push(r);done++;
    if(r.outcome==='ok'){okList.push(r);renderResults(okList);}
-   $('done').textContent=done;$('okCount').textContent=okList.length;
-   $('barFill').style.width=(targets.length?Math.round(done*100/targets.length):100)+'%';
+   var pct=targets.length?Math.round(done*100/targets.length):100;
+   $('done').textContent=fa(done);$('okCount').textContent=fa(okList.length);
+   $('stDone').textContent=fa(done);$('stOk').textContent=fa(okList.length);
+   $('barFill').style.width=pct+'%';$('ringTxt').textContent=fa(pct)+'٪';
+   $('ringFg').style.strokeDashoffset=String(251.3*(1-pct/100));
   }
  }
  var workers=[];for(var i=0;i<Math.min(8,targets.length);i++)workers.push(worker());
@@ -1692,7 +1832,7 @@ $('start').onclick=async function(){
    ?'✅ تموم شد! حالا توی ربات دکمه «۵۰ تای برتر اینترنت من» رو بزن.'
    :'✅ تموم شد و آمار کلی ثبت شد. برای لیست شخصی، این صفحه رو از دکمه «تست از اینترنت من» داخل ربات باز کن.';
  }catch(e){$('status').textContent='تست تموم شد ولی ثبت نتیجه خطا داد؛ دوباره امتحان کن.';}
- $('start').textContent='تست دوباره';$('start').disabled=false;running=false;batch=null;
+ $('start').textContent='تست دوباره 🔄';$('start').disabled=false;running=false;batch=null;
 };
 if(window.Telegram&&window.Telegram.WebApp){try{window.Telegram.WebApp.ready();window.Telegram.WebApp.expand();}catch(e){}}
 loadBatch().catch(function(){$('exit').textContent='خطا در بررسی خروجی اینترنت؛ دکمه شروع رو بزن تا دوباره تلاش بشه.';$('start').disabled=false;});
@@ -1761,6 +1901,9 @@ export default {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/status.json") {
       return Response.json(publicStatus(await getStoreStatus(env)));
+    }
+    if (request.method === "GET" && url.pathname.startsWith("/sub/")) {
+      return handleSubscription(request, env);
     }
     if (request.method === "GET" && url.pathname === "/test") {
       return new Response(testPageHtml(), {

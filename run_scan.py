@@ -53,43 +53,43 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-alive-daily-17"
+SCAN_VERSION = "2026-12-26-fast-alive-18"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
 # run < ~10 minutes; DEADLINE_SECONDS is the hard guard (job
 # timeout is 25 minutes). Stage sub-deadlines keep a slow stage 1
 # from starving the stage-3 clean hunt.
-TCP_CONCURRENCY = 1500
-TCP_TIMEOUT = 1.2
-TCP_DEADLINE_SECONDS = 4 * 60
-TUNNEL_WORKERS = 80
-STAGE1_TUNNEL_TIMEOUT = 6
+TCP_CONCURRENCY = 2000
+TCP_TIMEOUT = 0.8
+TCP_DEADLINE_SECONDS = 240  # fetch+parse+TCP done by ~4m
+TUNNEL_WORKERS = 120
+STAGE1_TUNNEL_TIMEOUT = 4
 STAGE3_TUNNEL_TIMEOUT = 10
-STAGE1_CAP = 100000     # tunnel-test ALL TCP-alive configs
+STAGE1_CAP = 12000      # prioritised cap: plain/TG/diverse first
 # 2026-12-26 run: tunnel-testing 24.9k took the full 12m and
 # left only ~5m for Iran probing (37/100 tested). Plain shapes
 # are ordered first, so a 10m tunnel cap loses no plain configs
 # and buys Iran-probe time, which is the binding constraint.
-STAGE1_DEADLINE_SECONDS = 8 * 60
+STAGE1_DEADLINE_SECONDS = 540  # tunnel stage ends by ~9m
 FINALIST_CAP = 60       # legacy first-batch size / compatibility
 QUALIFICATION_POOL_CAP = 100000  # ALL foreign-passed configs
 QUALIFICATION_BATCH_SIZE = 120  # speed-test batch size
 QUALIFICATION_TARGET = 120  # qualified pool for top50+countries
 QUALIFICATION_PLAIN_TARGET = 40  # plain qualified before stopping
-QUALIFICATION_RESERVE_SECONDS = 10 * 60
+QUALIFICATION_RESERVE_SECONDS = 120  # speed/deep+save reserve
 SOURCE_STAGE1_MIN = 40  # reserved tunnel slots per source, if alive
-SPEED_WORKERS = 40
-SPEED_TIMEOUT = 8
+SPEED_WORKERS = 60
+SPEED_TIMEOUT = 5
 SPEED_MAX_BYTES = 256 * 1024  # ranking signal, not a gate
 SPEED_RETRY_MAX_BYTES = 256 * 1024
-SPEED_RETRY_TIMEOUT = 6
-SPEED_RETRY_CAP = 300
+SPEED_RETRY_TIMEOUT = 4
+SPEED_RETRY_CAP = 60
 SPEED_DEADLINE_SECONDS = 180
-DEADLINE_SECONDS = 22 * 60  # workflow timeout is 25 min
+DEADLINE_SECONDS = 11 * 60  # hard cap: manual run ~8-12m total
 TOP_N = 10
 IRAN_TOP100 = 200       # Iran ping on 200 best speed-passed (reach 50 qualified)
-IRAN_RESERVE_SECONDS = 7 * 60
+IRAN_RESERVE_SECONDS = 60  # save/telegram reserve (no Iran probing)
 IRAN_TOP_N = 5          # Iran-source section shown first in Telegram
 # Stage-1 tunnel slots reserved for Iran sources (CNT-Cafe,
 # Telegram channels, Alirewa-top100) so big aggregator lists can
@@ -142,8 +142,8 @@ MIN_SPEED_MBPS = 0.5      # drop very slow when alternatives exist
 # YouTube, speeds low): top candidates get a 3MB sustained
 # download + YouTube/HTTPS reachability through the tunnel.
 # 256KB burst speed no longer decides the shown lists.
-DEEP_TEST_MAX = 150
-SPEED_PHASE_MAX = 720  # speed-test cap before deep+Iran (was: all pool, deep never ran)
+DEEP_TEST_MAX = 60
+SPEED_PHASE_MAX = 240  # speed-test cap before deep+Iran (was: all pool, deep never ran)
 DEEP_TEST_BYTES = 3 * 1024 * 1024
 DEEP_WORKERS = 30
 PREFERRED_SPEED_MBPS = 5.0   # sustained; preferred for shown lists
@@ -253,9 +253,9 @@ EXTRA_TELEGRAM_CHANNELS = (
     "persianvpnhub", "mtproxy_lists", "VPNBaz", "free1_vpn",
     "V2ray1_Ng",
 )
-TELEGRAM_MESSAGES_PER_CHANNEL = 400
-TELEGRAM_MAX_PAGES = 30       # ~20 messages/page -> 400 within ~20 pages
-TELEGRAM_FETCH_TIMEOUT = 20
+TELEGRAM_MESSAGES_PER_CHANNEL = 150
+TELEGRAM_MAX_PAGES = 8       # ~20 messages/page -> 400 within ~20 pages
+TELEGRAM_FETCH_TIMEOUT = 8
 TELEGRAM_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -518,8 +518,12 @@ def ordered_preset_sources():
     return out
 
 
+FETCH_DEADLINE_SECONDS = 90
+FETCH_WORKERS = 32
+
+
 def fetch_prioritized_links(collect_fn=None, log_fn=None,
-                            telegram_fn=None):
+                            telegram_fn=None, deadline=None):
     """Fetch every preset source; return
     [(link, label, priority, source_id)] in priority order.
     Sources fetch in parallel, order preserved."""
@@ -535,15 +539,32 @@ def fetch_prioritized_links(collect_fn=None, log_fn=None,
         if url.startswith("https://t.me/s/"):
             channel = url.rsplit("/", 1)[1]
             try:
-                return telegram_fn(channel, limit=(400 if priority <= 1 else 250), log_fn=log_fn)
+                return telegram_fn(channel, limit=(150 if priority <= 1 else 100), log_fn=log_fn)
             except Exception as exc:
                 log_fn("Telegram channel %s: failed (%s), skipping"
                        % (channel, type(exc).__name__))
                 return []
         return collect_fn([url], log=log_fn)
 
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        fetched = list(pool.map(fetch_one, sources))
+    fetched = [[] for _ in sources]
+    pool = ThreadPoolExecutor(max_workers=FETCH_WORKERS)
+    try:
+        futures = {pool.submit(fetch_one, e): i
+                   for i, e in enumerate(sources)}
+        timeout = None
+        if deadline is not None:
+            timeout = max(1, deadline - time.time())
+        try:
+            for fut in as_completed(futures, timeout=timeout):
+                try:
+                    fetched[futures[fut]] = fut.result() or []
+                except Exception:
+                    fetched[futures[fut]] = []
+        except Exception:
+            log_fn("Fetch deadline hit; using %d/%d sources so far"
+                   % (sum(1 for f in fetched if f), len(sources)))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     tagged = []
     for (priority, label, _url, source_id), links in zip(sources, fetched):
         for link in links or []:
@@ -1031,8 +1052,21 @@ def select_stage1(alive, cap=STAGE1_CAP,
         if sum(1 for r in selected if is_iran_source(r)) >= reserve:
             break
         take(res)
+    # Per-pattern cap so one shape (e.g. SS/Reality) cannot eat
+    # the whole tunnel budget; backfill below if slots remain.
+    pattern_cap = max(50, int(cap * 0.25))
+    pattern_counts = {}
+    for res in selected:
+        pattern_counts[pattern_bucket(res)] = \
+            pattern_counts.get(pattern_bucket(res), 0) + 1
     for res in others:
+        bucket = pattern_bucket(res)
+        if pattern_counts.get(bucket, 0) >= pattern_cap:
+            continue
+        before = len(selected)
         take(res)
+        if len(selected) > before:
+            pattern_counts[bucket] = pattern_counts.get(bucket, 0) + 1
     for res in ordered:
         take(res)
     chosen_list = [r for r in ordered if id(r) in chosen]
@@ -4242,7 +4276,9 @@ def main(argv=None):
     state = load_state(args.state_file)
     pool_links = pool_tagged_links(state)
     log("Rolling pool: %d qualified configs carried over" % len(pool_links))
-    tagged = pool_links + fetch_prioritized_links()
+    tagged = pool_links + fetch_prioritized_links(
+        deadline=started + FETCH_DEADLINE_SECONDS)
+    fetch_done_at = time.time()
     configs, stats = prepare_prioritized(tagged, max_per_host_port=3)
     funnel = {"fetched": stats["fetched"],
               "raw_fetched": stats["fetched"],
@@ -4284,6 +4320,9 @@ def main(argv=None):
         results[id(cfg)] = res
         if ok:
             alive.append(res)
+    funnel["stage_seconds"] = {
+        "fetch": round(fetch_done_at - started, 1),
+        "tcp": round(time.time() - fetch_done_at, 1)}
     funnel["tcp_alive"] = len(alive)
     funnel["tcp_tested"] = len(tcp)
     funnel["dedup"] = len(configs)
@@ -4306,6 +4345,9 @@ def main(argv=None):
         res.tcp_ok = True
         results[id(res.config)] = res
     working = [r for r in results.values() if r.tunnel_ok]
+    funnel["stage_seconds"]["tunnel"] = round(
+        time.time() - fetch_done_at
+        - funnel["stage_seconds"]["tcp"], 1)
     funnel["working"] = len(working)
     funnel["tunnel_tested"] = len(stage1)
     funnel["tunnel_ok"] = len(working)
@@ -4346,7 +4388,7 @@ def main(argv=None):
             return
         batch_deadline = min(
             deadline - IRAN_RESERVE_SECONDS,
-            time.time() + (45 if retry else 75))
+            time.time() + (25 if retry else 40))
         parallel(
             batch,
             lambda r: speed_tester.measure_speed(
@@ -4359,13 +4401,13 @@ def main(argv=None):
 
     def usability_batch(batch):
         remaining = deadline - time.time()
-        if remaining <= 5 * 60:
+        if remaining <= 70:
             return
         batch_deadline = min(
-            deadline - 5 * 60, time.time() + 180)
+            deadline - 60, time.time() + 60)
         parallel(batch,
                  lambda r: speed_tester.measure_usability(
-                     r, max_bytes=DEEP_TEST_BYTES, timeout=15),
+                     r, max_bytes=DEEP_TEST_BYTES, timeout=10),
                  DEEP_WORKERS, batch_deadline)
 
     def iran_batch(batch):

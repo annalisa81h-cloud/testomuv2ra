@@ -1257,3 +1257,13 @@ class StrongFreshTests(unittest.TestCase):
              "ts": 1000.0}], "configs": {}}
         run_scan.annotate_previous([b], state, now_ts=2000.0)
         self.assertTrue(b.is_previous)
+
+
+class RuntimeBudgetTests(unittest.TestCase):
+    def test_total_budget_8_to_12_minutes(self):
+        self.assertLessEqual(run_scan.DEADLINE_SECONDS, 12 * 60)
+        self.assertLessEqual(run_scan.STAGE1_DEADLINE_SECONDS, 9 * 60)
+        self.assertLessEqual(run_scan.FETCH_DEADLINE_SECONDS, 90)
+        self.assertLessEqual(run_scan.SPEED_PHASE_MAX, 300)
+        self.assertLessEqual(run_scan.DEEP_TEST_MAX, 80)
+        self.assertGreaterEqual(run_scan.STAGE1_CAP, 10000)

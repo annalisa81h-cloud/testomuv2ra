@@ -33,7 +33,7 @@ const BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر";
 const PROXY_BUTTON_TEXT = "پروکسی";
 const COUNTRIES_BUTTON_TEXT = "کشورها";
 const TEST_BUTTON_TEXT = "تست از اینترنت من";
-const TEST_PAGE_URL = "https://iran-config-scanner-bot.annalisa81h.workers.dev/test";
+const DEFAULT_TEST_PAGE_URL = "https://iran-config-scanner-bot.annalisa81h.workers.dev/test";
 const COUNTRY_CODES = ["US","GB","DE","FR","FI","NL","CA","SE","CH","TR"];
 const PROXY_CHANNELS = ["lazzzyturtle", "iMTProto", "proxy_teIegram", "iRoProxy"];
 // Field results: most working proxies came from lazzzyturtle, so it
@@ -59,13 +59,13 @@ export function inlineKeyboard() {
   };
 }
 
-export function replyKeyboard() {
+export function replyKeyboard(env = {}) {
   // Persistent keyboard at the bottom of the chat. Pressing it sends
   // BUTTON_TEXT as a normal message.
   return {
     keyboard: [[{ text: BUTTON_TEXT }, { text: PROXY_BUTTON_TEXT }],
                [{ text: COUNTRIES_BUTTON_TEXT },
-                { text: TEST_BUTTON_TEXT, web_app: { url: TEST_PAGE_URL } }]],
+                { text: TEST_BUTTON_TEXT, web_app: { url: env.TEST_PAGE_URL || DEFAULT_TEST_PAGE_URL } }]],
     resize_keyboard: true,
     is_persistent: true,
   };
@@ -683,7 +683,7 @@ async function sendProxyPayload(env, chatId, payload, fetchImpl) {
       disable_web_page_preview: true,
       reply_markup: item
         ? feedbackKeyboard("proxy", item.channel)
-        : replyKeyboard(),
+        : replyKeyboard(env),
     }, fetchImpl);
   }
   return { ok: true, action: "proxy", count: items.length };
@@ -705,7 +705,7 @@ async function sendProxies(env, chatId, fetchImpl, ctx) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "در حال گرفتن آخرین پروکسی‌ها و تست از ایران…",
-      reply_markup: replyKeyboard(),
+      reply_markup: replyKeyboard(env),
     }, fetchImpl);
     const payload = await refreshProxies(fetchImpl);
     await storeProxies(env, payload).catch(() => false);
@@ -714,7 +714,7 @@ async function sendProxies(env, chatId, fetchImpl, ctx) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم پروکسی‌ها رو بگیرم یا تست کنم. چند دقیقه دیگه دوباره امتحان کن.",
-      reply_markup: replyKeyboard(),
+      reply_markup: replyKeyboard(env),
     }, fetchImpl);
     return { ok: false, action: "proxy_error" };
   }
@@ -764,7 +764,7 @@ async function sendConfigMessages(env, chatId, messages, items, fetchImpl) {
       disable_web_page_preview: true,
       reply_markup: item
         ? feedbackKeyboard("config", item.pattern || "unknown")
-        : replyKeyboard(),
+        : replyKeyboard(env),
     }, fetchImpl);
   }
 }
@@ -781,7 +781,7 @@ async function sendLatestTop10(env, chatId, fetchImpl) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم آخرین لیست رو از گیت‌هاب بخونم. بعد از اسکن بعدی دوباره امتحان کن.",
-      reply_markup: replyKeyboard(),
+      reply_markup: replyKeyboard(env),
     }, fetchImpl);
     return { ok: false, action: "top10_error" };
   }
@@ -800,7 +800,7 @@ async function sendCountries(env, chatId, fetchImpl) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "لیست کشورها هنوز ساخته نشده؛ بعد از اسکن ساعتی بعدی دوباره دکمه کشورها رو بزن.",
-      reply_markup: replyKeyboard(),
+      reply_markup: replyKeyboard(env),
     }, fetchImpl);
     return { ok: false, action: "countries_error" };
   }
@@ -817,7 +817,7 @@ async function sendCountry(env, chatId, code, fetchImpl) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم لیست این کشور رو بخونم. بعد از اسکن بعدی دوباره امتحان کن.",
-      reply_markup: replyKeyboard(),
+      reply_markup: replyKeyboard(env),
     }, fetchImpl);
     return { ok: false, action: "country_error", code };
   }
@@ -832,7 +832,7 @@ async function sendStatus(env, chatId, fetchImpl) {
     text: formatStatusMessage(top10, storeStatus),
     parse_mode: "HTML",
     disable_web_page_preview: true,
-    reply_markup: replyKeyboard(),
+    reply_markup: replyKeyboard(env),
   }, fetchImpl);
   return { ok: true, action: "status" };
 }
@@ -848,7 +848,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "برای کانفیگ یا پروکسی، دکمه‌های پایین صفحه رو بزن:",
-      reply_markup: replyKeyboard(),
+      reply_markup: replyKeyboard(env),
     }, fetchImpl);
     return { ok: true, action: "start" };
   }
@@ -973,7 +973,10 @@ export function testPageHtml() {
 <p>این صفحه از مرورگر خودت به سرورهای کانفیگ وصل می‌شه تا ببینیم روی اپراتور تو باز هستن یا نه.
 فقط نتیجه کلی (موفق/ناموفق و زمان) ثبت می‌شه؛ اسم و آیدی تلگرامت ذخیره نمی‌شه.
 سرورها آی‌پی تو رو می‌بینن.</p>
-<p><b>مهم:</b> قبل از شروع، VPN/پروکسی رو خاموش کن تا تست روی اینترنت واقعی خودت انجام بشه.</p>
+<p><b>مهم:</b> VPN رو خاموش کن تا تست روی اینترنت واقعی خودت انجام بشه.
+پروکسی تلگرام (MTProto) رو لازم نیست خاموش کنی؛ اون فقط ترافیک خود تلگرام رو می‌بره و روی این صفحه و تست‌ها اثری نداره.
+اگه با پروکسی SOCKS5 داخل تلگرام وصلی، اون رو هم خاموش کن.</p>
+<p id="exit"></p>
 <button id="start">شروع تست</button>
 <pre id="log"></pre>
 <script>
@@ -994,6 +997,11 @@ document.getElementById('start').onclick=async()=>{
   document.getElementById('start').disabled=true;
   log('در حال تست…');
   const batch=await (await fetch('/api/test-batch')).json();
+  if(batch.exit){ document.getElementById('exit').textContent=
+    'خروجی اینترنت تو: '+(batch.exit.country||'?')+' — '+(batch.exit.org||batch.exit.asn||'');
+    if(batch.exit.country && batch.exit.country!=='IR'){
+      log('⚠️ خروجی تو ایران نیست (VPN روشنه؟)؛ نتیجه ثبت نمی‌شه. VPN رو خاموش کن و دوباره تست بگیر.');
+      document.getElementById('start').disabled=false; return; } }
   const reports=[];
   for(const t of batch.targets){ const r=await probe(t); reports.push(r);
     log(t.name+': '+(r.outcome==='ok'?'✅ '+r.ms+'ms':'❌')); }
@@ -1004,11 +1012,18 @@ document.getElementById('start').onclick=async()=>{
 </script></body></html>`;
 }
 
-async function handleTestBatch(env) {
+const CORS = { "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET,POST,OPTIONS",
+  "access-control-allow-headers": "content-type" };
+async function handleTestBatch(request, env) {
+  const exit = { country: request.cf?.country || "",
+    asn: request.cf?.asn ? String(request.cf.asn) : "",
+    org: request.cf?.asOrganization || "" };
   try {
     const payload = await fetchLatestTop10(env);
-    return Response.json({ targets: extractTestTargets(payload) });
-  } catch { return Response.json({ targets: [] }); }
+    return Response.json({ targets: extractTestTargets(payload), exit },
+      { headers: CORS });
+  } catch { return Response.json({ targets: [], exit }, { headers: CORS }); }
 }
 
 async function handleTestReport(request, env) {
@@ -1018,7 +1033,7 @@ async function handleTestReport(request, env) {
   const asn = request.cf?.asn ? String(request.cf.asn) : "unknown";
   const country = request.cf?.country || "";
   if (country && country !== "IR") {
-    return Response.json({ ok: true, recorded: 0, note: "non-ir" });
+    return Response.json({ ok: true, recorded: 0, note: "non-ir", country }, { headers: CORS });
   }
   const stub = proxyStoreStub(env);
   if (!stub) return Response.json({ ok: false }, { status: 503 });
@@ -1040,7 +1055,10 @@ export default {
         headers: { "content-type": "text/html; charset=utf-8" } });
     }
     if (request.method === "GET" && url.pathname === "/api/test-batch") {
-      return handleTestBatch(env);
+      return handleTestBatch(request, env);
+    }
+    if (request.method === "OPTIONS" && url.pathname.startsWith("/api/test-")) {
+      return new Response(null, { headers: CORS });
     }
     if (request.method === "POST" && url.pathname === "/api/test-report") {
       return handleTestReport(request, env);

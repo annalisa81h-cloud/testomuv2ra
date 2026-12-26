@@ -1,0 +1,27 @@
+<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>تست از اینترنت من</title>
+<style>body{font-family:system-ui,sans-serif;margin:20px;line-height:1.9}button{font-size:18px;padding:12px 24px;border-radius:12px}</style>
+</head><body>
+<h2>تست کانفیگ‌ها از اینترنت تو</h2>
+<p>VPN رو خاموش کن. پروکسی تلگرام (MTProto) لازم نیست خاموش بشه؛ فقط ترافیک تلگرام رو می‌بره و روی این تست اثری نداره.</p>
+<p id="exit"></p><button id="start">شروع تست</button><pre id="log"></pre>
+<script>
+const API='https://iran-config-scanner-bot.annalisa81h.workers.dev';
+const log=t=>{document.getElementById('log').textContent+=t+"\n";};
+async function probe(t){const t0=performance.now();try{
+ const c=new AbortController();const to=setTimeout(()=>c.abort(),5000);
+ await fetch('https://'+t.host+':'+t.port+'/',{mode:'no-cors',cache:'no-store',signal:c.signal});
+ clearTimeout(to);return{pattern:t.pattern,outcome:'ok',ms:Math.round(performance.now()-t0)};
+}catch(e){const ms=Math.round(performance.now()-t0);
+ return{pattern:t.pattern,outcome:ms<2500?'fast_reject':'timeout',ms};}}
+document.getElementById('start').onclick=async()=>{
+ document.getElementById('start').disabled=true;log('در حال تست…');
+ const batch=await(await fetch(API+'/api/test-batch')).json();
+ if(batch.exit){document.getElementById('exit').textContent='خروجی اینترنت تو: '+(batch.exit.country||'?')+' — '+(batch.exit.org||batch.exit.asn||'');
+  if(batch.exit.country&&batch.exit.country!=='IR'){log('⚠️ خروجی ایران نیست؛ VPN رو خاموش کن.');document.getElementById('start').disabled=false;return;}}
+ const reports=[];for(const t of batch.targets){const r=await probe(t);reports.push(r);
+  log(t.name+': '+(r.outcome==='ok'?'✅ '+r.ms+'ms':'❌'));}
+ await fetch(API+'/api/test-report',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({reports})});
+ log('تموم شد، ممنون!');};
+</script></body></html>

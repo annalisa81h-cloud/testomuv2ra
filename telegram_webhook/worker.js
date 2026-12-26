@@ -73,6 +73,7 @@ export function escapeHtml(value) {
 export function iranLabel(status) {
   return {
     iran_home_ok: "🏠🇮🇷✅ اینترنت خونگی ایران",
+    iran_probe_ok: "🇮🇷✅ پروب داخل ایران",
     iran_datacenter_ok: "🇮🇷✅ سرور داخل ایران",
     iran_partial_fail: "🇮🇷⚠️ نتیجه ایران ناقص/متناقض",
     iran_fail: "🇮🇷❌ از پروب‌های ایران وصل نشد",

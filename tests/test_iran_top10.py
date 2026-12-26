@@ -1,8 +1,10 @@
+import base64
 import json
 import os
 import sys
 import tempfile
 import unittest
+import urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -13,21 +15,26 @@ import scanner_core as core
 
 def make_result(name, *, iran="unknown", speed=-1, latency=100,
                 country="TR", muse_usable=False, muse_status=403,
-                ip_risky=True, host=None):
+                ip_risky=True, host=None, source_id="test",
+                source_label="test", source_priority=3,
+                protocol="vless"):
     host = host or f"{name}.example.com"
     cfg = core.Config(
         raw=f"vless://00000000-0000-0000-0000-000000000000@{host}:443"
             f"?security=reality&type=tcp#{name}",
-        protocol="vless", host=host, port=443, name=name,
+        protocol=protocol, host=host, port=443, name=name,
         params={"security": "reality", "type": "tcp"})
-    cfg.source_label = "test"
-    cfg.source_priority = 3
+    cfg.source_label = source_label
+    cfg.source_id = source_id
+    cfg.source_priority = source_priority
     cfg.source_position = 0
     res = core.Result(
         config=cfg, tunnel_ok=True, exit_ip=f"203.0.113.{abs(hash(name)) % 200 + 1}",
         country=country, latency_ms=latency,
         muse_usable=muse_usable, muse_status=muse_status,
         ip_risky=ip_risky, ip_org="Example Hosting", ip_asn="AS64500 Example")
+    res.tunnel_ok = True
+    res.tcp_latency_ms = latency
     res.iran_ok = res.iran_tested = 0
     res.gp_ok = res.gp_tested = 0
     if iran == "home":
@@ -110,12 +117,84 @@ class IranTop10Tests(unittest.TestCase):
             funnel={"working": 15})
         self.assertEqual(payload["count"], 10)
         self.assertEqual(payload["criteria"],
-                         "iran_reachability_then_measured_speed")
+                         "iran_positive_and_speed_ok_then_speed")
         first = payload["items"][0]
         self.assertEqual(first["rank"], 1)
         self.assertEqual(first["iran_status"], "iran_home_ok")
         self.assertEqual(first["speed_mbps"], 100)
         self.assertTrue(first["config"].startswith("vless://"))
+        self.assertEqual(first["name"], "🇹🇷 ترکیه 1")
+        self.assertEqual(first["display_name"], "🇹🇷 ترکیه 1")
+        self.assertEqual(first["original_name"], "cfg-0")
+        self.assertEqual(first["country_code"], "TR")
+        self.assertEqual(first["country_name_fa"], "ترکیه")
+        self.assertEqual(first["country_flag"], "🇹🇷")
+        self.assertEqual(first["country_source"], "exit_ip")
+        self.assertEqual(
+            urllib.parse.unquote(
+                first["config"].split("#", 1)[1]),
+            "🇹🇷 ترکیه 1")
+        self.assertEqual(
+            len({item["display_name"] for item in payload["items"]}),
+            10)
+
+    def test_fragment_renaming_preserves_link_body(self):
+        links = [
+            "vless://uuid-1@example.com:443?security=reality&"
+            "path=%2Fws%3Fx%3D1#old%20name",
+            "trojan://p%40ss@example.com:8443?sni=example.com#old",
+            "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@example.com:8388"
+            "?plugin=v2ray-plugin%3Bmode%3Dwebsocket#old",
+            "hysteria2://secret@example.com:443?insecure=1&"
+            "sni=example.com#old",
+        ]
+        for link in links:
+            renamed = core.rename_config_link(link, "🇩🇪 آلمان 2")
+            self.assertEqual(
+                renamed.split("#", 1)[0], link.split("#", 1)[0])
+            self.assertEqual(
+                urllib.parse.unquote(renamed.split("#", 1)[1]),
+                "🇩🇪 آلمان 2")
+            self.assertNotIn("🇩🇪", renamed.split("#", 1)[1])
+
+    def test_vmess_ps_renaming_preserves_other_fields(self):
+        original = {
+            "v": "2", "ps": "old name", "add": "example.com",
+            "port": "443", "id": "uuid-2", "aid": "0",
+            "net": "ws", "type": "none", "host": "cdn.example.com",
+            "path": "/ws?ed=2048", "tls": "tls",
+            "sni": "example.com",
+        }
+        encoded = base64.b64encode(json.dumps(
+            original, separators=(",", ":")).encode()).decode()
+        renamed = core.rename_config_link(
+            f"vmess://{encoded}#old", "🇳🇱 هلند 3")
+        payload, fragment = renamed[len("vmess://"):].split("#", 1)
+        decoded = json.loads(base64.b64decode(payload))
+        self.assertEqual(decoded.pop("ps"), "🇳🇱 هلند 3")
+        original.pop("ps")
+        self.assertEqual(decoded, original)
+        self.assertEqual(
+            urllib.parse.unquote(fragment), "🇳🇱 هلند 3")
+
+    def test_unknown_country_and_duplicate_country_names(self):
+        unknown = make_result(
+            "unknown-country", iran="home", speed=10, country="")
+        first_de = make_result(
+            "de-one", iran="home", speed=9, country="DE")
+        second_de = make_result(
+            "de-two", iran="home", speed=8, country="DE")
+        payload = run_scan.build_latest_top10_payload(
+            [unknown, first_de, second_de],
+            generated_at="2026-12-25T00:00:00+00:00")
+        self.assertEqual(
+            [item["display_name"] for item in payload["items"]],
+            ["🏳️ کشور نامشخص 1", "🇩🇪 آلمان 2", "🇩🇪 آلمان 3"])
+        self.assertEqual(payload["items"][0]["country_code"], "")
+        self.assertEqual(
+            payload["items"][0]["country_name_fa"], "کشور نامشخص")
+        self.assertEqual(
+            payload["items"][0]["country_source"], "unknown")
 
     def test_write_latest_top10_json_and_txt(self):
         top10 = [make_result("one", iran="home", speed=12.5)]
@@ -131,9 +210,92 @@ class IranTop10Tests(unittest.TestCase):
                 text = fh.read()
         self.assertEqual(saved, payload)
         self.assertIn("12.50 Mbps", text)
+        self.assertIn("🇹🇷 ترکیه 1", text)
         self.assertIn("vless://", text)
+        self.assertEqual(
+            urllib.parse.unquote(
+                saved["items"][0]["config"].split("#", 1)[1]),
+            "🇹🇷 ترکیه 1")
 
-    def test_telegram_inline_keyboard_payload(self):
+    def test_all_configured_sources_present_once(self):
+        sources = run_scan.ordered_preset_sources()
+        self.assertEqual(len(sources), 41)
+        self.assertEqual(len({sid for *_rest, sid in sources}), 41)
+        labels = [label for _p, label, _url, _sid in sources]
+        self.assertEqual(labels.count("Van-sub"), 15)
+        self.assertEqual(labels.count("Van-direct"), 1)
+        self.assertEqual(
+            sum(1 for label in labels if label.startswith("TG:")), 10)
+        self.assertEqual(len(core.PRESET_SOURCES), 15)
+        self.assertEqual(len(core.PRESET_CONFIGS), 20)
+        self.assertEqual(len(core.EXTRA_FREE_SOURCES), 15)
+
+    def test_stage1_per_source_quota_prevents_crowding_out(self):
+        big = [make_result(
+            f"big-{i}", latency=10 + i, source_id="big",
+            source_label="big", source_priority=5) for i in range(100)]
+        small_a = [make_result(
+            f"a-{i}", latency=500 + i, source_id="small-a",
+            source_label="small-a", source_priority=5)
+            for i in range(3)]
+        small_b = [make_result(
+            f"b-{i}", latency=600 + i, source_id="small-b",
+            source_label="small-b", source_priority=5)
+            for i in range(3)]
+        selected = run_scan.select_stage1(
+            big + small_a + small_b, cap=30, iran_reserve=0)
+        counts = {}
+        for res in selected:
+            counts[res.config.source_id] = (
+                counts.get(res.config.source_id, 0) + 1)
+        self.assertEqual(len(selected), 30)
+        self.assertGreaterEqual(counts["small-a"], 3)
+        self.assertGreaterEqual(counts["small-b"], 3)
+        self.assertLess(counts["big"], 30)
+
+    def test_finalists_represent_sources(self):
+        big = [make_result(
+            f"big-{i}", latency=10 + i, source_id="big",
+            source_label="big") for i in range(50)]
+        small = [make_result(
+            "small-0", latency=900, source_id="small",
+            source_label="small")]
+        finalists = run_scan.select_finalists(big + small, cap=10)
+        self.assertIn("small", {r.config.source_id for r in finalists})
+
+    def test_strict_top_does_not_pad_with_unqualified(self):
+        qualified = [make_result(
+            f"q-{i}", iran="home", speed=20 - i) for i in range(3)]
+        unknown_fast = make_result(
+            "unknown-fast", iran="unknown", speed=999)
+        iran_fail = make_result("iran-fail", iran="fail", speed=999)
+        speed_fail = make_result("speed-fail", iran="home", speed=-1)
+        udp_unknown = make_result(
+            "udp", iran="unknown", speed=999, protocol="hysteria2")
+        shown, _hidden, mode, count = run_scan.select_strict_top(
+            qualified + [unknown_fast, iran_fail, speed_fail,
+                         udp_unknown], limit=10)
+        self.assertEqual(mode, "qualified")
+        self.assertEqual(count, 3)
+        self.assertEqual(len(shown), 3)
+        self.assertTrue(all(
+            run_scan.is_strictly_qualified(r) for r in shown))
+
+    def test_strict_top_fallback_only_when_zero_qualified(self):
+        unknown = make_result("unknown", iran="unknown", speed=10)
+        failed = make_result("failed", iran="fail", speed=999)
+        shown, _hidden, mode, count = run_scan.select_strict_top(
+            [failed, unknown], limit=10)
+        self.assertEqual(mode, "fallback_unknown")
+        self.assertEqual(count, 0)
+        self.assertEqual([r.config.name for r in shown], ["unknown"])
+        payload = run_scan.build_latest_top10_payload(
+            shown, selection_mode=mode)
+        self.assertEqual(payload["selection_mode"], "fallback_unknown")
+        self.assertTrue(payload["items"][0]["fallback"])
+        self.assertFalse(payload["items"][0]["qualified"])
+
+    def test_telegram_reply_keyboard_payload(self):
         captured = {}
 
         class Response:
@@ -154,9 +316,16 @@ class IranTop10Tests(unittest.TestCase):
         sent = run_scan.send_telegram(
             "hello", "TOKEN", "123", opener=opener)
         self.assertEqual(sent, 1)
-        button = captured["body"]["reply_markup"]["inline_keyboard"][0][0]
-        self.assertEqual(button["callback_data"], "top10")
+        markup = captured["body"]["reply_markup"]
+        button = markup["keyboard"][0][0]
         self.assertEqual(button["text"], "دریافت ۱۰ کانفیگ برتر")
+        self.assertTrue(markup["resize_keyboard"])
+        self.assertTrue(markup["is_persistent"])
+        self.assertNotIn("inline_keyboard", markup)
+        # Legacy inline keyboard remains available for old messages.
+        legacy = run_scan.top10_inline_keyboard()
+        self.assertEqual(
+            legacy["inline_keyboard"][0][0]["callback_data"], "top10")
 
     def test_bounded_speed_download_measurement(self):
         body = b"x" * 4096
@@ -176,18 +345,190 @@ class IranTop10Tests(unittest.TestCase):
         self.assertAlmostEqual(
             measured["mbps"], 4096 * 8 / 0.5 / 1_000_000)
 
-    def test_hourly_message_has_button_text_and_no_claude_funnel(self):
-        top10 = [make_result("one", iran="home", speed=10)]
+    def test_batched_qualification_continues_until_ten(self):
+        candidates = []
+        for i in range(90):
+            res = make_result(
+                f"batch-{i}", speed=-1, latency=50 + i,
+                source_id=f"source-{i % 9}",
+                source_label=f"source-{i % 9}")
+            res.speed_status = "unknown"
+            res.exit_ip = f"198.51.100.{i + 1}"
+            candidates.append(res)
+        speed_batches = []
+        probe_batches = []
+
+        def speed_fn(batch, retry=False):
+            if not retry:
+                speed_batches.append(len(batch))
+            for res in batch:
+                res.speed_status = "ok"
+                res.speed_mbps = 20
+
+        def iran_fn(batch):
+            probe_batches.append(len(batch))
+            reachable = 0
+            for res in batch:
+                idx = int(res.config.name.split("-")[1])
+                res.iran_tested = 5
+                res.iran_ok = 3 if idx % 6 == 0 else 0
+                reachable += bool(res.iran_ok)
+            return {"checked": len(batch), "reachable": reachable,
+                    "unreachable": len(batch) - reachable,
+                    "unknown": 0, "nodes": 5, "rate_limited": False}
+
+        def gp_fn(batch):
+            return {"checked": 0, "reachable": 0,
+                    "unreachable": 0, "unknown": len(batch),
+                    "rate_limited": False, "errors": {"http_422": len(batch)}}
+
+        tested, stats = run_scan.qualify_candidates(
+            candidates, speed_fn, iran_fn, gp_fn, target=10,
+            batch_size=30, probe_batch_size=15,
+            iran_max=60, globalping_max=60, log_fn=lambda *_: None)
+        self.assertEqual(stats["qualified"], 10)
+        self.assertGreater(len(speed_batches), 1)
+        self.assertGreater(len(probe_batches), 1)
+        self.assertTrue(all(size <= 15 for size in probe_batches))
+        shown, _hidden, mode, count = run_scan.select_strict_top(
+            tested, limit=10)
+        self.assertEqual((mode, count, len(shown)),
+                         ("qualified", 10, 10))
+        self.assertTrue(all(
+            run_scan.is_strictly_qualified(r) for r in shown))
+
+    def test_batched_qualification_stops_at_probe_budget_no_padding(self):
+        candidates = []
+        for i in range(40):
+            res = make_result(f"budget-{i}", speed=20, latency=50 + i)
+            res.exit_ip = f"203.0.113.{i + 1}"
+            candidates.append(res)
+
+        def speed_fn(_batch, retry=False):
+            raise AssertionError("speed already known")
+
+        def iran_fn(batch):
+            for pos, res in enumerate(batch):
+                res.iran_tested = 5
+                res.iran_ok = 3 if pos == 0 else 0
+            return {"checked": len(batch), "reachable": 1,
+                    "unreachable": len(batch) - 1, "unknown": 0,
+                    "nodes": 5, "rate_limited": False}
+
+        def gp_fn(batch):
+            return {"checked": 0, "reachable": 0,
+                    "unreachable": 0, "unknown": len(batch),
+                    "rate_limited": False, "errors": {"http_422": len(batch)}}
+
+        tested, stats = run_scan.qualify_candidates(
+            candidates, speed_fn, iran_fn, gp_fn, target=10,
+            probe_batch_size=15, iran_max=15, globalping_max=15,
+            log_fn=lambda *_: None)
+        self.assertEqual(stats["qualified"], 1)
+        self.assertEqual(stats["iran_checked"], 15)
+        self.assertEqual(stats["gp_unknown"], 15)
+        shown, _hidden, mode, count = run_scan.select_strict_top(
+            tested, limit=10)
+        self.assertEqual((mode, count, len(shown)),
+                         ("qualified", 1, 1))
+        self.assertIn("iran_unknown", stats["exclusion_reasons"])
+
+    def test_qualification_reuses_host_port_evidence_and_retries_speed(self):
+        first = make_result(
+            "same-host-a", speed=-1, host="shared.example.com",
+            source_id="a", source_label="a")
+        second = make_result(
+            "same-host-b", speed=-1, host="shared.example.com",
+            source_id="b", source_label="b")
+        first.exit_ip = "192.0.2.1"
+        second.exit_ip = "192.0.2.2"
+        for res in (first, second):
+            res.speed_status = "unknown"
+        iran_calls = []
+        gp_calls = []
+
+        def speed_fn(batch, retry=False):
+            for res in batch:
+                if retry:
+                    res.speed_status = "ok"
+                    res.speed_mbps = 8
+                else:
+                    res.speed_status = "failed"
+
+        def iran_fn(_batch):
+            raise AssertionError("positive home evidence is enough")
+
+        def gp_fn(batch):
+            gp_calls.append([r.config.name for r in batch])
+            for res in batch:
+                res.gp_ok, res.gp_tested = 2, 2
+            return {"checked": len(batch), "reachable": len(batch),
+                    "unreachable": 0, "unknown": 0,
+                    "rate_limited": False}
+
+        _tested, stats = run_scan.qualify_candidates(
+            [first, second], speed_fn, iran_fn, gp_fn, target=2,
+            log_fn=lambda *_: None)
+        self.assertEqual(stats["qualified"], 2)
+        self.assertEqual(stats["speed_retried"], 2)
+        self.assertEqual(stats["speed_retry_ok"], 2)
+        self.assertEqual(len(gp_calls), 1)
+        self.assertEqual(len(gp_calls[0]), 1)
+        self.assertTrue(run_scan.is_strictly_qualified(first))
+        self.assertTrue(run_scan.is_strictly_qualified(second))
+
+    def test_globalping_body_has_no_conflicting_global_limit(self):
+        body = run_scan._globalping_body("example.com", 443, 2)
+        self.assertNotIn("limit", body)
+        self.assertEqual(body["locations"],
+                         [{"country": "IR", "limit": 2,
+                           "tags": ["eyeball-network"]}])
+        self.assertEqual(body["measurementOptions"]["protocol"], "TCP")
+
+    def test_check_host_limit_exceeded_is_rate_limited(self):
+        class Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"error":"limit_exceeded"}'
+        with self.assertRaises(run_scan.IranRateLimited):
+            run_scan._check_host_get_json(
+                "/check-tcp?host=x:443", lambda *a, **k: Resp(), 5)
+
+    def test_schedule_guard_dedupes_recent_current_version(self):
+        import datetime as dt
+        now = dt.datetime(2026, 12, 26, 12, 0,
+                          tzinfo=dt.timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "latest_top10.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"generated_at": "2026-12-26T11:30:00+00:00",
+                           "scan_version": run_scan.SCAN_VERSION}, fh)
+            self.assertTrue(run_scan.schedule_guard_skip(path, 50, now))
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"generated_at": "2026-12-26T11:30:00+00:00",
+                           "scan_version": "old"}, fh)
+            self.assertFalse(run_scan.schedule_guard_skip(path, 50, now))
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"generated_at": "2026-12-26T10:00:00+00:00",
+                           "scan_version": run_scan.SCAN_VERSION}, fh)
+            self.assertFalse(run_scan.schedule_guard_skip(path, 50, now))
+
+    def test_hourly_message_is_count_only(self):
+        top10 = [make_result(f"cfg-{i}", iran="home", speed=10-i)
+                 for i in range(3)]
         message = run_scan.build_telegram_message(
             {"fetched": 100, "after_dedup": 80, "working": 20,
              "finalists": 10},
             top10, when="2026-12-25 22:00")
-        self.assertIn("اسکن ساعتی", message)
-        self.assertIn("دریافت ۱۰ کانفیگ برتر", message)
-        self.assertIn("تست Muse", message)  # explicitly says removed
-        self.assertNotIn("کشور Muse ←", message)
+        self.assertEqual(
+            message, "✅ اسکن انجام شد\nتعداد کانفیگ‌ها: 3\n")
+        self.assertNotIn("قیف", message)
+        self.assertNotIn("2026", message)
         self.assertNotIn("vless://", message)
-
+        self.assertNotIn("Muse", message)
+        empty = run_scan.build_telegram_message({}, [])
+        self.assertEqual(
+            empty, "✅ اسکن انجام شد\nتعداد کانفیگ‌ها: 0\n")
 
 if __name__ == "__main__":
     unittest.main()

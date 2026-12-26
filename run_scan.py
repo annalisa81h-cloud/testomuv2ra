@@ -50,6 +50,10 @@ import scanner_core as core
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
+# Bump when probe/selection behaviour changes: the schedule guard
+# always runs once after a version change, then dedupes extra
+# schedule/dispatch attempts for roughly an hour.
+SCAN_VERSION = "2026-12-26-probe-fix-1"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -88,18 +92,19 @@ IRAN_STAGE1_RESERVE = 2000
 TOP_MAX_PER_ASN = 2     # diversity cap in the Telegram top list
 SLOW_MS = 800           # >800ms = slow: sinks below fast risky
 TELEGRAM_LIMIT = 4096
-# Iran reachability via check-host.net Iranian nodes. Kept bounded
-# and polite: batches of 15, at most 60 host:port checks per hourly
-# run, <=5 at a time, spaced creations, stop on HTTP 429. Batching
-# stops as soon as 10 configs qualify, so the cap is a ceiling, not
-# the normal spend.
-IRAN_CHECK_MAX = 60
-IRAN_CHECK_BATCH_SIZE = 15
-IRAN_CHECK_WORKERS = 5
-IRAN_CHECK_DEADLINE_SECONDS = 75
+# Iran reachability via check-host.net Iranian nodes. This is the
+# secondary signal: check-host's unpublished limit is strict from
+# shared GitHub runner IPs (often limit_exceeded after 2-3 rapid
+# creations), so creations are serial and widely spaced, at most
+# 20 host:port checks per hourly run, stopping immediately on a
+# limit response. Globalping runs first.
+IRAN_CHECK_MAX = 20
+IRAN_CHECK_BATCH_SIZE = 10
+IRAN_CHECK_WORKERS = 1
+IRAN_CHECK_DEADLINE_SECONDS = 180
 IRAN_CHECK_POLL_TIMEOUT = 20    # per check, create + polling
 IRAN_CHECK_POLL_INTERVAL = 2
-IRAN_CHECK_CREATE_DELAY = 0.4   # seconds between check creations
+IRAN_CHECK_CREATE_DELAY = 15    # seconds between check creations
 IRAN_CHECK_MAX_NODES = 6
 IRAN_CHECK_FALLBACK_NODES = (
     "ir1.node.check-host.net", "ir3.node.check-host.net",
@@ -109,16 +114,20 @@ IRAN_CHECK_FALLBACK_NODES = (
 UDP_PROTOCOLS = ("hysteria2", "tuic", "wireguard")
 # Iran eyeball/home-network probes via Globalping (no auth needed;
 # 250 tests/hour/IP unauthenticated, one test = one probe). Budget:
-# at most 60 candidates x 3 probes = 180 tests in an hourly run,
-# in batches of 15 and stopping once 10 qualify or on HTTP 429.
+# at most 60 candidates x 2 probes = 120 tests in an hourly run,
+# in batches of 10 and stopping once 10 qualify or on HTTP 429.
+# Iran has only a small probe pool, so concurrency/creation rate
+# are deliberately low. NOTE: per-location limit and the global
+# limit are mutually exclusive in the API; sending both is a 400.
 GLOBALPING_MAX = 60
-GLOBALPING_BATCH_SIZE = 15
-GLOBALPING_PROBES = 3
-GLOBALPING_WORKERS = 5
-GLOBALPING_DEADLINE_SECONDS = 75
-GLOBALPING_POLL_TIMEOUT = 25    # per measurement, create + polling
+GLOBALPING_BATCH_SIZE = 10
+GLOBALPING_PROBES = 2
+GLOBALPING_WORKERS = 3
+GLOBALPING_DEADLINE_SECONDS = 120
+GLOBALPING_POLL_TIMEOUT = 35    # per measurement, create + polling
 GLOBALPING_POLL_INTERVAL = 1.5  # API allows 2 GET/s per measurement
-GLOBALPING_MAGIC = "Iran+eyeball-network"
+GLOBALPING_CREATE_DELAY = 1.0   # seconds between creations
+GLOBALPING_MAGIC = "IR+eyeball-network"
 # Memory between scans: state.json in the repo root, committed back
 # by the workflow (contents: write). Without the updated workflow
 # the file simply does not persist and every run sends the full
@@ -998,11 +1007,19 @@ def _check_host_get_json(path, opener, timeout):
                  "User-Agent": "muse-config-scan/1.0"})
     try:
         with opener(req, timeout=max(1, timeout)) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace"))
+            data = json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
             raise IranRateLimited("check-host rate-limited (429)")
         raise
+    # check-host reports its strict creation limit as HTTP 200
+    # {"error": "limit_exceeded"} rather than 429. Treat it exactly
+    # like a 429: stop creating checks for this run.
+    if isinstance(data, dict) and str(
+            data.get("error") or "").lower() in (
+            "limit_exceeded", "rate_limit", "too_many_requests"):
+        raise IranRateLimited("check-host limit_exceeded")
+    return data
 
 
 def discover_iran_nodes(opener=None, log_fn=None, timeout=10):
@@ -1399,47 +1416,81 @@ def parse_globalping_result(data):
             "tested": tested}
 
 
+def _globalping_body(host, port, probes, eyeball=True):
+    location = {"country": "IR", "limit": probes}
+    if eyeball:
+        location["tags"] = ["eyeball-network"]
+    # Do NOT also send a global "limit": the API treats per-location
+    # and global limits as mutually exclusive and rejects both (400).
+    return {"type": "ping", "target": host,
+            "locations": [location],
+            "timeout": 10,
+            "inProgressUpdates": True,
+            "measurementOptions": {"protocol": "TCP", "port": port,
+                                   "packets": 2}}
+
+
 def globalping_tcp(host, port, opener=None, deadline=None,
                    clock=None, sleep_fn=None,
                    probes=GLOBALPING_PROBES,
                    poll_timeout=GLOBALPING_POLL_TIMEOUT,
-                   poll_interval=GLOBALPING_POLL_INTERVAL):
-    """TCP-test host:port from Iranian eyeball probes.
+                   poll_interval=GLOBALPING_POLL_INTERVAL,
+                   limiter=None):
+    """TCP-test host:port from Iranian probes, eyeball first.
 
-    Returns {"ok","tested"} or None when unknown (no probes,
-    timeout, API error). Raises GlobalpingRateLimited on 429."""
+    Returns {"ok","tested","network"} on a definite answer, or
+    {"ok":0,"tested":0,"error":...} when unknown so callers can
+    log *why* (the old code swallowed every error as unknown,
+    hiding a request-shape bug). Raises GlobalpingRateLimited
+    on 429. If no eyeball probe is available (422), retries once
+    with any Iranian probe and labels it network="iran_any" —
+    still genuine Iran evidence, just not necessarily residential.
+    """
     opener = opener or urllib.request.urlopen
     clock = clock or time.time
     sleep_fn = sleep_fn or time.sleep
     poll_deadline = clock() + poll_timeout
     if deadline is not None:
         poll_deadline = min(poll_deadline, deadline)
-    body = {"type": "ping", "target": host,
-            "locations": [{"magic": GLOBALPING_MAGIC,
-                           "limit": probes}],
-            "limit": probes,
-            "measurementOptions": {"protocol": "TCP", "port": port,
-                                   "packets": 2}}
-    try:
-        created = _globalping_request(
-            "POST", "/v1/measurements", body, opener,
-            min(15, max(1, poll_deadline - clock())))
-    except GlobalpingRateLimited:
-        raise
-    except Exception:
-        return None  # includes 422 no-probes-found
+    created = None
+    network = "eyeball"
+    for eyeball in (True, False):
+        if limiter is not None and not limiter.wait(poll_deadline):
+            return {"ok": 0, "tested": 0, "error": "deadline"}
+        try:
+            created = _globalping_request(
+                "POST", "/v1/measurements",
+                _globalping_body(host, port, probes, eyeball), opener,
+                min(15, max(1, poll_deadline - clock())))
+        except GlobalpingRateLimited:
+            raise
+        except urllib.error.HTTPError as exc:
+            if eyeball and exc.code == 422:
+                network = "iran_any"
+                continue
+            return {"ok": 0, "tested": 0,
+                    "error": "http_%d" % exc.code}
+        except Exception as exc:
+            return {"ok": 0, "tested": 0,
+                    "error": type(exc).__name__}
+        if isinstance(created, dict) and created.get("id") \
+                and created.get("probesCount") != 0:
+            break
+        if eyeball:
+            network = "iran_any"
+            created = None
+            continue
+        return {"ok": 0, "tested": 0, "error": "no_probes"}
     if not isinstance(created, dict) or not created.get("id"):
-        return None
-    if created.get("probesCount") == 0:
-        return None
+        return {"ok": 0, "tested": 0, "error": "no_probes"}
     measurement_id = str(created["id"])
     while True:
         remaining = poll_deadline - clock()
         if remaining <= 0:
-            return None
+            return {"ok": 0, "tested": 0, "error": "timeout"}
         sleep_fn(min(poll_interval, remaining))
         if clock() > poll_deadline:
-            return None
+            return {"ok": 0, "tested": 0, "error": "timeout"}
         try:
             data = _globalping_request(
                 "GET", "/v1/measurements/"
@@ -1447,16 +1498,20 @@ def globalping_tcp(host, port, opener=None, deadline=None,
                 min(15, max(1, poll_deadline - clock())))
         except GlobalpingRateLimited:
             raise
-        except Exception:
-            return None
+        except urllib.error.HTTPError as exc:
+            return {"ok": 0, "tested": 0,
+                    "error": "poll_http_%d" % exc.code}
+        except Exception as exc:
+            return {"ok": 0, "tested": 0,
+                    "error": type(exc).__name__}
         outcome = parse_globalping_result(data)
         if outcome is not None:
+            outcome["network"] = network
             return outcome
         if isinstance(data, dict) and str(
                 data.get("status") or "").lower() not in (
                 "in-progress", "in_progress", ""):
-            return None  # finished/failed but nothing definite
-
+            return {"ok": 0, "tested": 0, "error": "indefinite"}
 
 def globalping_status(res):
     """'ok' reachable from Iranian home networks, 'fail' from none
@@ -1509,7 +1564,7 @@ def annotate_globalping_reachability(
             res.gp_ok = 0
             res.gp_tested = 0
     stats = {"checked": 0, "reachable": 0, "unreachable": 0,
-             "unknown": 0, "rate_limited": False}
+             "unknown": 0, "rate_limited": False, "errors": {}}
     if candidates is None:
         candidates = select_iran_check_candidates(clean, risky,
                                                   limit=max_checks)
@@ -1519,16 +1574,17 @@ def annotate_globalping_reachability(
         return stats
     deadline = clock() + deadline_seconds
     stop = threading.Event()
+    limiter = _CreateLimiter(GLOBALPING_CREATE_DELAY, clock, sleep_fn)
 
     def run_one(res):
         if stop.is_set() or clock() > deadline:
-            return res, None
+            return res, {"ok": 0, "tested": 0, "error": "deadline"}
         try:
             outcome = globalping_tcp(
                 res.config.host, res.config.port, opener=opener,
                 deadline=deadline, clock=clock, sleep_fn=sleep_fn,
                 probes=probes, poll_timeout=poll_timeout,
-                poll_interval=poll_interval)
+                poll_interval=poll_interval, limiter=limiter)
         except GlobalpingRateLimited:
             stop.set()
             raise
@@ -1553,13 +1609,14 @@ def annotate_globalping_reachability(
     for res in usable:
         outcome = outcomes.get((res.config.host.lower(),
                                 res.config.port))
-        if outcome:
+        if outcome and outcome.get("tested"):
             res.gp_ok = outcome["ok"]
             res.gp_tested = outcome["tested"]
+            res.gp_network = outcome.get("network", "eyeball")
     for res in candidates:
         outcome = outcomes.get((res.config.host.lower(),
                                 res.config.port))
-        if outcome:
+        if outcome and outcome.get("tested"):
             stats["checked"] += 1
             if outcome["ok"]:
                 stats["reachable"] += 1
@@ -1567,11 +1624,12 @@ def annotate_globalping_reachability(
                 stats["unreachable"] += 1
         else:
             stats["unknown"] += 1
-    log_fn("Globalping Iran eyeball: %d host:port tested from "
-           "Iranian home-network probes: %d reachable, %d "
-           "unreachable, %d unknown%s"
+            err = (outcome or {}).get("error", "no_outcome")
+            stats["errors"][err] = stats["errors"].get(err, 0) + 1
+    log_fn("Globalping Iran: %d host:port tested: %d reachable, "
+           "%d unreachable, %d unknown errors=%s%s"
            % (stats["checked"], stats["reachable"],
-              stats["unreachable"], stats["unknown"],
+              stats["unreachable"], stats["unknown"], stats["errors"],
               " (stopped: 429 rate-limit)" if stats["rate_limited"]
               else ""))
     return stats
@@ -1677,8 +1735,13 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
 
 
 def has_positive_iran_evidence(res):
-    return ((getattr(res, "gp_ok", 0) or 0) > 0
-            or (getattr(res, "iran_ok", 0) or 0) > 0)
+    if (getattr(res, "gp_ok", 0) or 0) > 0:
+        return True
+    # Datacenter evidence only counts when home probes did not
+    # definitively fail: filtering often applies to consumer
+    # connections while datacenter nodes still connect.
+    return ((getattr(res, "iran_ok", 0) or 0) > 0
+            and globalping_status(res) != "fail")
 
 
 def is_strictly_qualified(res):
@@ -1761,7 +1824,8 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
         key = host_port_key(res)
         if key in seen:
             continue
-        needs_dc = dc_budget > 0 and key not in dc_tested
+        needs_dc = (dc_budget > 0 and key not in dc_tested
+                    and globalping_status(res) != "fail")
         needs_gp = gp_budget > 0 and key not in gp_tested
         if needs_dc or needs_gp:
             seen.add(key)
@@ -1775,7 +1839,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                        batch_size=QUALIFICATION_BATCH_SIZE,
                        iran_max=IRAN_CHECK_MAX,
                        globalping_max=GLOBALPING_MAX,
-                       probe_batch_size=IRAN_CHECK_BATCH_SIZE,
+                       probe_batch_size=GLOBALPING_BATCH_SIZE,
                        retry_cap=SPEED_RETRY_CAP,
                        deadline=None, clock=None, log_fn=None):
     """Iteratively qualify configs until `target` or budgets end.
@@ -1819,7 +1883,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         "iran_nodes": 0, "iran_rate_limited": False,
         "gp_checked": 0, "gp_reachable": 0,
         "gp_unreachable": 0, "gp_unknown": 0,
-        "gp_rate_limited": False,
+        "gp_rate_limited": False, "gp_errors": {},
         "exclusion_reasons": {},
     }
     dc_spent = gp_spent = retries = speed_index = 0
@@ -1844,10 +1908,44 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         if batch:
             stats["batches"] += 1
             stats["probe_batches"] += 1
+            # Globalping (Iranian home/eyeball probes) first: it is
+            # the strongest signal and has a usable API budget.
+            # check-host runs afterwards, only for candidates still
+            # without positive evidence and not home-failed, because
+            # its creation limit from shared runner IPs is tiny.
+            if gp_budget:
+                gp_batch = [
+                    r for r in batch
+                    if host_port_key(r) not in gp_tested
+                    and not has_positive_iran_evidence(r)][:gp_budget]
+                if gp_batch and time_left():
+                    result = globalping_fn(gp_batch) or {}
+                    gp_spent += len(gp_batch)
+                    gp_tested.update(host_port_key(r) for r in gp_batch)
+                    for key in ("checked", "reachable", "unreachable",
+                                "unknown"):
+                        stats["gp_" + key] += int(result.get(key, 0))
+                    for err, n in (result.get("errors") or {}).items():
+                        stats["gp_errors"][err] = (
+                            stats["gp_errors"].get(err, 0) + int(n))
+                    stats["gp_rate_limited"] = bool(
+                        stats["gp_rate_limited"]
+                        or result.get("rate_limited"))
+                    for res in gp_batch:
+                        old = cache.get(host_port_key(res), (0, 0, 0, 0))
+                        cache[host_port_key(res)] = (
+                            old[0], old[1], res.gp_ok, res.gp_tested)
+                    refresh_qualified()
+            if stats["qualified"] >= target or not time_left():
+                break
+            dc_budget = 0 if stats["iran_rate_limited"] else max(
+                0, iran_max - dc_spent)
             if dc_budget:
-                dc_batch = [r for r in batch
-                            if host_port_key(r) not in dc_tested]
-                dc_batch = dc_batch[:dc_budget]
+                dc_batch = [
+                    r for r in batch
+                    if host_port_key(r) not in dc_tested
+                    and not has_positive_iran_evidence(r)
+                    and globalping_status(r) != "fail"][:dc_budget]
                 if dc_batch and time_left():
                     result = iran_fn(dc_batch) or {}
                     dc_spent += len(dc_batch)
@@ -1865,35 +1963,12 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                         cache[host_port_key(res)] = (
                             res.iran_ok, res.iran_tested, old[2], old[3])
                     refresh_qualified()
-            if stats["qualified"] >= target or not time_left():
-                break
-            gp_budget = 0 if stats["gp_rate_limited"] else max(
-                0, globalping_max - gp_spent)
-            if gp_budget:
-                gp_batch = [
-                    r for r in batch
-                    if host_port_key(r) not in gp_tested
-                    and not has_positive_iran_evidence(r)][:gp_budget]
-                if gp_batch and time_left():
-                    result = globalping_fn(gp_batch) or {}
-                    gp_spent += len(gp_batch)
-                    gp_tested.update(host_port_key(r) for r in gp_batch)
-                    for key in ("checked", "reachable", "unreachable",
-                                "unknown"):
-                        stats["gp_" + key] += int(result.get(key, 0))
-                    stats["gp_rate_limited"] = bool(
-                        stats["gp_rate_limited"]
-                        or result.get("rate_limited"))
-                    for res in gp_batch:
-                        old = cache.get(host_port_key(res), (0, 0, 0, 0))
-                        cache[host_port_key(res)] = (
-                            old[0], old[1], res.gp_ok, res.gp_tested)
-                    refresh_qualified()
             log_fn(
                 "Qualification probe batch %d: qualified=%d/%d "
-                "iran_checked=%d gp_checked=%d"
+                "gp_checked=%d iran_checked=%d gp_errors=%s"
                 % (stats["probe_batches"], stats["qualified"], target,
-                   stats["iran_checked"], stats["gp_checked"]))
+                   stats["gp_checked"], stats["iran_checked"],
+                   stats["gp_errors"]))
             continue
 
         if speed_index >= len(pool):
@@ -2241,7 +2316,9 @@ def iran_status_label(res):
     gp = globalping_status(res)
     dc = iran_status(res)
     if gp == "ok":
-        return "iran_home_ok"
+        return ("iran_probe_ok"
+                if getattr(res, "gp_network", "eyeball") == "iran_any"
+                else "iran_home_ok")
     if dc == "ok" and gp == "unknown":
         return "iran_datacenter_ok"
     if gp == "fail" and dc == "fail":
@@ -2308,6 +2385,7 @@ def build_latest_top10_payload(top10, generated_at=None, funnel=None,
     return {
         "version": 2,
         "generated_at": generated_at,
+        "scan_version": SCAN_VERSION,
         "criteria": "iran_positive_and_speed_ok_then_speed",
         "selection_mode": selection_mode,
         "count": len(items),
@@ -2527,6 +2605,33 @@ def log_source_stats(stats, log_fn=None):
                row["finalist"], row["top10"]))
 
 
+def schedule_guard_skip(latest_path, guard_minutes, now=None):
+    """True when a non-forced run should skip: a scan with the
+    current SCAN_VERSION already completed within guard_minutes.
+    GitHub schedules are delayed/dropped at minute 0, so the
+    workflow attempts several off-peak times per hour and this
+    guard makes the actual scan+Telegram message ~hourly, also
+    deduping any leftover cron-job.org dispatch. A version change
+    or a missing/stale latest file always runs."""
+    if not guard_minutes or guard_minutes <= 0:
+        return False
+    try:
+        with open(latest_path, encoding="utf-8") as fh:
+            payload = json.load(fh)
+        if payload.get("scan_version") != SCAN_VERSION:
+            return False
+        generated = datetime.datetime.fromisoformat(
+            str(payload.get("generated_at") or "").replace("Z", "+00:00"))
+        if generated.tzinfo is None:
+            generated = generated.replace(
+                tzinfo=datetime.timezone.utc)
+    except Exception:
+        return False
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    age = (now - generated).total_seconds()
+    return 0 <= age < guard_minutes * 60
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--send-telegram", action="store_true")
@@ -2535,7 +2640,16 @@ def main(argv=None):
         "SING_BOX_PATH", DEFAULT_CORE_PATH))
     ap.add_argument("--state-file", default=os.path.join(
         BASE, STATE_FILENAME))
+    ap.add_argument("--guard-minutes", type=int, default=0,
+                    help="skip if a current-version scan completed "
+                         "within this many minutes (schedule dedupe)")
     args = ap.parse_args(argv)
+    if schedule_guard_skip(os.path.join(BASE, LATEST_TOP10_JSON),
+                           args.guard_minutes):
+        log("Schedule guard: recent scan already completed; "
+            "skipping duplicate run.")
+        print(json.dumps({"ok": True, "skipped": "schedule_guard"}))
+        return 0
     started = time.time()
     deadline = started + DEADLINE_SECONDS
     output_dir = args.output_dir
@@ -2697,6 +2811,7 @@ def main(argv=None):
     funnel["gp_unreachable"] = qualification["gp_unreachable"]
     funnel["gp_unknown"] = qualification["gp_unknown"]
     funnel["gp_rate_limited"] = qualification["gp_rate_limited"]
+    funnel["gp_errors"] = qualification.get("gp_errors", {})
     funnel["exclusion_reasons"] = qualification["exclusion_reasons"]
     iran_stats = {
         "checked": funnel["iran_checked"],

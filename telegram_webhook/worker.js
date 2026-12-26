@@ -71,7 +71,7 @@ export function replyKeyboard(env = {}) {
     keyboard: [[{ text: BUTTON_TEXT }, { text: PROXY_BUTTON_TEXT }],
                [{ text: TOP50_BUTTON_TEXT }, { text: MYTOP50_BUTTON_TEXT }],
                [{ text: COUNTRIES_BUTTON_TEXT }, { text: TYPES_BUTTON_TEXT }],
-               [{ text: TEST_BUTTON_TEXT, web_app: { url: env.TEST_PAGE_URL || DEFAULT_TEST_PAGE_URL } }]],
+               [{ text: TEST_BUTTON_TEXT }]],
     resize_keyboard: true,
     is_persistent: true,
   };
@@ -540,7 +540,10 @@ export async function handleSubscription(request, env, fetchImpl = fetch) {
     const all = catalogAllItems(payload, { country, type });
     const items = filterSubscriptionItems(all, { country, type })
       .slice(0, country || type ? 20000 : 5000);
-    return new Response(subscriptionBody(items), {
+    const plain = url.searchParams.get("format") === "plain";
+    return new Response(plain
+      ? items.map((i) => i.config).join("\n")
+      : subscriptionBody(items), {
       headers: {
         "content-type": "text/plain; charset=utf-8",
         "cache-control": "public, max-age=300",
@@ -1090,6 +1093,20 @@ export async function verifyPersonalSubToken(env, token) {
   if (!m || Number(m[2]) < Date.now() / 1000) return null;
   return (await personalSubToken(env, m[1], m[2])) === token ? m[1] : null;
 }
+// Signed personal-test session token issued by the bot in the
+// WebApp URL. Reply-keyboard WebApp buttons do not reliably carry
+// initData user identity, so identity must not depend on it alone.
+export async function testSessionToken(env, userHash, exp) {
+  const sig = bytesToHex(await hmacSha256(
+    textEncoder.encode(env.TELEGRAM_WEBHOOK_SECRET || "dev"),
+    `test:${userHash}:${exp}`));
+  return `${userHash}.${exp}.${sig}`;
+}
+export async function verifyTestSessionToken(env, token) {
+  const m = /^([0-9a-f]{64})\.(\d{10})\.([0-9a-f]{64})$/.exec(String(token || ""));
+  if (!m || Number(m[2]) < Date.now() / 1000) return null;
+  return (await testSessionToken(env, m[1], m[2])) === token ? m[1] : null;
+}
 
 // Validate Telegram WebApp initData (HMAC with the "WebAppData"
 // secret derivation). Returns { userId, authDate } or null.
@@ -1307,11 +1324,43 @@ export async function fetchCatalog(env, fetchImpl = fetch) {
     }
   } catch { /* fall through to embedded alive catalog */ }
   const top10 = await fetchLatestTop10(env, fetchImpl);
+  // latest_by_country.json may be missing (workflow cannot commit
+  // it) and embedded countries then carry counts without links,
+  // which made every /sub/* empty. Synthesize a real catalog from
+  // alive/speed/top10 pools so subs and test always have configs.
+  const poolItems = [];
+  for (const list of [top10.alive_pool, top10.qualified_pool,
+                      top10.speed_pool, top10.items]) {
+    if (Array.isArray(list)) poolItems.push(...list);
+  }
+  const countries = {};
+  const seenCfg = new Set();
+  for (const item of poolItems) {
+    const cfg = String(item?.config || "").trim();
+    if (!cfg || seenCfg.has(cfg)) continue;
+    seenCfg.add(cfg);
+    const code = /^[A-Z]{2}$/.test(String(item.country_code || ""))
+      ? item.country_code : "??";
+    const entry = countries[code] || (countries[code] = {
+      code, name_fa: item.country_name_fa || code,
+      flag: item.country_flag || "", count: 0, alive_count: 0, items: [] });
+    entry.items.push({ ...item, alive: item.alive !== false,
+      type: item.type || configType(item), country_code: code });
+    entry.count = entry.items.length;
+    entry.alive_count = entry.items.filter((i) => i.alive).length;
+  }
+  const typeCounts = {};
+  for (const entry of Object.values(countries)) {
+    for (const item of entry.items) {
+      typeCounts[item.type] = (typeCounts[item.type] || 0) + 1;
+    }
+  }
   return { generated_at: top10.generated_at,
-           counts: top10.country_counts || {},
-           type_counts: top10.type_counts || {},
-           total: top10.catalog_total || 0,
-           countries: top10.countries || {} };
+           counts: Object.fromEntries(Object.entries(countries)
+             .map(([c, e]) => [c, e.count])),
+           type_counts: typeCounts,
+           total: seenCfg.size,
+           countries };
 }
 async function fetchByCountry(env, fetchImpl = fetch) {
   return fetchCatalog(env, fetchImpl);
@@ -1655,6 +1704,27 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     return sendSingle(env, chatId, singleId, fetchImpl, userId);
   }
 
+  if (message?.text?.trim() === TEST_BUTTON_TEXT ||
+      /^\/test(?:@\w+)?(?:\s|$)/.test(message?.text || "")) {
+    const chatId = message.chat?.id;
+    const userId = message.from?.id;
+    if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
+    const userHash = await hashUserId(
+      userId, env.TELEGRAM_WEBHOOK_SECRET || "");
+    const exp = Math.floor(Date.now() / 1000) + 7 * 24 * 3600;
+    const token = await testSessionToken(env, userHash, exp);
+    const base = String(env.TEST_PAGE_URL || DEFAULT_TEST_PAGE_URL);
+    const sep = base.includes("?") ? "&" : "?";
+    await telegram(env, "sendMessage", {
+      chat_id: chatId,
+      text: "VPN رو خاموش کن و دکمه زیر رو بزن تا تست از اینترنت خودت شروع بشه:",
+      reply_markup: { inline_keyboard: [[
+        { text: "📶 شروع تست از اینترنت من",
+          web_app: { url: `${base}${sep}t=${token}` } }]] },
+    }, fetchImpl);
+    return { ok: true, action: "test_link" };
+  }
+
   if (message?.text?.trim() === COUNTRIES_BUTTON_TEXT ||
       /^\/countries(?:@\w+)?(?:\s|$)/.test(message?.text || "")) {
     const chatId = message.chat?.id;
@@ -1979,8 +2049,16 @@ var $=function(id){return document.getElementById(id);};
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){
  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
 var FA='۰۱۲۳۴۵۶۷۸۹';function fa(n){return String(n).replace(/[0-9]/g,function(d){return FA[d];});}
+var sessionToken=new URLSearchParams(location.search).get('t')||'';
+function getInitData(){
+ try{if(window.Telegram&&window.Telegram.WebApp&&window.Telegram.WebApp.initData)return window.Telegram.WebApp.initData;}catch(e){}
+ try{var h=new URLSearchParams(location.hash.replace(/^#/,''));return h.get('tgWebAppData')||'';}catch(e){return '';}
+}
 async function loadBatch(){
- batch=await (await fetch(API+'/api/test-batch?offset=0&limit=300')).json();
+ var res=await fetch(API+'/api/test-batch?offset=0&limit=300');
+ if(!res.ok)throw new Error('batch '+res.status);
+ batch=await res.json();
+ if(!batch.targets||!batch.targets.length)throw new Error('empty');
  var ex=batch.exit||{};
  $('exit').innerHTML='خروجی اینترنت تو: <b>'+esc(ex.country||'?')+'</b>'+
   (ex.org||ex.asn?' — '+esc(ex.org||('ASN '+ex.asn)):'')+
@@ -2024,12 +2102,13 @@ $('start').onclick=async function(){
  running=true;$('start').disabled=true;$('start').textContent='در حال تست… ⏳';
  $('progressCard').hidden=false;$('resultsCard').hidden=false;$('stats').hidden=false;
  var okList=[];var done=0;var offset=0;var personal=false;var stored=0;
- var initData=(window.Telegram&&window.Telegram.WebApp)?window.Telegram.WebApp.initData:'';
- if(!initData)$('status').innerHTML='<span class="bad">⚠️ این صفحه از داخل ربات باز نشده؛ نتیجه شخصی ذخیره نمی‌شه.</span>';
+ var initData=getInitData();
+ if(!initData&&!sessionToken)$('status').innerHTML='<span class="bad">⚠️ این صفحه از داخل ربات باز نشده؛ نتیجه شخصی ذخیره نمی‌شه.</span>';
+ else $('status').textContent='در حال تست…';
  async function report(reports){
   try{var res=await (await fetch(API+'/api/test-report',{method:'POST',
    headers:{'content-type':'application/json'},
-   body:JSON.stringify({initData:initData,reports:reports.map(function(r){
+   body:JSON.stringify({initData:initData,token:sessionToken,reports:reports.map(function(r){
     return {id:r.id,ref:r.ref,pattern:r.pattern,outcome:r.outcome,ms:r.ms};})})})).json();
    if(res.personal){personal=true;stored=res.stored_count||stored;}
   }catch(e){}
@@ -2061,11 +2140,11 @@ $('start').onclick=async function(){
   $('status').innerHTML=personal
    ?'✅ تموم شد! '+fa(stored)+' کانفیگ قبول‌شده ذخیره شد. حالا توی ربات دکمه «۵۰ تای برتر اینترنت من» رو بزن.'
    :'✅ تموم شد و آمار کلی ثبت شد. برای لیست شخصی، این صفحه رو از دکمه «تست از اینترنت من» داخل ربات باز کن.';
- }catch(e){$('status').textContent='خطا در تست؛ نتیجه‌های تا اینجا ذخیره شدن، دوباره امتحان کن.';}
+ }catch(e){$('status').innerHTML='<span class="bad">خطا در تست ('+esc(e&&e.message||e)+')؛ دوباره امتحان کن.</span>';}
  $('start').textContent='تست دوباره 🔄';$('start').disabled=false;running=false;batch=null;
 };
 if(window.Telegram&&window.Telegram.WebApp){try{window.Telegram.WebApp.ready();window.Telegram.WebApp.expand();}catch(e){}}
-loadBatch().catch(function(){$('exit').textContent='خطا در بررسی خروجی اینترنت؛ دکمه شروع رو بزن تا دوباره تلاش بشه.';$('start').disabled=false;});
+loadBatch().catch(function(e){$('exit').innerHTML='<span class="bad">خطا در گرفتن لیست کانفیگ‌ها ('+esc(e&&e.message||e)+')؛ دکمه شروع رو بزن تا دوباره تلاش بشه.</span>';$('start').disabled=false;});
 </script></body></html>`;
 }
 const CORS = { "access-control-allow-origin": "*",
@@ -2138,6 +2217,8 @@ export async function handleTestReport(request, env) {
   if (identity) {
     userHash = await hashUserId(
       identity.userId, env.TELEGRAM_WEBHOOK_SECRET || "");
+  } else {
+    userHash = (await verifyTestSessionToken(env, body?.token)) || "";
   }
   const stub = proxyStoreStub(env);
   if (!stub) return Response.json({ ok: false }, { status: 503, headers: CORS });

@@ -46,6 +46,9 @@ import {
   resolveCatalogRef,
   personalSubToken,
   handleTestBatch,
+  testSessionToken,
+  verifyTestSessionToken,
+  fetchCatalog,
 } from "../telegram_webhook/worker.js";
 import { createHmac } from "node:crypto";
 
@@ -54,8 +57,7 @@ assert.deepEqual(replyKeyboard(), {
   keyboard: [[{ text: "دریافت ۱۰ کانفیگ برتر" }, { text: "پروکسی" }],
              [{ text: "۵۰ کانفیگ" }, { text: "۵۰ تای برتر اینترنت من" }],
              [{ text: "کشورها" }, { text: "نوع کانفیگ" }],
-             [{ text: "تست از اینترنت من",
-                web_app: { url: "https://iran-config-scanner-bot.annalisa81h.workers.dev/test" } }]],
+             [{ text: "تست از اینترنت من" }]],
   resize_keyboard: true,
   is_persistent: true,
 });
@@ -804,3 +806,70 @@ console.log("vmess/catalog tests passed");
   assert.equal(badRes.status, 404);
 }
 console.log("personal-test catalog/sub tests passed");
+
+// --- signed test session + catalog fallback (subs not empty) ---
+{
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const uh = await hashUserId(456, "wh-secret");
+  const tok = await testSessionToken({ TELEGRAM_WEBHOOK_SECRET: "wh-secret" }, uh, exp);
+  assert.equal(await verifyTestSessionToken(
+    { TELEGRAM_WEBHOOK_SECRET: "wh-secret" }, tok), uh);
+  assert.equal(await verifyTestSessionToken(
+    { TELEGRAM_WEBHOOK_SECRET: "other" }, tok), null);
+  // report with token only (no initData) is personal
+  const storage = new Map();
+  const store = new ProxyStore({ storage: {
+    get: async (k) => storage.get(k), put: async (k, v) => storage.set(k, v) } });
+  const envT = { TELEGRAM_BOT_TOKEN: "123456:test-bot-token",
+    TELEGRAM_WEBHOOK_SECRET: "wh-secret",
+    PROXY_STORE: { idFromName: () => "id", get: () => ({
+      fetch: (url, options = {}) => store.fetch(new Request(url, options)) }) } };
+  const req = new Request("https://x/api/test-report", { method: "POST",
+    body: JSON.stringify({ token: tok, reports: [
+      { id: "cfg9", pattern: "unknown", outcome: "ok", ms: 42 }] }) });
+  req.cf = { country: "IR", asn: 1 };
+  const data = await (await handleTestReport(req, envT)).json();
+  assert.equal(data.personal, true);
+  assert.equal(storage.get(`user:${uh}`).top[0].id, "cfg9");
+  // catalog fallback: by-country 404 + counts-only embedded countries
+  const top10 = { generated_at: "g", catalog_total: 999,
+    countries: { DE: { count: 4000 } },
+    alive_pool: [
+      { id: "d1", alive: true, country_code: "DE", country_name_fa: "آلمان",
+        flag: "🇩🇪", protocol: "vless", transport: "tcp", security: "tls",
+        pattern: "plain_domain_sni", config: "vless://u@de.example.com:443#d" },
+      { id: "u1", alive: true, country_code: "US",
+        protocol: "vless", transport: "tcp", security: "reality",
+        pattern: "reality_tcp", config: "vless://u@us.example.com:443#u" }],
+    speed_pool: [], items: [] };
+  const fetchMock = async (url) => String(url).includes("latest_by_country")
+    ? new Response("nf", { status: 404 })
+    : new Response(JSON.stringify(top10), { status: 200 });
+  const envG = { GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t" };
+  const cat = await fetchCatalog(envG, fetchMock);
+  assert.equal(cat.total, 2);
+  assert.equal(cat.countries.DE.items.length, 1);
+  const subRes = await handleSubscription(
+    new Request("https://x/sub/DE"), envG, fetchMock);
+  assert.equal(subRes.headers.get("x-config-count"), "1");
+  assert.ok(Buffer.from(await subRes.text(), "base64").toString()
+    .includes("de.example.com"));
+  const plainRes = await handleSubscription(
+    new Request("https://x/sub/all?format=plain"), envG, fetchMock);
+  assert.ok((await plainRes.text()).includes("vless://"));
+  // test button sends inline web_app with signed token
+  const sent = [];
+  const tgFetch = async (url, options = {}) => { sent.push({ url, options });
+    return { ok: true, status: 200, json: async () => ({ ok: true }) }; };
+  const act = await handleUpdate({ message: {
+    text: "تست از اینترنت من", chat: { id: 1 }, from: { id: 456 } } },
+    envT, tgFetch);
+  assert.equal(act.action, "test_link");
+  const body = JSON.parse(sent[0].options.body);
+  assert.match(body.reply_markup.inline_keyboard[0][0].web_app.url,
+    /\/test\?t=[0-9a-f]{64}\.\d+\.[0-9a-f]{64}$/);
+  const page2 = testPageHtml();
+  assert.match(page2, /sessionToken/);
+  assert.match(page2, /tgWebAppData/);
+}
+console.log("session-token/catalog-fallback tests passed");

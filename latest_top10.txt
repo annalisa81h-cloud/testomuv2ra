@@ -1,24 +1,24 @@
-۱۰ کانفیگ برتر — 2026-12-26T16:40:11+00:00
+۱۰ کانفیگ برتر — 2026-12-26T17:05:18+00:00
 معیار: وصل‌شدن از ایران، بعد سرعت اندازه‌گیری‌شده
 
 
-1. 🇫🇮 فنلاند 1 — iran_home_ok — 3834ms — 2.88 Mbps
+1. 🇫🇮 فنلاند 1 — iran_home_ok — 5335ms — 2.88 Mbps
 vless://VnexVpn@s.vnexjet.ir:9443?security=tls&encryption=none&headerType=none&fp=chrome&type=tcp&allowInsecure=0&sni=s.vnexjet.ir#%F0%9F%87%AB%F0%9F%87%AE%20%D9%81%D9%86%D9%84%D8%A7%D9%86%D8%AF%201
-2. 🇺🇸 آمریکا 2 — iran_home_ok — 2449ms — 0.58 Mbps
+2. 🇺🇸 آمریکا 2 — iran_home_ok — 1583ms — 1.50 Mbps
 trojan://7791bb300c8e7840b29e95b062148425@154.23.160.126:8444?allowInsecure=1&fp=chrome#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%202
-3. 🇺🇸 آمریکا 3 — iran_home_ok — 5343ms — 7.56 Mbps
+3. 🇺🇸 آمریکا 3 — iran_home_ok — 5406ms — 5.76 Mbps
 ss://YWVzLTEyOC1nY206c2hhZG93c29ja3M@173.244.56.9:443?#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%203
-4. 🇺🇸 آمریکا 4 — iran_home_ok — 5330ms — 5.74 Mbps
+4. 🇺🇸 آمریکا 4 — iran_home_ok — 5199ms — 5.18 Mbps
 ss://YWVzLTEyOC1nY206c2hhZG93c29ja3M@173.244.56.6:443#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%204
-5. 🇳🇱 هلند 5 — iran_home_ok — 384ms — 3.02 Mbps
+5. 🇳🇱 هلند 5 — iran_home_ok — 207ms — 4.10 Mbps
 ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpvWklvQTY5UTh5aGNRVjhrYTNQYTNB@82.38.31.162:443?type=tcp#%F0%9F%87%B3%F0%9F%87%B1%20%D9%87%D9%84%D9%86%D8%AF%205
-6. 🇺🇸 آمریکا 6 — iran_home_ok — 1138ms — 17.41 Mbps
-ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0=@109.104.152.86:19999?type=tcp#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%206
-7. 🇺🇸 آمریکا 7 — iran_home_ok — 1060ms — 10.56 Mbps
-ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@38.86.135.112:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%207
-8. 🇳🇱 هلند 8 — iran_home_ok — 237ms — 3.09 Mbps
-ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTprMWRCT21PQjRvcWk3VW1wMzdhMWJR@82.38.31.220:8080?spx=/?TELEGRAM--B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub--TELEGRAM#%F0%9F%87%B3%F0%9F%87%B1%20%D9%87%D9%84%D9%86%D8%AF%208
-9. 🇬🇧 بریتانیا 9 — iran_home_ok — 1507ms — 2.88 Mbps
-vless://50dbb011-4bed-4354-b657-eb464aea0a05@aws4873-91dd.ir-learn.com:443?path=%2FCpanel%2FApi%2FLogs%2Fkey%3Dqsjvsuzh7tr36o8vl73a4fd8s5el137j6j78n5e04ii7rkfuzq68npefs7w12gzx&security=tls&alpn=http%2F1.1&encryption=none&insecure=0&fp=chrome&type=ws&allowInsecure=0&sni=aws4873-91dd.ir-learn.com#%F0%9F%87%AC%F0%9F%87%A7%20%D8%A8%D8%B1%DB%8C%D8%AA%D8%A7%D9%86%DB%8C%D8%A7%209
-10. 🇺🇸 آمریکا 10 — iran_home_ok — 2164ms — 0.02 Mbps
-trojan://SvCfTrojanbcdd0a945ddc@proxy.csctvawtfagent.com:443?path=/trojan-cf&security=tls&insecure=0&host=proxy.csctvawtfagent.com&fp=chrome&type=ws&allowInsecure=0&sni=proxy.csctvawtfagent.com#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%2010
+6. 🇬🇧 بریتانیا 6 — iran_home_ok — 5429ms — 0.25 Mbps
+ss://YWVzLTEyOC1nY206c2hhZG93c29ja3M@141.98.101.179:443#%F0%9F%87%AC%F0%9F%87%A7%20%D8%A8%D8%B1%DB%8C%D8%AA%D8%A7%D9%86%DB%8C%D8%A7%206
+7. 🇩🇪 آلمان 7 — iran_home_ok — 1326ms — 3.69 Mbps
+vless://03fcc618-b93d-6796-6aed-8a38c975d581@216.106.187.170:443?encryption=none&type=tcp&security=tls&headerType=none&sni=kuruish.org&fp=chrome&spx=/?TELEGRAM--B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub--TELEGRAM&insecure=1&allowInsecure=1#%F0%9F%87%A9%F0%9F%87%AA%20%D8%A2%D9%84%D9%85%D8%A7%D9%86%207
+8. 🇺🇸 آمریکا 8 — iran_home_ok — 1037ms — 22.69 Mbps
+ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@23.154.136.233:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%208
+9. 🇺🇸 آمریکا 9 — iran_home_ok — 1008ms — 21.11 Mbps
+ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0@23.154.136.104:19999#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%209
+10. 🇺🇸 آمریکا 10 — iran_home_ok — 1190ms — 9.07 Mbps
+ss://YWVzLTI1Ni1nY206WlJwZ2FCZUd4dEVOSVhndmhwa1pCS3o5R25XUlMyZFljeDlPK2EyaXdOND0=@109.104.152.86:19999?type=tcp#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%2010

@@ -4,6 +4,8 @@
 #   npx wrangler secret put TELEGRAM_BOT_TOKEN
 #   npx wrangler secret put GITHUB_TOKEN
 #   npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+#   npx wrangler secret put GLOBALPING_TOKEN   (optional, free
+#     Globalping account token; doubles proxy probe budget)
 
 name = "iran-config-scanner-bot"
 main = "worker.js"
@@ -22,9 +24,11 @@ BY_COUNTRY_PATH = "latest_by_country.json"
 ALLOWED_CHAT_IDS = ""
 ALLOWED_USER_IDS = ""
 
-# Proxy precompute every 6 hours into a Durable Object.
+# Proxy precompute into a Durable Object. Hourly cron, adaptive:
+# the Worker skips a full list younger than 5.5h and retries a
+# thin list next hour (Globalping budget is per-hour).
 [triggers]
-crons = ["0 */6 * * *"]
+crons = ["0 * * * *"]
 
 [[durable_objects.bindings]]
 name = "PROXY_STORE"

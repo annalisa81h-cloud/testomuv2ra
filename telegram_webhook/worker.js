@@ -4,6 +4,8 @@
 //   TELEGRAM_BOT_TOKEN
 //   GITHUB_TOKEN                 (fine-grained PAT, Contents: read only)
 //   TELEGRAM_WEBHOOK_SECRET      (same value passed to setWebhook)
+//   GLOBALPING_TOKEN             (optional; free Globalping account
+//     token doubles the probe budget 250 -> 500 tests/hour)
 // Required vars:
 //   GITHUB_OWNER, GITHUB_REPO
 // Optional vars:
@@ -28,9 +30,9 @@
 // latest_top10.json from the private repo and sends the latest stored
 // configs when the bottom button (or an old inline button) is pressed.
 // Pressing the config button never starts a new scan. Proxies are
-// precomputed every 6 hours by the cron trigger (scheduled
-// handler) into the PROXY_STORE Durable Object; the proxy button
-// serves the stored list instantly.
+// precomputed by the hourly cron trigger (scheduled handler,
+// adaptive: full fresh lists are skipped) into the PROXY_STORE
+// Durable Object; the proxy button serves the stored list instantly.
 
 const CALLBACK_DATA = "top10";
 const BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر";
@@ -42,18 +44,42 @@ const TYPES_BUTTON_TEXT = "نوع کانفیگ";
 const TEST_BUTTON_TEXT = "تست از اینترنت من";
 const DEFAULT_TEST_PAGE_URL = "https://iran-config-scanner-bot.annalisa81h.workers.dev/test";
 const COUNTRY_CODES = ["US","GB","DE","FR","FI","NL","CA","SE","CH","TR"];
-const PROXY_CHANNELS = ["lazzzyturtle", "iMTProto", "proxy_teIegram", "iRoProxy"];
+export const PROXY_CHANNELS = ["lazzzyturtle", "iMTProto", "iRoProxy",
+  "proxy_teIegram", "telmtproto", "Myporoxy", "mtp_roto",
+  "ProxyMTProto_tel"];
 // Field results: most working proxies came from lazzzyturtle, so it
-// gets 3x candidate slots and a ranking bonus; other channels stay
-// represented (best of each reserved in the stored list).
-const PROXY_CHANNEL_WEIGHTS = { lazzzyturtle: 3 };
-const PROXY_CANDIDATE_LIMIT = 60;
-const PROXY_PROBES = 5;  // Iran eyeball probes per proxy, majority req.
-// Proxies are precomputed by the Worker's cron trigger every 6
-// hours and stored in a Durable Object, so the button answers
-// instantly. A stored list older than this is served immediately
-// while a background refresh runs.
+// dominates candidate order (weight 6 of ~15) and gets a ranking
+// bonus; the two other proven channels get weight 2, newer channels
+// weight 1 so they add pool depth without displacing proven ones.
+// "__previous" is the stored list being re-probed: already-confirmed
+// proxies are the cheapest source of a full list next refresh.
+export const PROXY_CHANNEL_WEIGHTS = { lazzzyturtle: 6, iMTProto: 2,
+  iRoProxy: 2, __previous: 4 };
+export const PROXY_CANDIDATE_LIMIT = 90;
+// Globalping counts one "test" per probe: unauthenticated budget is
+// 250 tests/hour per IP (500 with a free account token). The old
+// strategy (5 probes x up to 60 candidates + retries + 5-probe
+// retest + TLS) could demand ~500 tests in one refresh, so most
+// measurements came back unavailable (field: tested 36, passing 2,
+// unavailable 31). Now: 3 probes/measurement (2/3 majority, same as
+// the Python scanner) and a hard per-refresh budget with headroom
+// for the shared Cloudflare egress IP / a second refresh same hour.
+export const PROXY_PROBES = 3;
+export const PROXY_BUDGET_UNAUTH = 210;
+export const PROXY_BUDGET_TOKEN = 420;
+export const PROXY_WAVE = 6;  // concurrent measurements (scarce IR probes)
+// Proxies are precomputed by the Worker's cron trigger (hourly;
+// a full list younger than 5.5h is skipped, a thin list retries
+// next hour when the Globalping budget resets) and stored in a
+// Durable Object, so the button answers instantly. A stored list
+// older than this is served immediately while a background refresh
+// runs; a thin list (<10) refreshes in background after 1h.
 const PROXY_STALE_MS = 6.5 * 60 * 60 * 1000;
+const PROXY_THIN_STALE_MS = 60 * 60 * 1000;
+// A refresh must never shrink the served list: fresh winners first,
+// then carried-over proxies from the previous list (<=48h old) fill
+// back up to the previous count (max 10), marked carried.
+export const PROXY_CARRY_MAX_AGE_MS = 48 * 60 * 60 * 1000;
 // Bootstrap seed injected only into the deployed copy on first
 // deploy; the Durable Object is the durable store afterwards.
 const SEED_PROXIES = null;
@@ -151,8 +177,7 @@ export async function replyKeyboardForUser(env, userId, chatId = null) {
 const FEEDBACK_PATTERNS = new Set([
   "plain_domain_sni", "plain_ip_no_sni", "reality_tcp",
   "reality_other", "tls_transport", "tls_other", "ss", "other",
-  "lazzzyturtle", "iMTProto", "proxy_teIegram", "iRoProxy",
-  "unknown",
+  ...PROXY_CHANNELS, "unknown",
 ]);
 
 export function feedbackKeyboard(listType, pattern) {
@@ -808,11 +833,35 @@ function validProxyServer(server) {
     && /\.[a-z]{2,}$/.test(h) ? h : "";
 }
 
+export function proxySecretType(secret) {
+  const clean = String(secret || "").trim().toLowerCase();
+  if (clean.startsWith("ee")) return "ee";
+  if (clean.startsWith("dd")) return "dd";
+  return "plain";
+}
+export function validProxySecret(secret) {
+  // MTProto secrets are 16 bytes hex/base64, optionally dd-prefixed
+  // (random padding) or ee-prefixed fake-TLS (key + hex SNI domain).
+  // Anything else cannot connect and only wastes probe budget.
+  const clean = String(secret || "").trim();
+  if (!clean || clean.length > 512 || /\s/.test(clean)) return false;
+  if (/^[0-9a-f]{32}$/i.test(clean)) return true;
+  if (/^dd[0-9a-f]{32}$/i.test(clean)) return true;
+  if (/^ee[0-9a-f]{32}([0-9a-f]{2})+$/i.test(clean)) {
+    return Boolean(fakeTlsSni(clean));
+  }
+  // Base64url forms of the same payloads (22 chars = 16 bytes).
+  return /^[A-Za-z0-9_-]{22,128}$/.test(clean)
+    && !/^[0-9a-f]+$/i.test(clean);
+}
+
 export function extractProxyLinks(html, channel) {
   const text = decodeHtmlEntities(html);
-  const byKey = new Map();
+  const byEndpoint = new Map();
   const re = /(?:https?:\/\/(?:t\.me|telegram\.me)\/proxy|tg:\/\/proxy)\?[^\s"'<>]+/gi;
+  let index = 0;
   for (const match of text.matchAll(re)) {
+    index += 1;
     const raw = match[0].replace(/[),.;]+$/, "");
     try {
       const url = new URL(raw.replace(/^tg:\/\//i, "https://t.me/"));
@@ -823,45 +872,66 @@ export function extractProxyLinks(html, channel) {
       const port = Number(url.searchParams.get("port"));
       const secret = (url.searchParams.get("secret") || "").trim();
       if (!server || !Number.isInteger(port) || port < 1 || port > 65535
-          || !secret || secret.length > 512 || /\s/.test(secret)) continue;
-      const key = `${server}:${port}:${secret.toLowerCase()}`;
-      // A repost is the freshest sighting: move it to the newest
-      // end instead of keeping its oldest position.
-      byKey.delete(key);
-      byKey.set(key, {
+          || !validProxySecret(secret)) continue;
+      const item = {
         channel, server, port, secret, sni: fakeTlsSni(secret),
+        secretType: proxySecretType(secret),
         link: `https://t.me/proxy?server=${encodeURIComponent(server)}&port=${port}&secret=${encodeURIComponent(secret)}`,
-      });
+      };
+      // Same server:port with a rotated secret is the same TCP
+      // endpoint: probing it twice burns budget for identical
+      // evidence. Keep the strongest secret form (ee > dd > plain),
+      // newest on ties.
+      const key = `${server}:${port}`;
+      const rank = { ee: 2, dd: 1, plain: 0 }[item.secretType];
+      const prev = byEndpoint.get(key);
+      if (!prev || rank > prev.rank || rank === prev.rank) {
+        byEndpoint.set(key, { item, rank, index });
+      }
     } catch { /* ignore malformed links */ }
   }
   // t.me/s lists messages oldest -> newest; newest proxies first.
-  return [...byKey.values()].reverse();
+  return [...byEndpoint.values()]
+    .sort((a, b) => b.index - a.index).map((e) => e.item);
 }
 
-export function balancedProxyCandidates(byChannel, limit = PROXY_CANDIDATE_LIMIT) {
-  // Weighted round-robin: lazzzyturtle (index 0 / weight 3) gets
-  // three slots per round, others one each, newest first per
-  // channel, deduped by server:port:secret.
+export function balancedProxyCandidates(byChannel,
+                                        limit = PROXY_CANDIDATE_LIMIT) {
+  // Smooth weighted round-robin (lazzzyturtle-heavy, proven
+  // previous proxies next, other channels represented), newest
+  // first per channel, deduped by server:port endpoint, at most
+  // 3 ports per host so one host cannot fill the probe budget.
+  const entries = (byChannel || []).map((entry) => Array.isArray(entry)
+    ? { channel: entry[0]?.channel || "", items: entry }
+    : { channel: entry?.channel || entry?.items?.[0]?.channel || "",
+        items: entry?.items || [] });
   const out = [];
   const seen = new Set();
-  const cursor = byChannel.map(() => 0);
-  const weights = byChannel.map((list) =>
-    PROXY_CHANNEL_WEIGHTS[list[0]?.channel] || 1);
+  const hostCount = new Map();
+  const cursor = entries.map(() => 0);
+  const weight = entries.map((e) => PROXY_CHANNEL_WEIGHTS[e.channel] || 1);
+  const current = entries.map(() => 0);
   while (out.length < limit) {
-    let added = false;
-    for (let c = 0; c < byChannel.length && out.length < limit; c += 1) {
-      for (let w = 0; w < weights[c] && out.length < limit; w += 1) {
-        while (cursor[c] < byChannel[c].length) {
-          const item = byChannel[c][cursor[c]];
-          cursor[c] += 1;
-          const key = `${item.server.toLowerCase()}:${item.port}:${item.secret.toLowerCase()}`;
-          if (seen.has(key)) continue;
-          seen.add(key); out.push(item); added = true;
-          break;
-        }
-      }
+    const active = entries.map((e, i) => i)
+      .filter((i) => cursor[i] < entries[i].items.length);
+    if (!active.length) break;
+    const total = active.reduce((a, i) => a + weight[i], 0);
+    let pick = active[0];
+    for (const i of active) {
+      current[i] += weight[i];
+      if (current[i] > current[pick]) pick = i;
     }
-    if (!added) break;
+    current[pick] -= total;
+    const item = entries[pick].items[cursor[pick]];
+    cursor[pick] += 1;
+    if (!item?.server || !item?.port) continue;
+    const key = `${String(item.server).toLowerCase()}:${item.port}`;
+    if (seen.has(key)) continue;
+    const host = String(item.server).toLowerCase();
+    if ((hostCount.get(host) || 0) >= 3) continue;
+    seen.add(key);
+    hostCount.set(host, (hostCount.get(host) || 0) + 1);
+    out.push(item);
   }
   return out;
 }
@@ -876,47 +946,95 @@ async function fetchWithTimeout(fetchImpl, url, options = {}, timeoutMs = 12000)
   finally { clearTimeout(timer); }
 }
 
-async function globalpingMeasurement(fetchImpl, body, deadline) {
-  const createdRes = await fetchWithTimeout(fetchImpl, "https://api.globalping.io/v1/measurements", {
-    method: "POST",
-    headers: { "content-type": "application/json", accept: "application/json", "user-agent": "iran-config-scanner-webhook" },
-    body: JSON.stringify(body),
-  }, Math.max(1000, deadline - Date.now()));
-  if (createdRes.status === 429) { const e = new Error("rate_limited"); e.rateLimited = true; throw e; }
-  if (!createdRes.ok) return null;
-  const created = await createdRes.json().catch(() => null);
-  if (!created?.id || created.probesCount === 0) return null;
+function globalpingProbeState(entry) {
+  const r = entry?.result || {};
+  const status = String(r.status || "").toLowerCase();
+  if (["in-progress", "in_progress", "pending", ""].includes(status)
+      && !r.stats && !r.timings) return null;
+  const rtts = Array.isArray(r.timings)
+    ? r.timings.map((t) => t?.rtt).filter((x) => typeof x === "number")
+    : [];
+  if (rtts.length) return { ok: true, rtt: Math.min(...rtts) };
+  if (r.timings && typeof r.timings === "object" && r.timings.tls != null) {
+    return { ok: true, rtt: r.timings.total ?? null };
+  }
+  if (typeof r.statusCode === "number") return { ok: true, rtt: null };
+  if (typeof r.stats?.rcv === "number") {
+    return { ok: r.stats.rcv > 0, rtt: null };
+  }
+  if (["finished", "failed"].includes(status)) {
+    return { ok: false, rtt: null };
+  }
+  return null;
+}
+
+// Returns {ok, tested, latency} or {error: reason} where reason is
+// an aggregate-safe diagnostic (no_probes / rate_limited /
+// http_<status> / network / timeout / empty). A poll failure never
+// discards a created measurement; only a create 429 is terminal.
+async function globalpingMeasurement(fetchImpl, body, deadline,
+                                     token = "", pollMs = 1500) {
+  const headers = { "content-type": "application/json",
+    accept: "application/json",
+    "user-agent": "iran-config-scanner-webhook",
+    ...(token ? { authorization: `Bearer ${token}` } : {}) };
+  let created = null;
+  for (let attempt = 0; attempt < 2 && !created; attempt += 1) {
+    if (attempt) await sleep(Math.min(800, Math.max(0, deadline - Date.now())));
+    let res;
+    try {
+      res = await fetchWithTimeout(fetchImpl,
+        "https://api.globalping.io/v1/measurements", {
+          method: "POST", headers, body: JSON.stringify(body),
+        }, Math.max(1000, deadline - Date.now()));
+    } catch {
+      if (Date.now() >= deadline) return { error: "timeout" };
+      if (attempt) return { error: "network" };
+      continue;
+    }
+    if (res.status === 429) return { error: "rate_limited" };
+    if (!res.ok) {
+      if (res.status >= 500 && !attempt) continue;
+      return { error: `http_${res.status}` };
+    }
+    created = await res.json().catch(() => null);
+    if (!created?.id) return { error: "empty" };
+    if (created.probesCount === 0) return { error: "no_probes" };
+  }
+  const probesCount = Number(created.probesCount) || PROXY_PROBES;
+  let firstPoll = true;
   while (Date.now() < deadline) {
-    await sleep(1200);
-    const res = await fetchWithTimeout(fetchImpl,
-      `https://api.globalping.io/v1/measurements/${encodeURIComponent(created.id)}`,
-      { headers: { accept: "application/json", "user-agent": "iran-config-scanner-webhook" } },
-      Math.max(1000, deadline - Date.now()));
-    if (res.status === 429) { const e = new Error("rate_limited"); e.rateLimited = true; throw e; }
-    if (!res.ok) return null;
-    const data = await res.json().catch(() => null);
-    const results = Array.isArray(data?.results) ? data.results : [];
-    const states = results.map((entry) => {
-      const r = entry?.result || {};
-      const status = String(r.status || "").toLowerCase();
-      if (["in-progress", "in_progress", "pending", ""].includes(status) && !r.stats && !r.timings) return null;
-      const rtts = Array.isArray(r.timings) ? r.timings.map((t) => t?.rtt).filter((x) => typeof x === "number") : [];
-      if (rtts.length) return { ok: true, rtt: Math.min(...rtts) };
-      if (r.timings && typeof r.timings === "object" && r.timings.tls != null) return { ok: true, rtt: r.timings.total ?? null };
-      if (typeof r.statusCode === "number") return { ok: true, rtt: null };
-      if (typeof r.stats?.rcv === "number") return { ok: r.stats.rcv > 0, rtt: null };
-      if (status === "finished") return { ok: false, rtt: null };
-      return null;
-    });
+    // API allows 2 GET/s per measurement; first poll sooner.
+    await sleep(Math.min(firstPoll ? Math.min(600, pollMs) : pollMs,
+                         Math.max(0, deadline - Date.now())));
+    firstPoll = false;
+    let data = null;
+    try {
+      const res = await fetchWithTimeout(fetchImpl,
+        `https://api.globalping.io/v1/measurements/${encodeURIComponent(created.id)}`,
+        { headers }, Math.max(1000, deadline - Date.now()));
+      if (res.ok) data = await res.json().catch(() => null);
+      // 429/5xx on poll: keep polling until the deadline instead
+      // of throwing away a measurement that may have completed.
+    } catch { /* retry poll until deadline */ }
+    if (!data) continue;
+    const results = Array.isArray(data.results) ? data.results : [];
+    const states = results.map(globalpingProbeState);
     const done = states.filter(Boolean);
-    if (String(data?.status || "").toLowerCase() !== "in-progress" || (done.length && done.length === states.length)) {
-      if (!done.length) return null;
-      const rtts = done.filter((x) => x.ok && x.rtt != null).map((x) => x.rtt);
-      return { ok: done.filter((x) => x.ok).length, tested: done.length,
+    const ok = done.filter((x) => x.ok).length;
+    const finished = String(data.status || "").toLowerCase() !== "in-progress";
+    // Majority already decided either way: stop polling early.
+    const decided = ok * 2 > probesCount
+      || (done.length - ok) * 2 > probesCount;
+    if (finished || done.length >= probesCount || decided) {
+      if (!done.length) return { error: "empty" };
+      const rtts = done.filter((x) => x.ok && x.rtt != null)
+        .map((x) => x.rtt);
+      return { ok, tested: done.length,
                latency: rtts.length ? Math.min(...rtts) : null };
     }
   }
-  return null;
+  return { error: "timeout" };
 }
 
 function globalpingBody(proxy, tls = false, eyeball = true) {
@@ -926,19 +1044,21 @@ function globalpingBody(proxy, tls = false, eyeball = true) {
   if (tls) {
     const request = { method: "HEAD", path: "/" };
     if (proxy.sni) request.host = proxy.sni;
-    return { type: "http", target: proxy.server, locations: [location], timeout: 10,
-      inProgressUpdates: true,
+    return { type: "http", target: proxy.server, locations: [location],
+      timeout: 10, inProgressUpdates: true,
       measurementOptions: { protocol: "HTTPS", port: proxy.port, request } };
   }
-  return { type: "ping", target: proxy.server, locations: [location], timeout: 10,
-    inProgressUpdates: true,
+  return { type: "ping", target: proxy.server, locations: [location],
+    timeout: 10, inProgressUpdates: true,
     measurementOptions: { protocol: "TCP", port: proxy.port, packets: 2 } };
 }
 
 export function proxyMajority(tcp) {
-  // Majority of Iran eyeball probes, at least 3 successes
-  // (e.g. 3/5, 4/5, 3/3). 2/5 or 2/3 is not confirmation.
-  return Boolean(tcp && tcp.tested >= 3 && tcp.ok >= 3
+  // Majority of Iran probes with at least 2 successes: 2/3, 2/2
+  // (probe pool returned fewer than requested) and 3/5 pass;
+  // 1/x, 2/4 and 2/5 do not. The old >=3-success rule dropped
+  // every proxy when only 2 Iran probes answered.
+  return Boolean(tcp && tcp.tested >= 2 && tcp.ok >= 2
     && tcp.ok * 2 > tcp.tested);
 }
 
@@ -946,93 +1066,178 @@ export function proxyScore(p) {
   const rounds = [p.tcp, p.tcp2].filter((t) => t?.tested);
   const ok = rounds.reduce((a, t) => a + t.ok, 0);
   const tested = rounds.reduce((a, t) => a + t.tested, 0);
-  const latency = Math.min(
-    ...rounds.map((t) => t.latency ?? 9999));
+  const latency = Math.min(...rounds.map((t) => t.latency ?? 9999));
+  const type = p.secretType || proxySecretType(p.secret);
   return (tested ? (ok / tested) * 100 : 0)
     + (p.tls?.tested ? (p.tls.ok / p.tls.tested) * 25 : 0)
-    + (PROXY_CHANNEL_WEIGHTS[p.channel] ? 8 : 0)
+    + (p.channel === "lazzzyturtle" ? 8
+       : PROXY_CHANNEL_WEIGHTS[p.channel] ? 3 : 0)
+    + (p.previous ? 4 : 0)
+    + (type === "ee" ? 6 : type === "dd" ? 3 : 0)
+    + (Number(p.port) === 443 ? 2 : 0)
     - Math.min(25, (latency === 9999 ? 300 : latency) / 20);
 }
 
-export async function testProxiesFromIran(candidates, fetchImpl = fetch) {
-  const deadline = Date.now() + 150000;
-  let rateLimited = false;
+export async function testProxiesFromIran(candidates, fetchImpl = fetch,
+                                          opts = {}) {
+  const token = opts.token || "";
+  const budget = opts.budget
+    || (token ? PROXY_BUDGET_TOKEN : PROXY_BUDGET_UNAUTH);
+  const deadline = Date.now() + (opts.deadlineMs || 150000);
+  const pollMs = opts.pollMs ?? 1500;
+  const staggerMs = opts.staggerMs ?? 200;
+  let spent = 0;
+  let scope = "eyeball";  // switches to "any" if eyeball pool is dry
+  const diagnostics = {};
+  const note = (reason) => {
+    if (reason) diagnostics[reason] = (diagnostics[reason] || 0) + 1;
+  };
   const tested = [];
   const passCount = () => tested.filter((p) => proxyMajority(p.tcp)).length;
-  async function probeBatch(batch, tls = false, eyeball = true) {
+  const affordable = (reserve = 0) =>
+    Math.max(0, Math.floor((budget - spent) / PROXY_PROBES) - reserve);
+
+  async function probeBatch(batch, { tls = false, retest = false } = {}) {
+    const eyeball = scope === "eyeball";
     await Promise.all(batch.map(async (proxy, j) => {
-      await sleep(j * 150);
-      try {
-        const result = await globalpingMeasurement(
-          fetchImpl, globalpingBody(proxy, tls, eyeball), deadline);
+      if (staggerMs) await sleep(j * staggerMs);
+      spent += PROXY_PROBES;
+      const result = await globalpingMeasurement(fetchImpl,
+        globalpingBody(proxy, tls, eyeball),
+        Math.min(deadline, Date.now() + 40000), token, pollMs);
+      if (result?.tested) {
         if (tls) proxy.tls = result;
-        else if (proxy.tcp && eyeball) proxy.tcp2 = result;
-        else { proxy.tcp = result; if (result) proxy.iranScope = eyeball ? "eyeball" : "any"; }
-      } catch (e) {
-        if (e.rateLimited) rateLimited = true;
+        else if (retest) proxy.tcp2 = result;
+        else { proxy.tcp = result; proxy.iranScope = scope; }
+      } else {
+        note(result?.error || "empty");
         if (tls) proxy.tls = null;
-        else if (!proxy.tcp) proxy.tcp = null;
+        else if (retest) proxy.tcp2 = null;
+        else proxy.tcp = null;
       }
     }));
   }
-  // Round 1: 5 Iran eyeball probes, majority required. Weighted
-  // candidate order means lazzzyturtle is tested first/deepest;
-  // stop once enough pass to spare probe budget for retests.
-  for (let i = 0; i < candidates.length && !rateLimited
-      && Date.now() < deadline; i += 10) {
-    if (passCount() >= 14) break;
-    const batch = candidates.slice(i, i + 10)
-      .map((proxy) => ({ ...proxy, tcp: null, tcp2: null }));
+  async function probeWaves(list, { tls = false, retest = false,
+                                     reserve = 0 } = {}) {
+    for (let i = 0; i < list.length && Date.now() < deadline; i += PROXY_WAVE) {
+      if (diagnostics.rate_limited) break;
+      const batch = list.slice(i, i + PROXY_WAVE)
+        .slice(0, affordable(reserve));
+      if (!batch.length) break;
+      await probeBatch(batch, { tls, retest });
+    }
+  }
+
+  // Round 1 in small waves, lazzzyturtle/previous first. Reserve
+  // budget for unknown-retry + retest; stop once 12 pass (10 slots
+  // + spares for retest drops / host-cap diversity).
+  const queueSeen = new Set();
+  const queue = (candidates || []).filter((proxy) => {
+    const key = `${String(proxy?.server || "").toLowerCase()}:${proxy?.port}`;
+    if (!proxy?.server || queueSeen.has(key)) return false;
+    queueSeen.add(key);
+    return true;
+  }).map((proxy) => ({ ...proxy, tcp: null, tcp2: null }));
+  let cursor = 0;
+  const round1Cap = token ? 72 : 48;
+  while (cursor < queue.length && tested.length < round1Cap
+      && passCount() < 12 && !diagnostics.rate_limited
+      && Date.now() < deadline && affordable(16) > 0) {
+    const batch = queue.slice(cursor, cursor + PROXY_WAVE)
+      .slice(0, affordable(16));
+    cursor += batch.length;
     tested.push(...batch);
     await probeBatch(batch);
-  }
-  // Probe-unavailable (tcp null) is not "filtered": retry once with
-  // any Iran probe, still 5 probes + majority.
-  if (!rateLimited && passCount() < 10) {
-    const unknown = tested.filter((p) => !p.tcp).slice(0, 20);
-    for (let i = 0; i < unknown.length && !rateLimited
-        && Date.now() < deadline; i += 10) {
-      await probeBatch(unknown.slice(i, i + 10), false, false);
+    // Eyeball pool dry (most measurements unavailable, not merely
+    // failing): switch remaining probes to any Iran probe instead
+    // of burning the whole budget on no_probes/timeouts, then
+    // retrying everything a second time.
+    if (scope === "eyeball" && !diagnostics.rate_limited
+        && tested.length >= PROXY_WAVE) {
+      const unavailable = tested.filter((p) => !p.tcp).length;
+      if (unavailable / tested.length >= 0.5 && passCount() < 6) {
+        scope = "any";
+        diagnostics.scope_switched = 1;
+        // Immediately retry that wave on the any-scope: it held
+        // the best (lazzzyturtle/previous) candidates.
+        const retry = tested.filter((p) => !p.tcp)
+          .slice(0, affordable(16));
+        if (retry.length) await probeBatch(retry);
+      }
     }
+  }
+  // Retry eyeball-unavailable candidates once on any Iran probe
+  // (probe-unavailable is not "filtered"), best channels first
+  // (tested order already is). Skipped for candidates already
+  // probed on the any-scope after a switch.
+  if (!diagnostics.rate_limited && passCount() < 12) {
+    const unknown = tested.filter((p) => !p.tcp).slice(0, token ? 20 : 10);
+    if (unknown.length && scope === "eyeball") {
+      scope = "any";
+      diagnostics.scope_switched = 1;
+    }
+    await probeWaves(unknown, { reserve: 10 });
+  }
+  // Still short: spend remaining budget (minus a retest reserve
+  // sized to current winners) on fresh candidates, not retests.
+  while (cursor < queue.length && passCount() < 12
+      && !diagnostics.rate_limited && Date.now() < deadline) {
+    const reserve = Math.min(12, passCount());
+    if (affordable(reserve) <= 0) break;
+    const batch = queue.slice(cursor, cursor + PROXY_WAVE)
+      .slice(0, affordable(reserve));
+    cursor += batch.length;
+    tested.push(...batch);
+    await probeBatch(batch);
   }
   let passing = tested.filter((p) => proxyMajority(p.tcp));
   for (const p of passing) p.score = proxyScore(p);
   passing.sort((a, b) => b.score - a.score
     || (a.tcp.latency ?? 9999) - (b.tcp.latency ?? 9999));
-  // Round 2: retest top candidates with 5 fresh eyeball probes;
-  // only majority-again proxies are stored (rate-limit/unavailable
-  // retest keeps round-1 result, marked by missing tcp2).
-  const retest = passing.slice(0, 14);
-  for (let i = 0; i < retest.length && !rateLimited
-      && Date.now() < deadline; i += 10) {
-    await probeBatch(retest.slice(i, i + 10));
-  }
-  passing = passing.filter((p) => !p.tcp2 || proxyMajority(p.tcp2));
-  // Fake-TLS (ee) proxies: TLS/SNI handshake evidence, top 6.
-  const tlsTargets = passing.filter((p) => p.sni).slice(0, 6);
-  for (let i = 0; i < tlsTargets.length && !rateLimited
-      && Date.now() < deadline; i += 10) {
-    await probeBatch(tlsTargets.slice(i, i + 10), true);
-  }
+  // Round 2: retest top candidates with fresh probes; only a
+  // majority-again (or an unavailable/insufficient retest, which
+  // keeps the round-1 evidence) stays. 2/2 retest passes.
+  await probeWaves(passing.slice(0, 14), { retest: true, reserve: 4 });
+  passing = passing.filter((p) => !p.tcp2?.tested
+    || p.tcp2.tested < 2 || proxyMajority(p.tcp2));
+  // Fake-TLS (ee) proxies: TLS/SNI handshake evidence with any
+  // leftover budget, top 6.
+  await probeWaves(passing.filter((p) => p.sni).slice(0, 6),
+                   { tls: true });
   for (const p of passing) p.score = proxyScore(p);
   passing.sort((a, b) => b.score - a.score
     || (Math.min(a.tcp.latency ?? 9999, a.tcp2?.latency ?? 9999)
         - Math.min(b.tcp.latency ?? 9999, b.tcp2?.latency ?? 9999)));
-  // Keep others represented: best of each non-lazzzyturtle channel
-  // reserved, remaining slots by score (lazzzyturtle-weighted).
+  // Selection: at most 2 per host; up to 3 diversity reserves
+  // (best non-lazzzyturtle channel picks within 15 points of the
+  // cutoff) so new channels cannot displace much stronger
+  // lazzzyturtle winners, then fill by score, then relax host cap.
   const selected = [];
-  for (const channel of PROXY_CHANNELS.slice(1)) {
-    const best = passing.find((p) => p.channel === channel);
-    if (best) selected.push(best);
+  const hostCount = new Map();
+  const take = (p, cap) => {
+    if (selected.length >= 10 || selected.includes(p)) return;
+    const host = String(p.server || "").toLowerCase();
+    if ((hostCount.get(host) || 0) >= cap) return;
+    hostCount.set(host, (hostCount.get(host) || 0) + 1);
+    selected.push(p);
+  };
+  if (passing.length > 10) {
+    const cutoff = passing[9].score - 15;
+    let reserves = 0;
+    for (const channel of PROXY_CHANNELS.slice(1)) {
+      if (reserves >= 3) break;
+      const best = passing.find((p) => p.channel === channel);
+      if (best && best.score >= cutoff) { take(best, 2); reserves += 1; }
+    }
   }
-  for (const p of passing) {
-    if (selected.length >= 10) break;
-    if (!selected.includes(p)) selected.push(p);
-  }
+  for (const p of passing) take(p, 2);
+  for (const p of passing) take(p, 99);
   selected.sort((a, b) => b.score - a.score);
   return { selected: selected.slice(0, 10), tested: tested.length,
-           passing: passing.length, rateLimited,
-           unavailable: tested.filter((p) => !p.tcp).length };
+           passing: passing.length,
+           rateLimited: Boolean(diagnostics.rate_limited),
+           unavailable: tested.filter((p) => !p.tcp).length,
+           diagnostics, spent, budget, scope };
 }
 
 export function proxyAgeText(generatedAt, now = Date.now()) {
@@ -1071,49 +1276,109 @@ export function formatProxyMessages(result) {
       : `${num(p.tcp?.ok)}/${num(p.tcp?.tested)}`;
     messages.push(`<b>${i + 1}.</b> 🇮🇷✅ ${rounds} ${p.iranScope === "any" ? "پروب ایران" : "پروب خانگی ایران"}${latency}${tls} — @${escapeHtml(p.channel)}\n<a href="${escapeHtml(p.link)}">اتصال پروکسی ${i + 1}</a>`);
   });
-  if (items.length < 10) messages.push(`فقط ${items.length} پروکسی از تست ایران رد شدن؛ با پروکسی فیلترشده پرش نکردم.`);
+  const carried = items.filter((p) => p.carried).length;
+  if (carried) {
+    messages.push(`♻️ ${carried} تای آخر از لیست قبلی موندن تا لیست کوچیک نشه؛ تازه‌تست‌شده‌ها اولن.`);
+  } else if (items.length < 10) {
+    messages.push(`فقط ${items.length} پروکسی از تست ایران رد شدن؛ با پروکسی فیلترشده پرش نکردم.`);
+  }
   return messages;
 }
 
+const PROXY_CHANNEL_PAGES = { lazzzyturtle: 5, iMTProto: 3,
+  iRoProxy: 3, proxy_teIegram: 3 };
 async function fetchChannelProxies(fetchImpl) {
-  const byChannel = await Promise.all(PROXY_CHANNELS.map(async (channel) => {
+  const channelCounts = {};
+  const entries = await Promise.all(PROXY_CHANNELS.map(
+    async (channel, channelIndex) => {
+    // Stagger channel starts: 8 simultaneous t.me/s bursts get
+    // throttled, and a throttled channel silently yielded zero.
+    if (channelIndex) await sleep(channelIndex * 100);
     const all = []; const seen = new Set();
     let before = "";
-    // Up to 3 public-preview pages per channel: the latest page
-    // alone often yields too few fresh proxies to fill 10 slots.
-    for (let page = 0; page < 3; page += 1) {
-      try {
-        const url = `https://t.me/s/${channel}` + (before ? `?before=${before}` : "");
-        const res = await fetchWithTimeout(fetchImpl, url, {
-          headers: { "user-agent": "Mozilla/5.0 iran-config-scanner-webhook" },
-        }, 12000);
-        if (!res.ok) break;
-        const html = await res.text();
-        for (const item of extractProxyLinks(html, channel)) {
-          const key = `${item.server.toLowerCase()}:${item.port}:${item.secret.toLowerCase()}`;
-          if (!seen.has(key)) { seen.add(key); all.push(item); }
-        }
-        const ids = [...html.matchAll(/data-post="[^"/]+\/(\d+)"/g)]
-          .map((m) => Number(m[1])).filter(Number.isFinite);
-        if (!ids.length) break;
-        const next = String(Math.min(...ids));
-        if (next === before) break;
-        before = next;
-      } catch { break; }
+    const pages = PROXY_CHANNEL_PAGES[channel] || 2;
+    for (let page = 0; page < pages; page += 1) {
+      let html = "";
+      // telegram.me mirror fallback on the first page only.
+      const hosts = page === 0 ? ["t.me", "telegram.me"] : ["t.me"];
+      for (const host of hosts) {
+        try {
+          const url = `https://${host}/s/${channel}`
+            + (before ? `?before=${before}` : "");
+          const res = await fetchWithTimeout(fetchImpl, url, {
+            headers: { "user-agent": "Mozilla/5.0 iran-config-scanner-webhook" },
+          }, 10000);
+          if (!res.ok) continue;
+          html = await res.text();
+          // A block/redirect page is not a channel preview:
+          // fall through to the mirror host.
+          if (html.includes("tgme_") || html.includes("data-post=")
+              || html.includes("/proxy?")) break;
+          html = "";
+        } catch { /* try mirror / stop paging */ }
+      }
+      if (!html) break;
+      for (const item of extractProxyLinks(html, channel)) {
+        const key = `${item.server.toLowerCase()}:${item.port}`;
+        if (!seen.has(key)) { seen.add(key); all.push(item); }
+      }
+      const ids = [...html.matchAll(/data-post="[^"/]+\/(\d+)"/g)]
+        .map((m) => Number(m[1])).filter(Number.isFinite);
+      if (!ids.length) break;
+      const next = String(Math.min(...ids));
+      if (next === before) break;
+      before = next;
     }
-    return all;
+    channelCounts[channel] = all.length;
+    return { channel, items: all };
   }));
-  return byChannel;
+  return { entries, channelCounts };
+}
+
+function proxyItemKey(item) {
+  const parsed = extractProxyLinks(item?.link || "", item?.channel || "")[0];
+  return parsed ? `${parsed.server.toLowerCase()}:${parsed.port}`
+                : String(item?.link || "");
+}
+
+// Never shrink the served list: fresh winners first, carried-over
+// previous proxies (<=48h) fill back to the previous count (max
+// 10). An empty fresh result merges to empty so the store keeps
+// the old payload (and its honest age) untouched.
+export function mergeProxyPayloads(fresh, previous, now = Date.now()) {
+  const freshItems = (fresh?.items || []).filter((p) => p?.link);
+  const prevItems = (previous?.items || []).filter((p) => p?.link);
+  const prevAge = now - Date.parse(previous?.generated_at || "");
+  const carryable = prevItems.length && freshItems.length
+    && freshItems.length < 10 && freshItems.length < prevItems.length
+    && (!Number.isFinite(prevAge) || prevAge <= PROXY_CARRY_MAX_AGE_MS);
+  if (!carryable) {
+    return { ...fresh, items: freshItems,
+             fresh_count: freshItems.length, carried_count: 0 };
+  }
+  const seen = new Set(freshItems.map(proxyItemKey));
+  const items = [...freshItems];
+  const target = Math.min(10, prevItems.length);
+  for (const item of prevItems) {
+    if (items.length >= target) break;
+    const key = proxyItemKey(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push({ ...item, carried: true });
+  }
+  return { ...fresh, items, fresh_count: freshItems.length,
+           carried_count: items.length - freshItems.length,
+           carried_from: previous.generated_at || null };
 }
 
 let proxyRefreshInFlight = null;
-export async function refreshProxies(fetchImpl = fetch) {
+export async function refreshProxies(fetchImpl = fetch, opts = {}) {
   // Cron + stale-background + live-press refreshes must not run
   // duplicate Globalping batches concurrently.
   if (proxyRefreshInFlight?.fetchImpl === fetchImpl) {
     return proxyRefreshInFlight.promise;
   }
-  const promise = refreshProxiesOnce(fetchImpl);
+  const promise = refreshProxiesOnce(fetchImpl, opts);
   proxyRefreshInFlight = { fetchImpl, promise };
   try { return await promise; }
   finally {
@@ -1122,22 +1387,43 @@ export async function refreshProxies(fetchImpl = fetch) {
     }
   }
 }
-async function refreshProxiesOnce(fetchImpl = fetch) {
-  const byChannel = await fetchChannelProxies(fetchImpl);
-  const candidates = balancedProxyCandidates(byChannel);
+async function refreshProxiesOnce(fetchImpl = fetch, opts = {}) {
+  const { entries, channelCounts } = await fetchChannelProxies(fetchImpl);
+  // Re-probe the stored winners alongside fresh channel posts:
+  // they were confirmed hours ago and are the likeliest passes.
+  const previousCandidates = [];
+  const prevSeen = new Set();
+  for (const item of opts.previous?.items || []) {
+    const parsed = extractProxyLinks(item?.link || "",
+                                     item?.channel || "unknown")[0];
+    if (!parsed) continue;
+    const key = `${parsed.server.toLowerCase()}:${parsed.port}`;
+    if (prevSeen.has(key)) continue;
+    prevSeen.add(key);
+    previousCandidates.push({ ...parsed, previous: true });
+    if (previousCandidates.length >= 10) break;
+  }
+  const candidates = balancedProxyCandidates([
+    { channel: "__previous", items: previousCandidates }, ...entries]);
   const result = candidates.length
-    ? await testProxiesFromIran(candidates, fetchImpl)
-    : { selected: [], tested: 0, passing: 0, rateLimited: false, unavailable: 0 };
-  return {
+    ? await testProxiesFromIran(candidates, fetchImpl, opts)
+    : { selected: [], tested: 0, passing: 0, rateLimited: false,
+        unavailable: 0, diagnostics: {}, spent: 0, budget: 0 };
+  const fresh = {
     generated_at: new Date().toISOString(),
     items: result.selected.map((p) => ({
       channel: p.channel, link: p.link, iranScope: p.iranScope,
       tcp: p.tcp, tcp2: p.tcp2 || null, tls: p.tls || null,
-      score: p.score,
+      score: p.score, previous: Boolean(p.previous), carried: false,
     })),
     tested: result.tested, passing: result.passing,
-    rateLimited: result.rateLimited, unavailable: result.unavailable || 0,
+    rateLimited: result.rateLimited,
+    unavailable: result.unavailable || 0,
+    diagnostics: result.diagnostics || {},
+    channel_counts: channelCounts,
+    probe_spent: result.spent || 0, probe_budget: result.budget || 0,
   };
+  return mergeProxyPayloads(fresh, opts.previous);
 }
 
 // Durable Object holding the latest precomputed proxy list,
@@ -1156,19 +1442,21 @@ export class ProxyStore {
     const path = new URL(request.url).pathname;
     if (request.method === "PUT" && path.endsWith("/latest")) {
       const payload = await request.json();
-      // Atomic (queue-serialized) guard: a thinner refresh must not
-      // overwrite a fuller list younger than 12h, even when two
-      // isolates refresh concurrently.
+      // Atomic (queue-serialized) never-shrink guard: a thinner
+      // refresh merges with the stored list (fresh first, carried
+      // fill, <=48h) instead of replacing it, even when two
+      // isolates refresh concurrently or generated_at is missing.
       const existing = await this.state.storage.get("latest");
-      const existingAge = Date.now()
-        - Date.parse(existing?.generated_at || 0);
-      if ((existing?.items?.length || 0) > (payload.items?.length || 0)
-          && existingAge < 12 * 60 * 60 * 1000) {
+      if (existing?.items?.length && !payload.items?.length) {
         return Response.json({ ok: true, kept_previous: true,
           count: existing.items.length });
       }
-      await this.state.storage.put("latest", payload);
-      return Response.json({ ok: true, count: payload.items?.length || 0 });
+      const merged = mergeProxyPayloads(payload, existing);
+      await this.state.storage.put("latest", merged);
+      return Response.json({ ok: true, count: merged.items.length,
+        fresh_count: merged.fresh_count,
+        carried_count: merged.carried_count,
+        kept_previous: merged.carried_count > 0 });
     }
     if (request.method === "POST" && path.endsWith("/feedback")) {
       const { listType, pattern, verdict, dedupe_key } = await request.json();
@@ -1309,6 +1597,12 @@ export class ProxyStore {
         proxy_passing: payload?.passing ?? null,
         proxy_unavailable: payload?.unavailable ?? null,
         proxy_rate_limited: payload?.rateLimited ?? null,
+        proxy_diagnostics: payload?.diagnostics || {},
+        proxy_channel_counts: payload?.channel_counts || {},
+        proxy_fresh_count: payload?.fresh_count ?? null,
+        proxy_carried_count: payload?.carried_count ?? null,
+        proxy_probe_spent: payload?.probe_spent ?? null,
+        proxy_probe_budget: payload?.probe_budget ?? null,
         feedback,
         browser_agg: (await this.state.storage.get("browser_agg")) || {},
       });
@@ -1495,6 +1789,12 @@ export function publicStatus(storeStatus) {
     proxy_passing: storeStatus?.proxy_passing ?? null,
     proxy_unavailable: storeStatus?.proxy_unavailable ?? null,
     proxy_rate_limited: storeStatus?.proxy_rate_limited ?? null,
+    proxy_diagnostics: storeStatus?.proxy_diagnostics || {},
+    proxy_channel_counts: storeStatus?.proxy_channel_counts || {},
+    proxy_fresh_count: storeStatus?.proxy_fresh_count ?? null,
+    proxy_carried_count: storeStatus?.proxy_carried_count ?? null,
+    proxy_probe_spent: storeStatus?.proxy_probe_spent ?? null,
+    proxy_probe_budget: storeStatus?.proxy_probe_budget ?? null,
     feedback: storeStatus?.feedback || {},
     browser_by_pattern: browserByPattern,
   };
@@ -1524,6 +1824,13 @@ export function formatStatusMessage(top10, storeStatus, now = Date.now()) {
   } else {
     lines.push("پروکسی‌ها: هنوز لیست ذخیره‌شده‌ای نیست");
   }
+  if (storeStatus?.proxy_tested != null) {
+    lines.push(`تست پروکسی: ${num(storeStatus.proxy_tested)} تست، ` +
+      `${num(storeStatus.proxy_passing)} قبول، ` +
+      `${num(storeStatus.proxy_unavailable)} بدون پاسخ پروب` +
+      (storeStatus.proxy_carried_count
+        ? `، ${num(storeStatus.proxy_carried_count)} تا از لیست قبلی` : ""));
+  }
   const feedback = storeStatus?.feedback || {};
   const totals = { config: { ok: 0, bad: 0 }, proxy: { ok: 0, bad: 0 } };
   for (const [key, counts] of Object.entries(feedback)) {
@@ -1544,21 +1851,34 @@ export function formatStatusMessage(top10, storeStatus, now = Date.now()) {
   return lines.join("\n");
 }
 
-export async function handleScheduled(env, fetchImpl = fetch) {
-  const payload = await refreshProxies(fetchImpl);
-  // Never replace a fuller recent list with a thinner one: on
-  // 2026-12-26 a 2-proxy refresh overwrote the stored 10-proxy
-  // list. A previous list younger than 12h with more confirmed
-  // proxies stays until a refresh matches/beats it or it ages out.
+export async function handleScheduled(env, fetchImpl = fetch, opts = {}) {
   const previous = await getStoredProxies(env).catch(() => null);
   const prevAgeMs = Date.now() - Date.parse(previous?.generated_at || 0);
-  if (previous?.items?.length > payload.items.length
-      && prevAgeMs < 12 * 60 * 60 * 1000) {
+  // Hourly cron, adaptive spend: a full list younger than 5.5h
+  // needs no new probe budget; a thin list retries next hour when
+  // the Globalping hourly budget has reset (instead of waiting
+  // 6h with 2 proxies).
+  if (!opts.force && previous?.items?.length >= 10
+      && prevAgeMs < 5.5 * 60 * 60 * 1000) {
     return { ok: true, count: previous.items.length, stored: false,
-             kept_previous: true, fresh_count: payload.items.length };
+             kept_previous: true, skipped: true, fresh_count: null };
+  }
+  const payload = await refreshProxies(fetchImpl, {
+    previous, token: env.GLOBALPING_TOKEN || "", ...opts });
+  if (!payload.items?.length && previous?.items?.length) {
+    return { ok: true, count: previous.items.length, stored: false,
+             kept_previous: true, fresh_count: 0,
+             tested: payload.tested, passing: payload.passing,
+             unavailable: payload.unavailable,
+             rateLimited: payload.rateLimited };
   }
   const stored = await storeProxies(env, payload);
-  return { ok: true, count: payload.items.length, stored };
+  return { ok: true, count: payload.items.length, stored,
+           fresh_count: payload.fresh_count ?? payload.items.length,
+           carried_count: payload.carried_count || 0,
+           tested: payload.tested, passing: payload.passing,
+           unavailable: payload.unavailable,
+           rateLimited: payload.rateLimited };
 }
 
 // Send a multi-message list without letting one bad chunk (e.g.
@@ -1616,10 +1936,13 @@ async function sendProxies(env, chatId, fetchImpl, ctx, userId = null) {
   let attemptedLive = false;
   try {
     const stored = await getStoredProxies(env);
-    if (stored?.items?.length) {
+    const storedUsable = (stored?.items || []).filter((p) => p?.link);
+    if (storedUsable.length) {
       const ageMs = Date.now() - Date.parse(stored.generated_at || 0);
-      if (!(ageMs < PROXY_STALE_MS) && ctx?.waitUntil
-          && Date.now() - proxyRefreshStartedAt > 10 * 60 * 1000) {
+      const stale = !(ageMs < PROXY_STALE_MS)
+        || (storedUsable.length < 10 && ageMs > PROXY_THIN_STALE_MS);
+      if (stale && ctx?.waitUntil
+          && Date.now() - proxyRefreshStartedAt > 20 * 60 * 1000) {
         proxyRefreshStartedAt = Date.now();
         // Serve instantly, refresh in the background for next time.
         ctx.waitUntil(handleScheduled(env, fetchImpl).catch(() => {}));
@@ -1640,7 +1963,8 @@ async function sendProxies(env, chatId, fetchImpl, ctx, userId = null) {
       text: "در حال گرفتن آخرین پروکسی‌ها و تست از ایران…",
       reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
-    const payload = await refreshProxies(fetchImpl);
+    const payload = await refreshProxies(fetchImpl, {
+      previous: stored, token: env.GLOBALPING_TOKEN || "" });
     if (!payload.items?.length) proxyEmptyAt = Date.now();
     await storeProxies(env, payload).catch(() => false);
     return await sendProxyPayload(env, chatId, payload, fetchImpl, userId);

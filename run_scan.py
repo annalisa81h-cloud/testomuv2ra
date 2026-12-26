@@ -35,6 +35,7 @@ import datetime
 import gzip
 import hashlib
 import html
+import inspect
 import ipaddress
 import json
 import math
@@ -57,7 +58,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-sources-26"
+SCAN_VERSION = "2026-12-26-sources-126-qa"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -425,7 +426,7 @@ def parse_telegram_channel_page(page_html):
 
 def fetch_telegram_channel(channel,
                            limit=TELEGRAM_MESSAGES_PER_CHANNEL,
-                           opener=None, log_fn=None):
+                           opener=None, log_fn=None, deadline=None):
     """Config links from the latest `limit` messages of a public
     Telegram channel, newest message first.
 
@@ -446,10 +447,20 @@ def fetch_telegram_channel(channel,
             "User-Agent": TELEGRAM_USER_AGENT,
             "Accept-Language": "en-US,en;q=0.9",
         })
+        # Per-page TOTAL budget, also bounded by the scan fetch
+        # deadline: 8 pages x a per-recv 8s timeout with a 16MB
+        # slow-drip body could otherwise run for many minutes in
+        # a background thread past the 90s fetch deadline.
+        page_timeout = TELEGRAM_FETCH_TIMEOUT
+        if deadline is not None:
+            page_timeout = min(page_timeout, deadline - time.time())
+            if page_timeout <= 0:
+                break
         try:
-            with open_fn(req, timeout=TELEGRAM_FETCH_TIMEOUT) as resp:
-                page_html = resp.read(16 * 1024 * 1024).decode(
-                    "utf-8", "replace")
+            with open_fn(req, timeout=page_timeout) as resp:
+                page_html = core.read_bounded(
+                    resp, time.time() + page_timeout,
+                    8 * 1024 * 1024).decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
             log_fn("Telegram channel %s: HTTP %s, skipping%s"
                    % (channel, exc.code,
@@ -565,6 +576,24 @@ def ordered_preset_sources():
 
 FETCH_DEADLINE_SECONDS = 90
 FETCH_WORKERS = 48  # 126 sources; deadline unchanged (90s)
+# Per-subscription TOTAL fetch budget (connect+body). Mocked
+# timing simulation (126 sources, FIFO 48 workers): typical
+# GitHub-runner latencies finish in ~13s, a slow scenario ~22s,
+# a bad one ~38s, and even every subscription timing out at
+# 10s with every Telegram channel taking 8 pages x 8s finishes
+# in ~70s -- 90s/48 workers is realistic PROVIDED each fetch is
+# total-time bounded (see core.read_bounded).
+FETCH_SOURCE_TIMEOUT = 20
+
+
+def _accepts_kw(fn, name):
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        for p in params.values())
 
 
 def fetch_prioritized_links(collect_fn=None, log_fn=None,
@@ -581,25 +610,48 @@ def fetch_prioritized_links(collect_fn=None, log_fn=None,
         priority, label, url, _source_id_value = entry
         if url is None:
             return list(core.PRESET_CONFIGS)
+        remaining = (deadline - time.time()
+                     if deadline is not None else None)
+        if remaining is not None and remaining <= 0:
+            return []
         if url.startswith("https://t.me/s/"):
             channel = url.rsplit("/", 1)[1]
+            kwargs = {"limit": 150 if priority <= 1 else 100,
+                      "log_fn": log_fn}
+            if _accepts_kw(telegram_fn, "deadline"):
+                kwargs["deadline"] = deadline
             try:
-                return telegram_fn(channel, limit=(150 if priority <= 1 else 100), log_fn=log_fn)
+                return telegram_fn(channel, **kwargs)
             except Exception as exc:
                 log_fn("Telegram channel %s: failed (%s), skipping"
                        % (channel, type(exc).__name__))
                 return []
-        return collect_fn([url], log=log_fn)
+        kwargs = {"log": log_fn}
+        if _accepts_kw(collect_fn, "timeout"):
+            kwargs["timeout"] = (
+                FETCH_SOURCE_TIMEOUT if remaining is None
+                else max(0.1, min(FETCH_SOURCE_TIMEOUT, remaining)))
+        return collect_fn([url], **kwargs)
 
     fetched = [[] for _ in sources]
+    completed = [False] * len(sources)
     if deadline is not None and time.time() >= deadline:
         log_fn("Fetch deadline hit; using 0/%d sources so far"
                % len(sources))
         return []
     pool = ThreadPoolExecutor(max_workers=FETCH_WORKERS)
     try:
-        futures = {pool.submit(fetch_one, e): i
-                   for i, e in enumerate(sources)}
+        # Submit in priority order, not list order: the curated
+        # 2026-12-26 expansion sources carry priority 2-3 but sit
+        # at the END of ordered_preset_sources(), so FIFO queueing
+        # fetched priority-5 aggregators first and could starve
+        # the curated lists at the deadline. Output order below
+        # still follows the source list.
+        submit_order = sorted(
+            range(len(sources)),
+            key=lambda i: (sources[i][0], i))
+        futures = {pool.submit(fetch_one, sources[i]): i
+                   for i in submit_order}
         timeout = None
         if deadline is not None:
             timeout = max(0.0, deadline - time.time())
@@ -609,9 +661,10 @@ def fetch_prioritized_links(collect_fn=None, log_fn=None,
                     fetched[futures[fut]] = fut.result() or []
                 except Exception:
                     fetched[futures[fut]] = []
+                completed[futures[fut]] = True
         except Exception:
             log_fn("Fetch deadline hit; using %d/%d sources so far"
-                   % (sum(1 for f in fetched if f), len(sources)))
+                   % (sum(completed), len(sources)))
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     tagged = []
@@ -3841,21 +3894,46 @@ def select_alive_top(items, limit=TOP_N):
     crowds the whole top 10 out on foreign speed alone (2026-12-26
     scan: 8 SS + 1 VMess + only 1 plain)."""
     alive = [r for r in items if getattr(r, "tunnel_ok", False)]
+    # Plain tier outranks freshness: a previous-run plain config
+    # still beats a fresh SS/Reality one (plain-first); freshness
+    # only orders configs within the same tier.
     alive.sort(key=lambda r: (
-        1 if getattr(r, "is_previous", False) else 0,
         1 if quality_band(r) >= 3 else 0,
-        pattern_tier(r.config), quality_band(r),
+        pattern_tier(r.config),
+        1 if getattr(r, "is_previous", False) else 0,
+        quality_band(r),
         0 if source_label(r).startswith("TG:") else 1,
         -effective_speed(r),
         r.latency_ms if r.latency_ms >= 0 else 1e9))
     seen, out = set(), []
+    seen_host_port, seen_exit = set(), set()
+    # First pass: distinct server host:port AND exit IP, so the
+    # top 10 cannot be ten credentials on one server / one exit
+    # (select_top always deduped these; the alive path did not).
     for r in alive:
         key = server_credential_hash(r)
-        if key in seen:
+        host_port = host_port_key(r)
+        if key in seen or host_port in seen_host_port:
             continue
-        seen.add(key); out.append(r)
+        if r.exit_ip and r.exit_ip in seen_exit:
+            continue
+        seen.add(key); seen_host_port.add(host_port)
+        if r.exit_ip:
+            seen_exit.add(r.exit_ip)
+        out.append(r)
         if len(out) >= limit:
             break
+    # Backfill (distinct credential only) so diversity never
+    # costs quantity when fewer than `limit` distinct servers
+    # are alive.
+    if len(out) < limit:
+        for r in alive:
+            key = server_credential_hash(r)
+            if key in seen:
+                continue
+            seen.add(key); out.append(r)
+            if len(out) >= limit:
+                break
     return out, max(0, len(alive) - len(out)), "alive", len(alive)
 
 
@@ -4119,8 +4197,9 @@ def select_by_country(items, limit=None):
     fastest first, deduped by server+credential."""
     alive = [r for r in items if getattr(r, "tunnel_ok", False)]
     alive.sort(key=lambda r: (
+        pattern_tier(r.config),
         1 if getattr(r, "is_previous", False) else 0,
-        pattern_tier(r.config), quality_band(r),
+        quality_band(r),
         -effective_speed(r),
         r.latency_ms if r.latency_ms >= 0 else 1e9))
     out, seen = {}, set()
@@ -5172,8 +5251,11 @@ def main(argv=None):
 
     # Geo-classify ALL deduped configs by server country for the
     # full catalog (exit country overrides for tunnel-tested alive).
+    # Geo is catalog-only; cap it at +180s (fetch 90 + geo 90)
+    # so a slow RIR/DNS stage cannot eat the TCP/tunnel windows
+    # (TCP ends +300, tunnel +540, hard deadline +660).
     geo_map = classify_config_countries(
-        configs, state=state, deadline=started + 210)
+        configs, state=state, deadline=started + 180)
     funnel["geo_known"] = sum(1 for v in geo_map.values() if v)
     funnel["stage_seconds"] = {
         "fetch": round(fetch_done_at - started, 1),
@@ -5262,14 +5344,21 @@ def main(argv=None):
     iran_nodes = None
 
     def speed_batch(batch, retry=False):
-        remaining = deadline - time.time()
-        if remaining <= 5:
-            for res in batch:
-                res.speed_status = "failed"
-            return
+        # Keep the save reserve AND leave room for the deep
+        # phase: with the tunnel stage ending at +540s, speed
+        # batches capped at 40s+25s retry could consume the
+        # whole +540..+600 window and deep-test nothing.
         batch_deadline = min(
             deadline - IRAN_RESERVE_SECONDS,
-            time.time() + (25 if retry else 40))
+            time.time() + (15 if retry else 30))
+        if batch_deadline <= time.time():
+            # Never tested is not "failed": marking it failed
+            # penalised untested plain configs in ranking/stats.
+            for res in batch:
+                if getattr(res, "speed_status", "unknown") \
+                        == "unknown":
+                    res.speed_status = "skipped"
+            return
         parallel(
             batch,
             lambda r: speed_tester.measure_speed(
@@ -5279,13 +5368,16 @@ def main(argv=None):
                 timeout=(SPEED_RETRY_TIMEOUT if retry
                          else SPEED_TIMEOUT)),
             SPEED_WORKERS, batch_deadline)
+        for res in batch:
+            if getattr(res, "speed_status", "unknown") == "unknown":
+                res.speed_status = "skipped"
 
     def usability_batch(batch):
         remaining = deadline - time.time()
-        if remaining <= 70:
+        if remaining <= IRAN_RESERVE_SECONDS + 5:
             return
         batch_deadline = min(
-            deadline - 60, time.time() + 60)
+            deadline - IRAN_RESERVE_SECONDS, time.time() + 45)
         parallel(batch,
                  lambda r: speed_tester.measure_usability(
                      r, max_bytes=DEEP_TEST_BYTES, timeout=10),

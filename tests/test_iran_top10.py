@@ -1826,5 +1826,197 @@ class AuditRegression2Tests(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class Sources126QaTests(unittest.TestCase):
+    """2026-12-26 loop-repeat QA after expansion to 126 sources."""
+
+    def test_fetch_submits_curated_expansion_before_aggregators(self):
+        import unittest.mock as mock
+        started = []
+
+        def collect_fn(urls, log=None, timeout=None):
+            started.append(("sub", urls[0], timeout))
+            return []
+
+        def telegram_fn(channel, limit=None, log_fn=None,
+                        deadline=None):
+            started.append(("tg", channel, deadline))
+            return []
+
+        with mock.patch.object(run_scan, "FETCH_WORKERS", 1):
+            run_scan.fetch_prioritized_links(
+                collect_fn=collect_fn, telegram_fn=telegram_fn,
+                log_fn=lambda _m: None,
+                deadline=run_scan.time.time() + 600)
+        self.assertEqual(len(started), 125)  # +1 direct, no fetch
+        urls = [u for kind, u, _t in started if kind == "sub"]
+        caa = next(i for i, u in enumerate(urls)
+                   if "iran-verified" in u)
+        pawdroid = next(i for i, u in enumerate(urls)
+                        if "Pawdroid" in u)
+        van = next(i for i, u in enumerate(urls)
+                   if "zieng2" in u)
+        # Priority 2 curated beats priority 3 Van subs and
+        # priority 5 aggregators in the fetch queue.
+        self.assertLess(caa, van)
+        self.assertLess(caa, pawdroid)
+        # Every subscription fetch carries a total-time budget.
+        self.assertTrue(all(
+            t is not None and 0 < t <= run_scan.FETCH_SOURCE_TIMEOUT
+            for kind, _u, t in started if kind == "sub"))
+        self.assertTrue(all(
+            d is not None for kind, _c, d in started if kind == "tg"))
+
+    def test_fetch_text_total_timeout_slow_drip(self):
+        import time as _time
+
+        class Drip:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read1(self, _n):
+                _time.sleep(0.2)
+                return b"x" * 10
+
+        started = _time.time()
+        with self.assertRaises(TimeoutError):
+            core.fetch_text("https://example.com/sub", timeout=0.35,
+                            opener=lambda req, timeout=None: Drip())
+        self.assertLess(_time.time() - started, 1.0)
+
+        class Fast(Drip):
+            def read1(self, _n):
+                return b"vless://x" if not hasattr(
+                    self, "_done") else b""
+
+            def __enter__(self):
+                self._done = False
+                return self
+
+        # read1 returning b"" ends the body.
+        fast = Fast()
+        calls = []
+
+        def read1(_n):
+            calls.append(1)
+            return b"hello" if len(calls) == 1 else b""
+
+        fast.read1 = read1
+        self.assertEqual(
+            core.fetch_text("https://example.com/sub", timeout=5,
+                            opener=lambda req, timeout=None: fast),
+            "hello")
+
+    def test_telegram_fetch_respects_deadline(self):
+        import time as _time
+        calls = []
+
+        def opener(req, timeout=None):
+            calls.append(timeout)
+            raise AssertionError("must not fetch past deadline")
+
+        links = run_scan.fetch_telegram_channel(
+            "SomeChannel", opener=opener, log_fn=lambda _m: None,
+            deadline=_time.time() - 1)
+        self.assertEqual(links, [])
+        self.assertEqual(calls, [])
+
+    def test_alive_top_plain_before_fresh_nonplain_and_diverse(self):
+        prev_plain = make_plain("prev-plain", speed=5)
+        prev_plain.is_previous = True
+        fresh_ss = make_result("fresh-ss", speed=100, protocol="ss")
+        fresh_ss.config.params = {}
+        top, _h, _m, _n = run_scan.select_alive_top(
+            [fresh_ss, prev_plain], limit=2)
+        self.assertEqual([r.config.name for r in top],
+                         ["prev-plain", "fresh-ss"])
+        # Ten credentials on one server/exit must not fill the
+        # top 10 when distinct plain servers exist; backfill
+        # still reaches 10 when they do not.
+        same = []
+        for i in range(15):
+            r = make_plain("same-%d" % i, speed=100 - i,
+                           host="same.example.com")
+            r.config.raw = (
+                "vless://00000000-0000-0000-0000-%012d@"
+                "same.example.com:443?security=tls&type=tcp"
+                "&sni=same.example.com#s%d" % (i, i))
+            r.config.credential = (
+                "00000000-0000-0000-0000-%012d" % i)
+            r.exit_ip = "192.0.2.1"
+            same.append(r)
+        distinct = [make_plain("dist-%d" % i, speed=10 - i)
+                    for i in range(5)]
+        for i, r in enumerate(distinct):
+            r.exit_ip = "192.0.2.%d" % (10 + i)
+        top, _h, _m, _n = run_scan.select_alive_top(
+            same + distinct, limit=10)
+        self.assertEqual(len(top), 10)
+        self.assertGreaterEqual(
+            len({(r.config.host, r.config.port) for r in top}), 6)
+        top, _h, _m, _n = run_scan.select_alive_top(same, limit=10)
+        self.assertEqual(len(top), 10)  # quantity via backfill
+
+    def test_catalog_embed_alignment_and_cap(self):
+        links = ["vless://u%d@h%d.example.com:443#x" % (i, i)
+                 for i in range(400)]
+        catalog = {
+            "total": 400, "alive_total": 400,
+            "counts": {"DE": 400}, "type_counts": {"plain": 400},
+            "countries": {"DE": {
+                "code": "DE", "name_fa": "آلمان",
+                "flag": "🇩🇪", "count": 400, "alive_count": 400,
+                "links": "\n".join(links), "flags": "2" * 400,
+                "types": "0" * 400}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = run_scan.write_latest_top10(
+                [], [tmp], catalog_payload=catalog,
+                qualified_pool=[], speed_pool_results=[])
+        entry = payload["countries"]["DE"]
+        self.assertEqual(entry["embedded_count"], 300)
+        self.assertEqual(payload["embedded_total"], 300)
+        self.assertEqual(len(entry["links"].splitlines()), 300)
+        self.assertEqual(len(entry["flags"]), 300)
+        self.assertEqual(len(entry["types"]), 300)
+        self.assertEqual(payload["catalog_total"], 400)
+
+    def test_stage_budgets_fit_hard_deadline(self):
+        self.assertEqual(run_scan.FETCH_DEADLINE_SECONDS, 90)
+        self.assertEqual(run_scan.FETCH_WORKERS, 48)
+        self.assertLessEqual(run_scan.FETCH_SOURCE_TIMEOUT, 20)
+        self.assertEqual(run_scan.TCP_DEADLINE_SECONDS, 300)
+        self.assertEqual(run_scan.STAGE1_DEADLINE_SECONDS, 540)
+        self.assertEqual(run_scan.DEADLINE_SECONDS, 660)
+        # Tunnel window after a full TCP stage, speed+deep+save
+        # window after a full tunnel stage.
+        self.assertGreaterEqual(
+            run_scan.STAGE1_DEADLINE_SECONDS
+            - run_scan.TCP_DEADLINE_SECONDS, 240)
+        self.assertGreaterEqual(
+            run_scan.DEADLINE_SECONDS
+            - run_scan.STAGE1_DEADLINE_SECONDS, 120)
+
+    def test_speed_skipped_is_not_failed(self):
+        cands = [make_plain("skip-%d" % i, speed=-1)
+                 for i in range(3)]
+        for r in cands:
+            r.speed_status = "unknown"
+
+        def speed_fn(batch, retry=False):
+            for r in batch:
+                r.speed_status = "skipped"
+
+        _t, stats = run_scan.qualify_candidates(
+            cands, speed_fn, lambda b: {}, lambda b: {},
+            globalping_max=0, iran_max=0, log_fn=lambda *_: None)
+        self.assertEqual(stats["speed_failed"], 0)
+        self.assertEqual(stats["speed_tested"], 0)
+        self.assertEqual(
+            stats["exclusion_reasons"].get(
+                "not_speed_tested_budget"), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

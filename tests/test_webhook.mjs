@@ -56,6 +56,11 @@ import {
   setupBotMenu,
   testPageUrlForUser,
   storeProxies,
+  mergeProxyPayloads,
+  testProxiesFromIran,
+  validProxySecret,
+  PROXY_CHANNELS,
+  PROXY_BUDGET_UNAUTH,
 } from "../telegram_webhook/worker.js";
 import { createHmac } from "node:crypto";
 
@@ -384,8 +389,8 @@ console.log("proxy webhook tests passed");
   }
   const thin = await handleScheduled(storeEnv, thinFetch);
   assert.equal(thin.kept_previous, true);
+  assert.equal(thin.skipped, true);
   assert.equal(thin.count, 10);
-  assert.equal(thin.fresh_count, 2);
   assert.equal(storedPayload.items.length, 10);
 }
 console.log("precomputed proxy tests passed");
@@ -403,7 +408,10 @@ console.log("precomputed proxy tests passed");
   assert.ok(cand.some((c) => c.channel === "iMTProto"));
   assert.equal(proxyMajority({ ok: 3, tested: 5 }), true);
   assert.equal(proxyMajority({ ok: 2, tested: 5 }), false);
-  assert.equal(proxyMajority({ ok: 2, tested: 3 }), false);
+  assert.equal(proxyMajority({ ok: 2, tested: 3 }), true);
+  assert.equal(proxyMajority({ ok: 2, tested: 2 }), true);
+  assert.equal(proxyMajority({ ok: 2, tested: 4 }), false);
+  assert.equal(proxyMajority({ ok: 1, tested: 1 }), false);
   assert.equal(proxyMajority({ ok: 5, tested: 5 }), true);
   assert.deepEqual(parseFeedbackCallback("fb:config:plain_domain_sni:ok"),
     { listType: "config", pattern: "plain_domain_sni", verdict: "ok" });
@@ -1271,7 +1279,8 @@ console.log("qa update regressions passed");
   // DO latest: thinner PUT must not overwrite fuller fresh list.
   const mkLatest = (n) => new Request("https://x/latest", { method: "PUT",
     body: JSON.stringify({ generated_at: new Date().toISOString(),
-      items: Array.from({ length: n }, () => ({ channel: "x" })) }) });
+      items: Array.from({ length: n }, (_, i) => ({ channel: "x",
+        link: `https://t.me/proxy?server=m${n}-${i}.example&port=443&secret=${"77".repeat(16)}` })) }) });
   await store2.fetch(mkLatest(2));
   const kept = await (await store2.fetch(mkLatest(1))).json();
   assert.equal(kept.kept_previous, true);
@@ -1539,10 +1548,10 @@ console.log("qa2 update regressions passed");
     "https://t.me/proxy?server=127.0.0.1&port=443&secret=aa",
     "https://t.me/proxy?server=192.168.1.1&port=443&secret=aa",
     `https://t.me/proxy?server=a.example.com&port=443&secret=${"a".repeat(5000)}`,
-    "https://t.me/proxy?server=dup.example.com&port=443&secret=bb",
-    "https://t.me/proxy?server=mid.example.com&port=443&secret=cc",
-    "https://t.me/proxy?server=dup.example.com&port=443&secret=bb",
-    "https://t.me/proxy?server=my_proxy.example.com&port=443&secret=dd",
+    "https://t.me/proxy?server=dup.example.com&port=443&secret=11111111111111111111111111111111",
+    "https://t.me/proxy?server=mid.example.com&port=443&secret=11111111111111111111111111111111",
+    "https://t.me/proxy?server=dup.example.com&port=443&secret=11111111111111111111111111111111",
+    "https://t.me/proxy?server=my_proxy.example.com&port=443&secret=11111111111111111111111111111111",
   ].map((u) => `<a href="${u}">x</a>`).join("\n");
   assert.deepEqual(extractProxyLinks(html, "c").map((p) => p.server),
     ["my_proxy.example.com", "dup.example.com", "mid.example.com"]);
@@ -1737,3 +1746,175 @@ console.log("qa2 unit regressions passed");
   assert.equal(headStatus.headers.get("cache-control"), "no-store");
 }
 console.log("qa2 store/sub regressions passed");
+
+// --- qa3 proxy quantity/reliability (36 tested / 2 pass / 31 unavailable) ---
+{
+  // Secret validation + endpoint dedup keeps strongest secret form.
+  assert.equal(validProxySecret("11".repeat(16)), true);
+  assert.equal(validProxySecret("dd" + "11".repeat(16)), true);
+  assert.equal(validProxySecret("not-a-secret"), false);
+  assert.equal(validProxySecret("abcd"), false);
+  const ee = "ee" + "22".repeat(16) +
+    Buffer.from("example.com").toString("hex");
+  const dupHtml = [
+    `<a href="https://t.me/proxy?server=same.example&port=443&secret=${ee}">ee</a>`,
+    `<a href="https://t.me/proxy?server=same.example&port=443&secret=${"33".repeat(16)}">plain newer</a>`,
+    `<a href="https://t.me/proxy?server=bad.example&port=443&secret=garbage">bad</a>`,
+  ].join("");
+  const deduped = extractProxyLinks(dupHtml, "lazzzyturtle");
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].secretType, "ee");
+  // Candidate selection: endpoint dedup + per-host cap + new channels
+  // have feedback patterns; lazzzyturtle still dominates.
+  assert.ok(PROXY_CHANNELS.includes("telmtproto"));
+  assert.equal(feedbackKeyboard("proxy", "telmtproto")
+    .inline_keyboard[0][0].callback_data, "fb:proxy:telmtproto:ok");
+  const hosty = Array.from({ length: 10 }, (_, i) => ({
+    channel: "lazzzyturtle", server: "one.example", port: 443 + i,
+    secret: "44".repeat(16) }));
+  assert.equal(balancedProxyCandidates([hosty], 10).length, 3);
+
+  const mkCand = (n, channel = "lazzzyturtle") =>
+    Array.from({ length: n }, (_, i) => ({
+      channel, server: `h${channel}${i}.example`, port: 443,
+      secret: "55".repeat(16), secretType: "plain", sni: "",
+      link: `https://t.me/proxy?server=h${channel}${i}.example&port=443&secret=${"55".repeat(16)}`,
+    }));
+  const okResults = (n = 3) => ({ status: "finished",
+    results: Array.from({ length: n }, () => ({ result: {
+      status: "finished", stats: { rcv: 2 }, timings: [{ rtt: 70 }] } })) });
+  const failResults = () => ({ status: "finished",
+    results: [0, 1, 2].map(() => ({ result: {
+      status: "finished", stats: { rcv: 0 }, timings: [] } })) });
+
+  // Budget: 90 all-failing candidates never exceed the unauth
+  // Globalping budget, and every measurement asks for 3 probes.
+  {
+    let posts = 0; const limits = [];
+    const fetchFn = async (url, options = {}) => {
+      if (options.method === "POST") {
+        posts += 1;
+        const body = JSON.parse(options.body);
+        limits.push(body.locations[0].limit);
+        assert.equal(options.headers.authorization, undefined);
+        return { ok: true, status: 201,
+          json: async () => ({ id: "m", probesCount: 3 }) };
+      }
+      return { ok: true, status: 200, json: async () => failResults() };
+    };
+    const r = await testProxiesFromIran(mkCand(90), fetchFn,
+      { pollMs: 0, staggerMs: 0 });
+    assert.ok(r.spent <= PROXY_BUDGET_UNAUTH, `spent ${r.spent}`);
+    assert.equal(r.spent, posts * 3);
+    assert.ok(limits.every((x) => x === 3));
+    assert.equal(r.passing, 0);
+    assert.equal(r.unavailable, 0);
+  }
+  // Eyeball pool dry (probesCount 0) -> scope switch to any-IR,
+  // proxies still confirmed instead of 31 unavailable.
+  {
+    const fetchFn = async (url, options = {}) => {
+      if (options.method === "POST") {
+        const body = JSON.parse(options.body);
+        const eyeball = Boolean(body.locations[0].tags);
+        return { ok: true, status: 201, json: async () => ({
+          id: "m", probesCount: eyeball ? 0 : 3 }) };
+      }
+      return { ok: true, status: 200, json: async () => okResults() };
+    };
+    const r = await testProxiesFromIran(mkCand(30), fetchFn,
+      { pollMs: 0, staggerMs: 0, token: "test-token" });
+    assert.equal(r.scope, "any");
+    assert.ok(r.diagnostics.no_probes >= 6);
+    assert.ok(r.selected.length >= 10, `selected ${r.selected.length}`);
+    assert.equal(r.unavailable, 0);
+    assert.ok(r.spent <= 420);
+  }
+  // Poll 429 does not discard the measurement; token header sent.
+  {
+    let polls = 0; let sawAuth = false;
+    const fetchFn = async (url, options = {}) => {
+      if (options.headers?.authorization) sawAuth = true;
+      if (options.method === "POST") {
+        return { ok: true, status: 201,
+          json: async () => ({ id: "m", probesCount: 2 }) };
+      }
+      polls += 1;
+      if (polls % 2 === 1) return { ok: false, status: 429,
+        json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => okResults(2) };
+    };
+    const r = await testProxiesFromIran(mkCand(12), fetchFn,
+      { pollMs: 0, staggerMs: 0, token: "test-token" });
+    assert.equal(sawAuth, true);
+    assert.ok(r.selected.length >= 10);
+    assert.equal(r.unavailable, 0);
+  }
+  // Create 429 is terminal and reported, budget not burned further.
+  {
+    let posts = 0;
+    const fetchFn = async (url, options = {}) => {
+      if (options.method === "POST") { posts += 1;
+        return { ok: false, status: 429, json: async () => ({}) }; }
+      return { ok: true, status: 200, json: async () => okResults() };
+    };
+    const r = await testProxiesFromIran(mkCand(30), fetchFn,
+      { pollMs: 0, staggerMs: 0 });
+    assert.equal(r.rateLimited, true);
+    assert.ok(posts <= 6, `posts ${posts}`);
+  }
+  // Duplicate endpoints in the candidate list probe only once.
+  {
+    let posts = 0;
+    const fetchFn = async (url, options = {}) => {
+      if (options.method === "POST") { posts += 1;
+        return { ok: true, status: 201,
+          json: async () => ({ id: "m", probesCount: 3 }) }; }
+      return { ok: true, status: 200, json: async () => okResults() };
+    };
+    const dup = Array.from({ length: 12 }, () => mkCand(1)[0]);
+    const r = await testProxiesFromIran(dup, fetchFn,
+      { pollMs: 0, staggerMs: 0 });
+    assert.equal(r.tested, 1);
+    assert.ok(posts <= 2);
+  }
+  // Never shrink: fresh 2 + previous 10 (20h) -> 10 with 8 carried;
+  // empty fresh stays empty; ancient previous does not pad.
+  {
+    const item = (i) => ({ channel: "lazzzyturtle",
+      link: `https://t.me/proxy?server=p${i}.example&port=443&secret=${"66".repeat(16)}`,
+      tcp: { ok: 2, tested: 3, latency: 50 } });
+    const prev = { generated_at: new Date(Date.now() - 20 * 3600e3).toISOString(),
+      items: Array.from({ length: 10 }, (_, i) => item(i)) };
+    const fresh = { generated_at: new Date().toISOString(),
+      items: [item(100), item(101)] };
+    const merged = mergeProxyPayloads(fresh, prev);
+    assert.equal(merged.items.length, 10);
+    assert.equal(merged.fresh_count, 2);
+    assert.equal(merged.carried_count, 8);
+    assert.equal(merged.items[2].carried, true);
+    assert.match(formatProxyMessages(merged).join("\n"), /carried|لیست قبلی/);
+    assert.equal(mergeProxyPayloads({ items: [] }, prev).items.length, 0);
+    const ancient = { ...prev,
+      generated_at: new Date(Date.now() - 72 * 3600e3).toISOString() };
+    assert.equal(mergeProxyPayloads(fresh, ancient).items.length, 2);
+    // DO atomic backstop: thinner PUT merges, missing generated_at
+    // on the stored list still cannot shrink it.
+    const storage = new Map([["latest",
+      { items: prev.items }]]);
+    const store = new ProxyStore({ storage: {
+      get: async (k) => storage.get(k),
+      put: async (k, v) => storage.set(k, v) } });
+    const res = await store.fetch(new Request("https://x/latest", {
+      method: "PUT", body: JSON.stringify(fresh) }));
+    const body = await res.json();
+    assert.equal(body.count, 10);
+    assert.equal(body.carried_count, 8);
+    assert.equal(storage.get("latest").items.length, 10);
+    const res2 = await store.fetch(new Request("https://x/latest", {
+      method: "PUT", body: JSON.stringify({ items: [] }) }));
+    assert.equal((await res2.json()).kept_previous, true);
+    assert.equal(storage.get("latest").items.length, 10);
+  }
+}
+console.log("qa3 proxy quantity/reliability tests passed");

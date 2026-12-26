@@ -834,14 +834,51 @@ def prepare_configs(links, max_per_host_port=3, log=lambda msg: None):
 USER_AGENT = {"User-Agent": "MuseWarpHunter/9.0"}
 
 
-def fetch_text(url, timeout=10):
+def read_bounded(resp, deadline_ts, max_bytes):
+    """Read a response body with a TOTAL deadline and byte cap.
+
+    The socket timeout alone is per-recv: a slow-drip body (a byte
+    every few seconds, up to the byte cap) could hold a fetch
+    worker far past the scan fetch deadline, keep running in the
+    background during later stages, and hang interpreter exit
+    (executor threads are joined at shutdown) after the scan had
+    already written its files. Chunked read1 + a clock check
+    between chunks bounds the total; the socket timeout is also
+    tightened to the remaining budget when reachable."""
+    chunks, total = [], 0
+    read_chunk = getattr(resp, "read1", None) or resp.read
+    while total < max_bytes:
+        remaining = deadline_ts - time.time()
+        if remaining <= 0:
+            raise TimeoutError("fetch total deadline exceeded")
+        try:
+            sock = resp.fp.raw._sock
+            sock.settimeout(max(0.1, remaining))
+        except Exception:
+            pass
+        chunk = read_chunk(min(64 * 1024, max_bytes - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if time.time() > deadline_ts:
+        raise TimeoutError("fetch total deadline exceeded")
+    return b"".join(chunks)
+
+
+def fetch_text(url, timeout=10, max_bytes=32 * 1024 * 1024,
+               opener=None):
+    """Fetch text with `timeout` as a TOTAL budget (connect +
+    body), not a per-recv socket timeout. 32MB is far above any
+    real config list (~15MB for ~100k configs)."""
+    if timeout is None or timeout <= 0:
+        raise TimeoutError("fetch total deadline exceeded")
     req = urllib.request.Request(url, headers=USER_AGENT)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        # Bounded read: the socket timeout is per-recv, so a
-        # slow-drip / endless body could hold a fetch worker (and
-        # grow memory) far past the fetch deadline. 128MB is far
-        # above any real config list (~15MB for ~77k configs).
-        return resp.read(128 * 1024 * 1024).decode("utf-8", "replace")
+    open_fn = opener or urllib.request.urlopen
+    deadline_ts = time.time() + timeout
+    with open_fn(req, timeout=timeout) as resp:
+        return read_bounded(resp, deadline_ts, max_bytes).decode(
+            "utf-8", "replace")
 
 
 def _github_repo_parts(url):
@@ -887,7 +924,8 @@ def fetch_github_repo_links(url, log=lambda msg: None, timeout=10):
     return links
 
 
-def collect_links(lines, log=lambda msg: None, max_workers=16):
+def collect_links(lines, log=lambda msg: None, max_workers=16,
+                  timeout=20):
     """Turn user input lines into config links, fetching URLs in parallel.
 
     Each line may be a config link, a subscription URL, a GitHub repo URL,
@@ -914,14 +952,16 @@ def collect_links(lines, log=lambda msg: None, max_workers=16):
         if _github_repo_parts(line) and "/blob/" not in line \
                 and "raw.githubusercontent.com" not in line:
             log("Fetching GitHub repo: %s" % _host)
-            return fetch_github_repo_links(line, log=log)
+            return fetch_github_repo_links(line, log=log,
+                                           timeout=timeout)
         fetch_url = line
         if "github.com" in line and "/blob/" in line:
             fetch_url = line.replace("github.com", "raw.githubusercontent.com", 1) \
                             .replace("/blob/", "/", 1)
         log("Fetching subscription: %s" % _host)
         try:
-            found = decode_subscription(fetch_text(fetch_url))
+            found = decode_subscription(
+                fetch_text(fetch_url, timeout=timeout))
             log("  -> %d config(s)" % len(found))
             return found
         except Exception as exc:

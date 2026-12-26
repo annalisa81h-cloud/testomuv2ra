@@ -444,3 +444,60 @@ extra sources fit inside it. Rejected after fetch-check: 404s
 (ndsphonemy), oversized aggregators (Leon406 21k, mirrorrepomagic
 30k, Argh94 13.5k), stale youfoundamin, and Telegram channels
 with 0-13 configs in 150 messages or disabled preview.
+
+## 2026-12-26 loop-repeat QA (126 sources, no live scan)
+
+Mocked fetch-timing simulation (126 sources, 48 workers, FIFO):
+typical GitHub-runner latencies finish in ~13s, slow ~22s, bad
+~38s, very bad ~63s (p90 ~73s); even every subscription timing
+out at 10s with every Telegram channel taking 8 pages x 8s
+finishes in ~70s. So the 90s fetch deadline with 48 workers is
+realistic PROVIDED each fetch is total-time bounded -- it was
+not: socket timeouts are per-recv, so a slow-drip subscription
+body (up to 128MB) or Telegram page (16MB) could run far past
+the deadline in a background thread and hang interpreter exit.
+Fixed: `core.read_bounded` total-deadline chunked reads,
+per-subscription 20s total budget capped by the fetch deadline,
+Telegram pages bounded by the fetch deadline. Fetch queue now
+submits in priority order (curated expansion sources are
+priority 2-3 but sat at the end of the source list). Stage
+budgets: fetch 90s, geo to +180s (was +210), TCP to +300s,
+tunnel to +540s, speed/deep/save in the last 120s (speed batch
+caps 30s/15s retry so deep phase is not starved; untested speed
+is "skipped", not "failed"). Top-10 alive selection is now
+plain-tier before freshness (previous plain beats fresh SS) and
+dedupes host:port + exit IP with quantity backfill. Catalog
+embed verified synthetic 90k/100 countries: 30,000 embedded
+(300/country, flags/types aligned), latest_top10.json ~6.0MB,
+catalog build ~4.7s + write ~0.9s. SCAN_VERSION bumped to
+2026-12-26-sources-126-qa. Python tests: 88 passed. Not pushed
+or deployed.
+
+
+## 2026-12-26 proxy quantity/reliability fix (qa3)
+
+Field: only 2 proxies live, tested 36 / passing 2 / unavailable 31.
+Root cause: Globalping counts one test per probe (250/hour unauth
+per IP, 500 with a free account token), but the Worker asked for
+5 probes x up to 60 candidates + retries + 5-probe retest + TLS
+(~500 tests), in waves of 10 concurrent measurements against the
+scarce Iran eyeball pool, and required >=3 successes so a 2-probe
+answer could never pass. Now: 3 probes/measurement with 2/3 (or
+2/2) majority, waves of 6, hard budget 210 tests/refresh (420 with
+optional `GLOBALPING_TOKEN` Worker secret), eyeball->any-Iran scope
+switch when the eyeball pool is dry, poll failures no longer discard
+measurements, create-429 stops spending, and aggregate diagnostics
+(no_probes/rate_limited/http_*/timeout, per-channel candidate
+counts, probe spent/budget) in `/status.json`. Candidates: 8
+channels (added telmtproto, Myporoxy, mtp_roto, ProxyMTProto_tel;
+lazzzyturtle weight 6, iMTProto/iRoProxy 2, others 1), deeper
+paging (lazzzyturtle 5 pages), telegram.me mirror fallback,
+endpoint (server:port) dedup keeping ee>dd>plain secrets, secret
+format validation, per-host caps, and stored winners re-probed as
+candidates. A refresh never shrinks the list: fresh winners first,
+carried-over previous proxies (<=48h, marked) fill back to the
+previous count, enforced atomically in the Durable Object. Cron is
+hourly but adaptive: full lists <5.5h are skipped, thin lists retry
+next hour; a thin stored list also background-refreshes on button
+press after 1h. Not deployed by this change; deploy needs the new
+hourly cron in wrangler.toml (see wrangler.toml.example).

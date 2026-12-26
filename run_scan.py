@@ -53,16 +53,16 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-full-coverage-10"
+SCAN_VERSION = "2026-12-26-100k-foreign-speed-iran-11"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
 # run < ~10 minutes; DEADLINE_SECONDS is the hard guard (job
 # timeout is 25 minutes). Stage sub-deadlines keep a slow stage 1
 # from starving the stage-3 clean hunt.
-TCP_CONCURRENCY = 1000
+TCP_CONCURRENCY = 1500
 TCP_TIMEOUT = 1.2
-TCP_DEADLINE_SECONDS = 4 * 60
+TCP_DEADLINE_SECONDS = 5 * 60
 TUNNEL_WORKERS = 80
 STAGE1_TUNNEL_TIMEOUT = 6
 STAGE3_TUNNEL_TIMEOUT = 10
@@ -225,8 +225,8 @@ EXTRA_TELEGRAM_CHANNELS = (
     "v2ray_outlineir", "free4allVPN", "VlessConfig",
     "configV2rayForFree", "proxystore11", "DailyV2RY", "foxrayiran",
 )
-TELEGRAM_MESSAGES_PER_CHANNEL = 100
-TELEGRAM_MAX_PAGES = 8        # ~20 messages/page -> 100 within 5-6 pages
+TELEGRAM_MESSAGES_PER_CHANNEL = 400
+TELEGRAM_MAX_PAGES = 30       # ~20 messages/page -> 400 within ~20 pages
 TELEGRAM_FETCH_TIMEOUT = 20
 TELEGRAM_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -507,7 +507,7 @@ def fetch_prioritized_links(collect_fn=None, log_fn=None,
         if url.startswith("https://t.me/s/"):
             channel = url.rsplit("/", 1)[1]
             try:
-                return telegram_fn(channel, limit=(100 if priority <= 1 else 50), log_fn=log_fn)
+                return telegram_fn(channel, limit=(400 if priority <= 1 else 250), log_fn=log_fn)
             except Exception as exc:
                 log_fn("Telegram channel %s: failed (%s), skipping"
                        % (channel, type(exc).__name__))
@@ -2490,7 +2490,8 @@ def _apply_iran_evidence(pool, cache):
 def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
                         gp_budget, limit, cho_tested=frozenset(),
                         cho_budget=0):
-    """Next speed-ok TCP batch, source-round-robin, unique host:port."""
+    """Next speed-passing TCP batch for Iran probing (pipeline order:
+    foreign TCP/tunnel ping -> foreign speed -> Iran ping last)."""
     candidates = []
     seen = set()
     # Countries still short of qualified plain configs get probe
@@ -2512,6 +2513,7 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
     ordered = sorted(
         [r for r in pool
          if r.config.protocol not in UDP_PROTOCOLS
+         and getattr(r, "speed_status", "") == "ok"
          and not has_strong_iran_evidence(r)],
         key=lambda r: (pattern_tier(r.config), country_need(r),
                        -evidence_score(r),
@@ -2634,7 +2636,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         "tls_unknown": 0, "tls_rate_limited": False, "tls_errors": {},
         "cho_checked": 0, "cho_reachable": 0, "cho_unreachable": 0,
         "cho_unknown": 0, "cho_rate_limited": False, "cho_errors": {},
-        "exclusion_reasons": {},
+        "exclusion_reasons": {}, "iran_probed": 0,
     }
     dc_spent = gp_spent = tls_spent = cho_spent = 0
     retries = speed_index = 0
@@ -2882,7 +2884,10 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
 
         if speed_index >= len(pool):
             break
-        if speed_index >= 360 and stats["qualified"] >= 10:
+        # No speed-test cap: keep feeding speed-passing candidates
+        # to the Iran probe stage until goal/budgets/deadline.
+        if (stats["gp_rate_limited"] and stats["iran_rate_limited"]
+                and (cho_fn is None or stats["cho_rate_limited"])):
             break
         # Skip configs whose speed is already known from a prior
         # stage/test; they were considered for probing above.
@@ -2947,6 +2952,8 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
             reason = "iran_unknown"
         reasons[reason] = reasons.get(reason, 0) + 1
     stats["exclusion_reasons"] = reasons
+    stats["iran_probed"] = (stats["gp_checked"] + stats["iran_checked"]
+                            + stats["cho_checked"])
     log_fn(
         "Qualification done: qualified=%d/%d plain=%d/%d "
         "pool=%d pool_plain=%d pool_sources=%d batches=%d "
@@ -3789,7 +3796,11 @@ def main(argv=None):
     log("Rolling pool: %d qualified configs carried over" % len(pool_links))
     tagged = pool_links + fetch_prioritized_links()
     configs, stats = prepare_prioritized(tagged, max_per_host_port=3)
-    funnel = {"fetched": stats["fetched"], "parsed": stats["parsed"],
+    funnel = {"fetched": stats["fetched"],
+              "raw_fetched": stats["fetched"],
+              "raw_fetched_sources": max(0, stats["fetched"] - len(pool_links)),
+              "sources": len(ordered_preset_sources()),
+              "parsed": stats["parsed"],
               "after_dedup": len(configs),
               "duplicates_removed": stats["removed"],
               "per_protocol": stats["per_protocol"],
@@ -3860,9 +3871,10 @@ def main(argv=None):
     log("Stage 1: %d working, %d unique exit IPs"
         % (len(working), len(deduped)))
 
-    # Batched qualification: speed-test working candidates in
-    # source-representative batches, spend Iran-probe budget only
-    # on speed-ok configs, and keep going until 10 qualify or the
+    # Batched qualification, میلاد's pipeline order: foreign
+    # TCP/tunnel ping (above) -> foreign speed test -> Iran ping
+    # last, only on speed-passing candidates. Keep going until
+    # target qualifies or the
     # pool/time/probe budgets are exhausted. This avoids the old
     # failure mode where 60 finalists were chosen up front but only
     # 30+15 could receive Iran evidence and the rest were excluded

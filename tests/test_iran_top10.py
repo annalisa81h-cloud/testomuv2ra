@@ -235,8 +235,8 @@ class IranTop10Tests(unittest.TestCase):
 
     def test_all_configured_sources_present_once(self):
         sources = run_scan.ordered_preset_sources()
-        self.assertEqual(len(sources), 64)
-        self.assertEqual(len({sid for *_rest, sid in sources}), 64)
+        self.assertEqual(len(sources), 83)
+        self.assertEqual(len({sid for *_rest, sid in sources}), 83)
         labels = [label for _p, label, _url, _sid in sources]
         self.assertEqual(labels.count("Van-sub"), 15)
         self.assertEqual(labels.count("Van-direct"), 1)
@@ -244,7 +244,7 @@ class IranTop10Tests(unittest.TestCase):
             sum(1 for label in labels if label.startswith("TG:")), 10)
         self.assertEqual(len(core.PRESET_SOURCES), 15)
         self.assertEqual(len(core.PRESET_CONFIGS), 20)
-        self.assertEqual(len(core.EXTRA_FREE_SOURCES), 38)
+        self.assertEqual(len(core.EXTRA_FREE_SOURCES), 57)
 
     def test_stage1_per_source_quota_prevents_crowding_out(self):
         big = [make_result(
@@ -1040,3 +1040,45 @@ class FullCoverageTests(unittest.TestCase):
                                           iran_reserve=0)
         self.assertEqual(len(selected), 2)
         self.assertIs(selected[0], plain)
+
+
+class PipelineOrderTests(unittest.TestCase):
+    def test_foreign_speed_before_iran_ping(self):
+        # میلاد order: foreign ping (tunnel, already done) ->
+        # foreign speed -> Iran ping last, speed-passing only.
+        cands = []
+        for i in range(6):
+            r = make_plain(f"ord-{i}", speed=-1, latency=50 + i)
+            r.speed_status = "unknown"
+            r.exit_ip = f"198.51.100.{i + 1}"
+            cands.append(r)
+        events = []
+
+        def speed_fn(batch, retry=False):
+            events.append(("speed", [r.config.name for r in batch]))
+            for r in batch:
+                ok = int(r.config.name.split("-")[1]) % 2 == 0
+                r.speed_status = "ok" if ok else "failed"
+                r.speed_mbps = 10 if ok else -1
+
+        def gp_fn(batch):
+            events.append(("iran", [r.config.name for r in batch]))
+            assert all(r.speed_status == "ok" for r in batch)
+            for r in batch:
+                r.gp_ok, r.gp_tested = 3, 3
+            return {"checked": len(batch), "reachable": len(batch),
+                    "unreachable": 0, "unknown": 0,
+                    "rate_limited": False}
+
+        def iran_fn(batch):
+            raise AssertionError("gp evidence enough")
+
+        _t, stats = run_scan.qualify_candidates(
+            cands, speed_fn, iran_fn, gp_fn, target=3,
+            log_fn=lambda *_: None)
+        self.assertEqual(events[0][0], "speed")
+        self.assertTrue(all(e[0] == "speed" or
+                            events.index(e) > 0 for e in events))
+        self.assertEqual(stats["qualified"], 3)
+        self.assertEqual(stats["iran_probed"], 3)
+        self.assertGreaterEqual(stats["speed_tested"], 3)

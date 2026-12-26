@@ -53,7 +53,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-100k-foreign-speed-iran-11"
+SCAN_VERSION = "2026-12-26-exact-pipeline-top100-12"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -62,28 +62,30 @@ SCAN_VERSION = "2026-12-26-100k-foreign-speed-iran-11"
 # from starving the stage-3 clean hunt.
 TCP_CONCURRENCY = 1500
 TCP_TIMEOUT = 1.2
-TCP_DEADLINE_SECONDS = 5 * 60
+TCP_DEADLINE_SECONDS = 4 * 60
 TUNNEL_WORKERS = 80
 STAGE1_TUNNEL_TIMEOUT = 6
 STAGE3_TUNNEL_TIMEOUT = 10
-STAGE1_CAP = 12000      # tunnel-test (nearly) ALL TCP-alive configs
-STAGE1_DEADLINE_SECONDS = 13 * 60
+STAGE1_CAP = 100000     # tunnel-test ALL TCP-alive configs
+STAGE1_DEADLINE_SECONDS = 12 * 60
 FINALIST_CAP = 60       # legacy first-batch size / compatibility
-QUALIFICATION_POOL_CAP = 1500  # plain-first, country-filling batches
-QUALIFICATION_BATCH_SIZE = 60  # speed-test batch size
+QUALIFICATION_POOL_CAP = 100000  # ALL foreign-passed configs
+QUALIFICATION_BATCH_SIZE = 120  # speed-test batch size
 QUALIFICATION_TARGET = 80  # qualified pool for top10+countries
 QUALIFICATION_PLAIN_TARGET = 40  # plain qualified before stopping
-QUALIFICATION_RESERVE_SECONDS = 7 * 60
+QUALIFICATION_RESERVE_SECONDS = 10 * 60
 SOURCE_STAGE1_MIN = 40  # reserved tunnel slots per source, if alive
-SPEED_WORKERS = 20
+SPEED_WORKERS = 40
 SPEED_TIMEOUT = 8
 SPEED_MAX_BYTES = 256 * 1024  # ranking signal, not a gate
 SPEED_RETRY_MAX_BYTES = 256 * 1024
 SPEED_RETRY_TIMEOUT = 6
-SPEED_RETRY_CAP = 60
+SPEED_RETRY_CAP = 300
 SPEED_DEADLINE_SECONDS = 180
 DEADLINE_SECONDS = 22 * 60  # workflow timeout is 25 min
 TOP_N = 10
+IRAN_TOP100 = 100       # Iran ping only on 100 best speed-passed
+IRAN_RESERVE_SECONDS = 5 * 60
 IRAN_TOP_N = 5          # Iran-source section shown first in Telegram
 # Stage-1 tunnel slots reserved for Iran sources (CNT-Cafe,
 # Telegram channels, Alirewa-top100) so big aggregator lists can
@@ -2637,6 +2639,8 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         "cho_checked": 0, "cho_reachable": 0, "cho_unreachable": 0,
         "cho_unknown": 0, "cho_rate_limited": False, "cho_errors": {},
         "exclusion_reasons": {}, "iran_probed": 0,
+        "iran_top100_selected": 0, "iran_top100_tested": 0,
+        "iran_passed": 0, "speed_passed": 0,
     }
     dc_spent = gp_spent = tls_spent = cho_spent = 0
     retries = speed_index = 0
@@ -2715,7 +2719,39 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         return True
 
     refresh_qualified()
-    while not goal_met() and time_left():
+    iran_top100 = []
+    speed_phase_done = False
+
+    def select_iran_top100():
+        """100 best speed-passed: plain TLS first, scarce-country
+        next, then foreign speed. Only these get Iran ping."""
+        qualified_by_country = {}
+        for r in pool:
+            if is_strictly_qualified(r):
+                cc = (r.country or "").upper()
+                qualified_by_country[cc] = qualified_by_country.get(cc, 0) + 1
+        def country_need(r):
+            cc = (r.country or "").upper()
+            if cc not in COUNTRY_CODES:
+                return 1
+            return 0 if qualified_by_country.get(cc, 0) < COUNTRY_TARGET_PER_COUNTRY else 1
+        ordered = sorted(
+            [r for r in pool if r.speed_status == "ok"
+             and r.config.protocol not in UDP_PROTOCOLS],
+            key=lambda r: (pattern_tier(r.config), country_need(r),
+                           -(r.speed_mbps or 0), -candidate_score(r),
+                           r.latency_ms if r.latency_ms >= 0 else 1e9))
+        out, seen = [], set()
+        for r in ordered:
+            key = host_port_key(r)
+            if key in seen:
+                continue
+            seen.add(key); out.append(r)
+            if len(out) >= IRAN_TOP100:
+                break
+        return out
+
+    while time_left():
         dc_budget = 0 if stats["iran_rate_limited"] else max(
             0, iran_max - dc_spent)
         gp_budget = 0 if stats["gp_rate_limited"] else max(
@@ -2724,9 +2760,9 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                            or stats["cho_rate_limited"]) else max(
             0, cho_max - cho_spent)
         batch = _select_probe_batch(
-            pool, dc_tested, gp_tested, dc_budget, gp_budget,
+            iran_top100, dc_tested, gp_tested, dc_budget, gp_budget,
             probe_batch_size, cho_tested=cho_tested,
-            cho_budget=cho_budget)
+            cho_budget=cho_budget) if speed_phase_done else []
         if batch:
             stats["batches"] += 1
             stats["probe_batches"] += 1
@@ -2769,7 +2805,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                 tls_batch = []
                 seen_tls = set()
                 for r in sorted(
-                        pool, key=lambda r: (pattern_tier(r.config),
+                        iran_top100, key=lambda r: (pattern_tier(r.config),
                                              -(r.speed_mbps or 0),
                                              -candidate_score(r))):
                     key = host_port_key(r)
@@ -2812,7 +2848,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                             old[0], old[1], old[2], old[3],
                             res.tls_ok, res.tls_tested)
                     refresh_qualified()
-            if goal_met() or not time_left():
+            if not time_left():
                 break
             dc_budget = 0 if stats["iran_rate_limited"] else max(
                 0, iran_max - dc_spent)
@@ -2846,7 +2882,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
             cho_budget = 0 if (cho_fn is None
                                or stats["cho_rate_limited"]) else max(
                 0, cho_max - cho_spent)
-            if cho_budget and not goal_met() and time_left():
+            if cho_budget and time_left():
                 cho_batch = [
                     r for r in batch
                     if host_port_key(r) not in cho_tested
@@ -2882,11 +2918,20 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                    stats["gp_errors"]))
             continue
 
-        if speed_index >= len(pool):
+        if speed_phase_done:
             break
+        if speed_index >= len(pool):
+            speed_phase_done = True
+            iran_top100 = select_iran_top100()
+            stats["iran_top100_selected"] = len(iran_top100)
+            log_fn("Foreign speed done: speed_ok=%d; Iran ping on top %d"
+                   % (sum(1 for r in pool if r.speed_status == "ok"),
+                      len(iran_top100)))
+            continue
         # No speed-test cap: keep feeding speed-passing candidates
         # to the Iran probe stage until goal/budgets/deadline.
-        if (stats["gp_rate_limited"] and stats["iran_rate_limited"]
+        if speed_phase_done and (stats["gp_rate_limited"]
+                and stats["iran_rate_limited"]
                 and (cho_fn is None or stats["cho_rate_limited"])):
             break
         # Skip configs whose speed is already known from a prior
@@ -2896,7 +2941,10 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                in ("ok", "failed")):
             speed_index += 1
         if speed_index >= len(pool):
-            break
+            speed_phase_done = True
+            iran_top100 = select_iran_top100()
+            stats["iran_top100_selected"] = len(iran_top100)
+            continue
         batch = pool[speed_index:speed_index + batch_size]
         speed_index += len(batch)
         stats["batches"] += 1
@@ -2954,6 +3002,13 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
     stats["exclusion_reasons"] = reasons
     stats["iran_probed"] = (stats["gp_checked"] + stats["iran_checked"]
                             + stats["cho_checked"])
+    stats["speed_passed"] = stats["speed_ok"]
+    _probed_keys = gp_tested | dc_tested | cho_tested
+    stats["iran_top100_tested"] = sum(
+        1 for r in iran_top100 if host_port_key(r) in _probed_keys
+        or has_strong_iran_evidence(r))
+    stats["iran_passed"] = sum(
+        1 for r in iran_top100 if has_strong_iran_evidence(r))
     log_fn(
         "Qualification done: qualified=%d/%d plain=%d/%d "
         "pool=%d pool_plain=%d pool_sources=%d batches=%d "
@@ -3358,16 +3413,34 @@ def select_message_configs(clean, risky=None, use_state=False):
 
 def build_telegram_message(funnel, clean, risky=None, when="",
                            warp=None, use_state=False):
-    """Count-only hourly notification.
-
-    Configs stay in latest_top10.json and are delivered only when
-    the persistent bottom button is pressed. Keep this message free
-    of funnel counts, timestamps, notes, and config details.
-    """
+    """Hourly notification with compact stage counts (میلاد asked
+    to be told each stage count). Configs stay behind the button."""
     usable = list(clean) + list(risky or [])
     sel = select_message_configs(usable, use_state=False)
     top10 = sel["top10"]
-    return "✅ اسکن انجام شد\nتعداد کانفیگ‌ها: %d\n" % len(top10)
+    f = funnel or {}
+    if not f:
+        return "✅ اسکن انجام شد\nتعداد کانفیگ‌ها: %d\n" % len(top10)
+    def n(key, fallback=0):
+        try:
+            return int(f.get(key, fallback) or 0)
+        except Exception:
+            return fallback
+    return (
+        "✅ اسکن انجام شد\n"
+        "همه کانفیگ‌ها: %d\n"
+        "بعد حذف تکراری: %d (حذف‌شده: %d)\n"
+        "تست خارج: %d/%d قبول\n"
+        "تست سرعت خارج: %d/%d قبول\n"
+        "پینگ ایران (۱۰۰ تای برتر): %d/%d قبول\n"
+        "تعداد کانفیگ‌ها: %d\n" % (
+            n("raw_fetched_sources", n("raw_fetched")),
+            n("deduped_count", n("after_dedup")),
+            n("duplicates_removed"),
+            n("foreign_passed"), n("foreign_tested"),
+            n("speed_passed", n("speed_ok")), n("speed_tested"),
+            n("iran_passed"), n("iran_top100_tested"),
+            len(top10)))
 
 def iran_status_label(res):
     """Human/machine label combining home and datacenter probes."""
@@ -3897,7 +3970,7 @@ def main(argv=None):
                 res.speed_status = "failed"
             return
         batch_deadline = min(
-            deadline,
+            deadline - IRAN_RESERVE_SECONDS,
             time.time() + (45 if retry else 75))
         parallel(
             batch,
@@ -3975,6 +4048,13 @@ def main(argv=None):
                              + qualification["iran_checked"]
                              + (qualification.get("cho_checked") or 0))
     funnel["qualification_batches"] = qualification["batches"]
+    funnel["deduped_count"] = len(configs)
+    funnel["foreign_tested"] = funnel["tunnel_tested"]
+    funnel["foreign_passed"] = funnel["tunnel_ok"]
+    funnel["iran_top100_selected"] = qualification.get("iran_top100_selected", 0)
+    funnel["iran_top100_tested"] = qualification.get("iran_top100_tested", 0)
+    funnel["iran_passed"] = qualification.get("iran_passed", 0)
+    funnel["speed_passed"] = qualification.get("speed_passed", qualification["speed_ok"])
     funnel["speed_tested"] = qualification["speed_tested"]
     funnel["speed_ok"] = qualification["speed_ok"]
     funnel["speed_failed"] = qualification["speed_failed"]

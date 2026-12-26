@@ -639,19 +639,23 @@ class IranTop10Tests(unittest.TestCase):
                            "scan_version": run_scan.SCAN_VERSION}, fh)
             self.assertFalse(run_scan.schedule_guard_skip(path, 50, now))
 
-    def test_hourly_message_is_count_only(self):
+    def test_hourly_message_shows_stage_counts(self):
         top10 = [make_plain(f"cfg-{i}", iran="home", speed=10-i)
                  for i in range(3)]
         message = run_scan.build_telegram_message(
-            {"fetched": 100, "after_dedup": 80, "working": 20,
-             "finalists": 10},
+            {"raw_fetched_sources": 1000, "deduped_count": 800,
+             "duplicates_removed": 200, "foreign_tested": 700,
+             "foreign_passed": 100, "speed_tested": 100,
+             "speed_passed": 60, "iran_top100_tested": 60,
+             "iran_passed": 12},
             top10, when="2026-12-25 22:00")
-        self.assertEqual(
-            message, "✅ اسکن انجام شد\nتعداد کانفیگ‌ها: 3\n")
-        self.assertNotIn("قیف", message)
-        self.assertNotIn("2026", message)
+        self.assertIn("همه کانفیگ‌ها: 1000", message)
+        self.assertIn("بعد حذف تکراری: 800 (حذف‌شده: 200)", message)
+        self.assertIn("تست خارج: 100/700 قبول", message)
+        self.assertIn("تست سرعت خارج: 60/100 قبول", message)
+        self.assertIn("پینگ ایران (۱۰۰ تای برتر): 12/60 قبول", message)
+        self.assertIn("تعداد کانفیگ‌ها: 3", message)
         self.assertNotIn("vless://", message)
-        self.assertNotIn("Muse", message)
         empty = run_scan.build_telegram_message({}, [])
         self.assertEqual(
             empty, "✅ اسکن انجام شد\nتعداد کانفیگ‌ها: 0\n")
@@ -1082,3 +1086,41 @@ class PipelineOrderTests(unittest.TestCase):
         self.assertEqual(stats["qualified"], 3)
         self.assertEqual(stats["iran_probed"], 3)
         self.assertGreaterEqual(stats["speed_tested"], 3)
+
+
+class ExactPipelineTests(unittest.TestCase):
+    def test_speed_all_then_iran_only_top100(self):
+        cands = []
+        for i in range(150):
+            r = make_plain(f"exact-{i}", speed=-1, latency=50 + i,
+                           host=f"h{i}.example.com")
+            r.speed_status = "unknown"
+            r.exit_ip = f"198.51.{i // 250}.{i % 250 + 1}"
+            cands.append(r)
+        speed_seen, iran_seen = [], []
+        def speed_fn(batch, retry=False):
+            if not retry:
+                speed_seen.extend(r.config.name for r in batch)
+            for r in batch:
+                r.speed_status = "ok"; r.speed_mbps = 10
+        def gp_fn(batch):
+            iran_seen.extend(r.config.name for r in batch)
+            for r in batch:
+                r.gp_ok, r.gp_tested = 3, 3
+            return {"checked": len(batch), "reachable": len(batch),
+                    "unreachable": 0, "unknown": 0,
+                    "rate_limited": False}
+        def iran_fn(batch):
+            raise AssertionError("gp evidence enough")
+        _t, stats = run_scan.qualify_candidates(
+            cands, speed_fn, iran_fn, gp_fn, target=10,
+            batch_size=60, probe_batch_size=15,
+            iran_max=100, globalping_max=100,
+            log_fn=lambda *_: None)
+        self.assertEqual(len(speed_seen), 150)
+        self.assertEqual(stats["speed_tested"], 150)
+        self.assertEqual(stats["speed_passed"], 150)
+        self.assertEqual(stats["iran_top100_selected"], 100)
+        self.assertLessEqual(len(set(iran_seen)), 100)
+        self.assertEqual(stats["iran_top100_tested"], 100)
+        self.assertEqual(stats["iran_passed"], 100)

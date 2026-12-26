@@ -676,7 +676,10 @@ export function sanitizeConfigForSub(raw) {
     try{const dec=b64DecodeText(decodeURIComponent(u.username));const m=dec.split(":")[0].toLowerCase();if(!["aes-128-gcm","aes-256-gcm","chacha20-ietf-poly1305","xchacha20-ietf-poly1305","2022-blake3-aes-128-gcm","2022-blake3-aes-256-gcm","2022-blake3-chacha20-poly1305"].includes(m))return "";u.username=b64urlEncodeText(dec);}catch{return "";}
   }
   // Drop params v2rayNG builds choke on / newer-core-only params.
-  for(const k of ["packetEncoding","packet_encoding","xhttp","extra","mode","pqv","spx","ech","pcs","vcn","h2","quic","kcp"])u.searchParams.delete(k);
+  const keep=new Set(["type","security","sni","host","path","serviceName","flow","fp","alpn","pbk","sid","encryption","allowInsecure","insecure","headerType","seed","mode","obfs","obfs-password","ports","upmbps","downmbps"]);
+  for(const k of [...u.searchParams.keys()])if(!keep.has(k))u.searchParams.delete(k);
+  const enc=u.searchParams.get("encryption");
+  if(enc&&enc!=="none")return "";
   const type=(u.searchParams.get("type")||"").toLowerCase();
   if(type==="raw")u.searchParams.set("type","tcp");
   else if(type&&!["tcp","ws","grpc","httpupgrade","xhttp","http","h2","quic","kcp"].includes(type))return "";

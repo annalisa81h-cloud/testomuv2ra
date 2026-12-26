@@ -159,7 +159,7 @@ assert.ok(calls.some((c) => c.url.includes("setChatMenuButton")));
   const cmds = JSON.parse(cmdCall.options.body).commands
     .map((c) => c.command);
   assert.deepEqual(cmds, ["test", "mine", "top50", "configs",
-    "countries", "types", "proxy", "status", "start"]);
+    "countries", "types", "proxy", "status", "help", "start"]);
   const menuCall = calls.find((c) => c.url.includes("setChatMenuButton"));
   assert.equal(JSON.parse(menuCall.options.body).menu_button.type,
     "commands");
@@ -994,3 +994,18 @@ console.log("session-token/catalog-fallback tests passed");
   assert.match(page, /personal_sub_url/);
 }
 console.log("full user-flow tests passed");
+
+// Country pagination beyond 60 + help + empty sub clarity.
+{
+  const countries = {};
+  for (let i = 0; i < 106; i += 1) {
+    const code = String.fromCharCode(65 + Math.floor(i / 26)) + String.fromCharCode(65 + (i % 26));
+    countries[code] = { code, name_fa: code, flag: "", count: 106 - i, alive_count: 1, items: [] };
+  }
+  const kb1 = countryKeyboard({ countries }, 0);
+  assert.ok(JSON.stringify(kb1).includes("countrylist:40"));
+  const kb3 = countryKeyboard({ countries }, 80);
+  assert.ok(JSON.stringify(kb3).includes("countrylist:40"));
+  assert.equal(kb3.inline_keyboard.flat().filter((b) => b.callback_data.startsWith("country:")).length, 26);
+}
+console.log("country pagination tests passed");

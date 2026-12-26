@@ -972,10 +972,6 @@ class SpeedPoolTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(
                 os.path.join(td, "latest_speed_pool.json")))
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RollingPoolTests(unittest.TestCase):
     def test_pool_merge_expiry_and_evidence_stamp(self):
         now = 1_800_000_000.0
@@ -1321,3 +1317,290 @@ class AllCatalogTests(unittest.TestCase):
         self.assertEqual(payload["countries"]["FI"]["flags"], "2")
         self.assertEqual(payload["countries"]["US"]["flags"], "0")
         self.assertEqual(payload["type_counts"].get("ws"), 1)
+
+
+class AuditRegressionTests(unittest.TestCase):
+    """2026-12-26 deep-QA regressions (synthetic data only)."""
+
+    def _vmess(self, **over):
+        data = {"v": "2", "ps": "x", "add": "cdn.example.com",
+                "port": "443",
+                "id": "00000000-0000-0000-0000-000000000000",
+                "aid": "0", "scy": "auto", "net": "tcp",
+                "type": "none", "host": "", "path": "",
+                "tls": "tls", "sni": "cdn.example.com"}
+        data.update(over)
+        return core.parse_config(
+            "vmess://" + base64.b64encode(
+                json.dumps(data).encode()).decode())
+
+    def test_real_vmess_transport_and_plain(self):
+        plain = self._vmess()
+        self.assertEqual(run_scan.config_transport(plain), "tcp")
+        self.assertTrue(run_scan.is_plain_tcp_tls(plain))
+        self.assertEqual(run_scan.config_type_key(plain), "plain")
+        ws = self._vmess(net="ws")
+        self.assertEqual(run_scan.config_transport(ws), "ws")
+        self.assertEqual(run_scan.config_type_key(ws), "ws")
+        self.assertEqual(run_scan.pattern_tier(ws), 3)
+        camouflaged = self._vmess(type="http")
+        self.assertEqual(run_scan.config_transport(camouflaged), "http")
+        self.assertFalse(run_scan.is_plain_tcp_tls(camouflaged))
+        # VMess host is the SNI fallback: borrowed host on a bare
+        # IP is not IP/no-SNI plain; matching host is plain.
+        borrowed = self._vmess(add="203.0.113.9",
+                               host="borrowed.example.com", sni="")
+        self.assertFalse(run_scan.is_plain_tcp_tls(borrowed))
+        host_sni = self._vmess(sni="", host="cdn.example.com")
+        self.assertTrue(run_scan.is_plain_tcp_tls(host_sni))
+
+    def test_raw_header_type_and_trojan_peer_plain(self):
+        raw = core.parse_config(
+            "vless://00000000-0000-0000-0000-000000000000@"
+            "cdn.example.com:443?security=tls&type=raw"
+            "&sni=cdn.example.com#x")
+        self.assertTrue(run_scan.is_plain_tcp_tls(raw))
+        self.assertEqual(run_scan.config_type_key(raw), "plain")
+        header = core.parse_config(
+            "vless://00000000-0000-0000-0000-000000000000@"
+            "cdn.example.com:443?security=tls&type=tcp"
+            "&headerType=http&sni=cdn.example.com#x")
+        self.assertFalse(run_scan.is_plain_tcp_tls(header))
+        trojan = core.parse_config(
+            "trojan://pw@cdn.example.com:443?security=tls&type=tcp"
+            "&peer=cdn.example.com#x")
+        self.assertTrue(run_scan.is_plain_tcp_tls(trojan))
+
+    def test_dedupe_keeps_plain_copy_of_endpoint(self):
+        plain = core.parse_config(
+            "vless://00000000-0000-0000-0000-000000000000@"
+            "cdn.example.com:443?security=tls&type=tcp"
+            "&sni=cdn.example.com#plain")
+        ws = core.parse_config(
+            "vless://00000000-0000-0000-0000-000000000000@"
+            "cdn.example.com:443?security=reality&type=ws"
+            "&sni=other.example.com&host=other.example.com"
+            "&path=%2F&pbk=abc&flow=xtls-rprx-vision&fp=chrome#ws")
+        for ordered in ([plain, ws], [ws, plain]):
+            out = core.dedup_configs(list(ordered))
+            self.assertEqual(len(out), 1)
+            self.assertTrue(run_scan.is_plain_tcp_tls(out[0]))
+
+    def test_dedupe_uuid_case_and_trailing_dot(self):
+        a = core.parse_config(
+            "vless://AAAAAAAA-0000-0000-0000-000000000000@"
+            "CDN.example.com.:443?security=tls&type=tcp"
+            "&sni=CDN.example.com#x")
+        b = core.parse_config(
+            "vless://aaaaaaaa-0000-0000-0000-000000000000@"
+            "cdn.example.com:443?security=tls&type=tcp"
+            "&sni=cdn.example.com#y")
+        self.assertEqual(len(core.dedup_configs([a, b])), 1)
+        self.assertIsNone(core.parse_config(
+            "vless://aaaaaaaa-0000-0000-0000-000000000000@"
+            "cdn.example.com:99999?security=tls&type=tcp#x"))
+        self.assertIsNone(core.parse_config(
+            "vless://aaaaaaaa-0000-0000-0000-000000000000@"
+            "[::1:443?security=tls&type=tcp#x"))
+
+    def test_exit_ip_dedupe_plain_first(self):
+        plain = make_plain("exit-plain", speed=5)
+        reality = make_result("exit-reality", speed=50)
+        plain.exit_ip = reality.exit_ip = "192.0.2.9"
+        plain.latency_ms, reality.latency_ms = 500, 50
+        kept = core.dedup_by_exit_ip([plain, reality],
+                                     prefer_first=True)
+        self.assertEqual([r.config.name for r in kept], ["exit-plain"])
+        kept = core.dedup_by_exit_ip([plain, reality])
+        self.assertEqual([r.config.name for r in kept],
+                         ["exit-reality"])
+
+    def test_rir_nested_invalid_and_reserved(self):
+        import ipaddress
+        ranges = [(0, 10_000_000, "DE", 4)] + [
+            (i * 1000, i * 1000 + 10, "US", 4) for i in range(1, 200)]
+        idx = run_scan.IpCountryIndex(ranges)
+        self.assertEqual(
+            idx.lookup(str(ipaddress.ip_address(199500))), "DE")
+        text = ("x|DE|ipv4|203.0.113.0|256|20200101|reserved\n"
+                "x|DE|ipv6|2001:db8::|-5|20200101|assigned\n"
+                "x|DE|ipv6|2001:db8::|129|20200101|assigned\n"
+                "x|FR|ipv4|198.51.100.0|0|20200101|assigned\n"
+                "x|GB|ipv4|192.0.2.0|256|20200101|assigned\n")
+        parsed = run_scan.parse_rir_delegated(text)
+        self.assertEqual([r[2] for r in parsed], ["GB"])
+
+    def test_catalog_country_normalization_and_plain_first(self):
+        alive = make_result("uk-alive", country="UK",
+                            host="203.0.113.9")
+        bad = make_result("bad-cc", country="123",
+                          host="198.51.100.9")
+        payload = run_scan.build_all_catalog_payload(
+            [alive.config, bad.config],
+            {id(alive.config): alive, id(bad.config): bad},
+            {id(alive.config): "DE", id(bad.config): "FR"})
+        self.assertEqual(payload["counts"], {"GB": 1, "FR": 1})
+        plain = make_plain("cc-plain", speed=5, country="DE")
+        reality = make_result("cc-reality", speed=100, country="DE",
+                              host="198.51.100.20")
+        by_country = run_scan.select_by_country([reality, plain])
+        self.assertEqual(by_country["DE"][0].config.name, "cc-plain")
+
+    def test_catalog_gate_total_alive_geo(self):
+        prev = {"catalog_total": 1000, "catalog_alive_total": 200,
+                "country_counts": {"DE": 900, "??": 100}}
+        self.assertIsNotNone(run_scan.catalog_gate_reason(
+            prev, {"total": 0, "alive_total": 0, "counts": {}}))
+        self.assertIsNotNone(run_scan.catalog_gate_reason(
+            prev, {"total": 1000, "alive_total": 10,
+                   "counts": {"DE": 900, "??": 100}}))
+        self.assertIsNotNone(run_scan.catalog_gate_reason(
+            prev, {"total": 1000, "alive_total": 200,
+                   "counts": {"??": 1000}}))
+        self.assertIsNone(run_scan.catalog_gate_reason(
+            prev, {"total": 900, "alive_total": 150,
+                   "counts": {"DE": 800, "??": 100}}))
+        self.assertIsNone(run_scan.catalog_gate_reason({}, {}))
+
+    def test_guard_naive_now_and_state_round_trip(self):
+        import datetime as dt
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "latest_top10.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {"generated_at": "2026-12-26T11:30:00+00:00",
+                     "scan_version": run_scan.SCAN_VERSION}, fh)
+            self.assertTrue(run_scan.schedule_guard_skip(
+                path, 50, dt.datetime(2026, 12, 26, 12, 0)))
+            state_path = os.path.join(tmp, "state.json")
+            with open(state_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {"configs": {"h": {"last_seen": "junk",
+                                       "sent_count": "junk"}},
+                     "geo_cache": {"a.example.com": "DE"},
+                     "shown_history": [{"hash": "x", "ts": "junk"}],
+                     "pool": [{"raw": "vless://x", 
+                               "last_qualified": "junk"}]}, fh)
+            state = run_scan.load_state(state_path)
+            self.assertEqual(state["geo_cache"],
+                             {"a.example.com": "DE"})
+            self.assertEqual(len(state["shown_history"]), 1)
+            # Corrupt numerics prune/mark instead of crashing.
+            self.assertEqual(
+                run_scan.prune_state(state, 1_800_000_000), 1)
+            self.assertEqual(run_scan.prune_pool(
+                state, now_ts=1_800_000_000), [])
+            res = make_plain("corrupt-state")
+            self.assertEqual(run_scan.annotate_previous(
+                [res], state, now_ts=1_800_000_000), 0)
+
+    def test_embedded_fallback_from_items(self):
+        top = [make_plain("embed-de", iran="home", speed=10,
+                          country="DE")]
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = run_scan.write_latest_top10(
+                top, [tmp], generated_at="2026-12-26T00:00:00+00:00",
+                qualified_pool=top)
+            with open(os.path.join(tmp, "latest_top10.txt"),
+                      encoding="utf-8") as fh:
+                txt = fh.read()
+        self.assertEqual(payload["catalog_total"], 1)
+        self.assertEqual(payload["catalog_alive_total"], 1)
+        self.assertEqual(payload["embedded_total"], 1)
+        self.assertIn("vless://", payload["countries"]["DE"]["links"])
+        self.assertEqual(payload["countries"]["DE"]["flags"], "2")
+        self.assertEqual(payload["countries"]["DE"]["types"], "0")
+        self.assertIn("#CATALOG-GZIP-BEGIN count=1", txt)
+
+    def test_parallel_deadline_and_error_paths(self):
+        import time as _time
+        started = _time.time()
+        out = run_scan.parallel(
+            [1], lambda _x: _time.sleep(0.6), workers=1,
+            deadline=_time.time() + 0.15)
+        self.assertEqual(out, [])
+        self.assertLess(_time.time() - started, 0.45)
+        with self.assertRaises(ValueError):
+            run_scan.split_message("hello", limit=0)
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b"[]"
+
+        with self.assertRaises(RuntimeError):
+            run_scan.send_telegram(
+                "hello", "TOKEN", "123",
+                opener=lambda req, timeout=30: Resp())
+        # check-host.one must not even create past its deadline.
+        def forbidden(req, timeout=None):
+            raise AssertionError("request past deadline")
+        outcome = run_scan.checkhost_one_tcp(
+            "cdn.example.com", 443, opener=forbidden,
+            deadline=_time.time() - 1)
+        self.assertEqual(outcome["error"], "deadline")
+
+    def test_download_total_timeout_slow_drip(self):
+        import time as _time
+
+        class DripSocket:
+            def __init__(self):
+                self.calls = 0
+
+            def settimeout(self, _timeout):
+                pass
+
+            def sendall(self, _data):
+                pass
+
+            def recv(self, _size):
+                self.calls += 1
+                if self.calls == 1:
+                    return (b"HTTP/1.1 200 OK\r\n"
+                            b"Content-Length: 4096\r\n\r\n" + b"x" * 10)
+                _time.sleep(0.3)
+                return b"x" * 10
+
+            def close(self):
+                pass
+
+        with self.assertRaises(TimeoutError):
+            core.http_download_via_socks(
+                1080, "speed.example", "/__down?bytes=4096",
+                use_tls=False, timeout=0.15, max_bytes=4096,
+                _connect=lambda *_a, **_k: DripSocket())
+
+    def test_export_country_cannot_escape_output_dir(self):
+        res = make_plain("evil-cc", speed=5, country="../../evil")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            core.export_results([res], out)
+            self.assertTrue(os.path.isfile(
+                os.path.join(out, "By_Country", "UNKNOWN.txt")))
+            self.assertFalse(os.path.exists(
+                os.path.join(tmp, "evil.txt")))
+
+    def test_message_counts_include_pool_in_total(self):
+        msg = run_scan.build_telegram_message(
+            {"raw_fetched": 1200, "raw_fetched_sources": 1000,
+             "deduped_count": 800, "duplicates_removed": 400}, [])
+        self.assertIn("همه کانفیگ‌ها: 1200", msg)
+
+    def test_catalog_alive_plain_fastest_first(self):
+        slow = make_plain("cat-slow", speed=1, country="DE")
+        fast = make_plain("cat-fast", speed=50, country="DE")
+        payload = run_scan.build_all_catalog_payload(
+            [slow.config, fast.config],
+            {id(slow.config): slow, id(fast.config): fast},
+            {id(slow.config): "DE", id(fast.config): "DE"})
+        links = payload["countries"]["DE"]["links"].splitlines()
+        self.assertIn("cat-fast.example.com", links[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

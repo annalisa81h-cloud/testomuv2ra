@@ -47,6 +47,7 @@ import csv
 import datetime
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import queue
@@ -236,6 +237,30 @@ def all_preset_links():
 # ---------------------------------------------------------------------------
 
 
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def norm_host(host):
+    """Canonical host for dedup keys: lower-case, no trailing dot,
+    compressed IP literal (so EXAMPLE.com. == example.com and
+    0:0::1 == ::1)."""
+    value = str(host or "").strip().lower().strip("[]").rstrip(".")
+    try:
+        return ipaddress.ip_address(value).compressed
+    except ValueError:
+        return value
+
+
+def norm_credential(protocol, credential):
+    """UUID credentials are case-insensitive; passwords are not."""
+    value = str(credential or "")
+    if protocol in ("vless", "vmess") and _UUID_RE.match(value.strip()):
+        return value.strip().lower()
+    return value
+
+
 @dataclass
 class Config:
     """One parsed config link. `raw` is the untouched original link."""
@@ -250,7 +275,8 @@ class Config:
     vmess: dict = field(default_factory=dict)  # decoded vmess JSON, if any
 
     def dedup_key(self):
-        return (self.protocol, self.host.lower(), self.port, self.credential)
+        return (self.protocol, norm_host(self.host), self.port,
+                norm_credential(self.protocol, self.credential))
 
 
 @dataclass
@@ -315,6 +341,8 @@ def _split_host_port(netloc):
     hostport = netloc.rsplit("@", 1)[-1]
     if hostport.startswith("["):  # IPv6 literal
         end = hostport.find("]")
+        if end < 0:
+            return "", 443
         host = hostport[1:end]
         rest = hostport[end + 1:]
         port = int(rest[1:]) if rest.startswith(":") and rest[1:].isdigit() else 443
@@ -335,12 +363,22 @@ def parse_config(link):
         return None
     try:
         if scheme == "vmess":
-            return _parse_vmess(link)
-        if scheme == "ss":
-            return _parse_shadowsocks(link)
-        return _parse_url_style(link, scheme)
+            cfg = _parse_vmess(link)
+        elif scheme == "ss":
+            cfg = _parse_shadowsocks(link)
+        else:
+            cfg = _parse_url_style(link, scheme)
     except Exception:
         return None
+    # Reject impossible endpoints instead of cataloguing/testing
+    # them (port 0 / 99999, whitespace hosts from broken links).
+    if cfg is None or not str(cfg.host).strip() \
+            or any(ch.isspace() for ch in str(cfg.host)) \
+            or not isinstance(cfg.port, int) \
+            or isinstance(cfg.port, bool) \
+            or not 1 <= cfg.port <= 65535:
+        return None
+    return cfg
 
 
 def _parse_url_style(link, scheme):
@@ -505,6 +543,8 @@ def _norm_param_value(key, value):
     value = urllib.parse.unquote(str(value)).strip()
     if key.lower() in _ENUM_PARAM_KEYS:
         value = value.lower()
+    if key.lower() in ("sni", "host", "peer"):
+        value = norm_host(value)
     return value
 
 
@@ -526,34 +566,69 @@ def normalized_config_key(cfg):
             value = str(value).strip()
             if key in ("port", "aid") and value.isdigit():
                 value = str(int(value))
-            if key == "add":
-                value = value.lower()
+            if key in ("add", "sni", "host"):
+                value = norm_host(value)
+            if key == "id":
+                value = norm_credential("vmess", value)
             if key in _ENUM_PARAM_KEYS:
                 value = value.lower()
             items.append((key, value))
-        return ("vmess", cfg.host.lower(), cfg.port, cfg.credential,
+        return ("vmess", norm_host(cfg.host), cfg.port,
+                norm_credential(cfg.protocol, cfg.credential),
                 tuple(sorted(items)))
     params = tuple(sorted(
         (str(k).lower(), _norm_param_value(k, v))
         for k, v in (cfg.params or {}).items()))
-    return (cfg.protocol, cfg.host.lower(), cfg.port, cfg.credential,
-            params)
+    return (cfg.protocol, norm_host(cfg.host), cfg.port,
+            norm_credential(cfg.protocol, cfg.credential), params)
 
 
 def _config_quality_score(cfg):
-    """Prefer the best-formed copy when duplicates collide."""
-    params = cfg.params or {}
-    vmess = cfg.vmess or {}
+    """Prefer the best-formed copy when duplicates collide.
+
+    Plain TCP+TLS shapes (domain with matching SNI, or bare IP
+    with no SNI) get a large bonus: endpoint dedup otherwise kept
+    a many-parameter WS/Reality copy over the plain copy of the
+    same server+credential, defeating plain-first ordering and
+    losing the curated source label prepare_prioritized sorted by.
+    """
+    params = {str(k).lower(): v for k, v in (cfg.params or {}).items()}
+    vmess = {str(k).lower(): v for k, v in (cfg.vmess or {}).items()}
     score = len(params) + len(vmess)
     security = str(params.get("security") or vmess.get("tls") or "").lower()
     if security in ("reality", "tls"):
         score += 4
-    for key in ("sni", "host", "path", "pbk", "flow", "serviceName",
-                "servicename"):
+    for key in ("sni", "host", "path", "pbk", "flow", "servicename"):
         if params.get(key) or vmess.get(key):
             score += 1
     if cfg.name:
         score += 1
+    if cfg.protocol == "vmess":
+        transport = str(vmess.get("net") or "tcp").lower()
+        header = str(vmess.get("type") or "").lower()
+        sni = str(vmess.get("sni") or vmess.get("host") or "")
+    else:
+        transport = str(params.get("type") or "tcp").lower()
+        header = str(params.get("headertype") or "").lower()
+        sni = str(params.get("sni") or params.get("peer") or "")
+    if transport == "raw":
+        transport = "tcp"
+    host = norm_host(cfg.host)
+    sni = norm_host(sni)
+    tls_ok = (security == "tls"
+              or (cfg.protocol == "trojan" and security in ("", "tls")))
+    if tls_ok and transport == "tcp" and header != "http" \
+            and cfg.protocol in ("vless", "vmess", "trojan"):
+        try:
+            ipaddress.ip_address(host)
+            is_ip = True
+        except ValueError:
+            is_ip = False
+        if (not is_ip and sni and (sni == host
+                                   or sni.endswith("." + host)
+                                   or host.endswith("." + sni))) \
+                or (is_ip and not sni):
+            score += 30
     return score
 
 
@@ -597,7 +672,7 @@ def dedup_configs_with_stats(configs, max_per_host_port=3):
     if max_per_host_port and int(max_per_host_port) > 0:
         per_host = Counter()
         for cfg, _key in kept:
-            host_key = (cfg.host.lower(), cfg.port)
+            host_key = (norm_host(cfg.host), cfg.port)
             if per_host[host_key] >= int(max_per_host_port):
                 stats["per_host_removed"] += 1
                 continue
@@ -730,21 +805,24 @@ def collect_links(lines, log=lambda msg: None, max_workers=16):
             results[idx] = decode_subscription(line)
 
     def fetch_one(line):
+        # Log host only: subscription URLs often carry a token in
+        # path/query, and scan logs are not a safe place for it.
+        _host = urllib.parse.urlsplit(line).netloc or "?"
         if _github_repo_parts(line) and "/blob/" not in line \
                 and "raw.githubusercontent.com" not in line:
-            log("Fetching GitHub repo: %s" % line)
+            log("Fetching GitHub repo: %s" % _host)
             return fetch_github_repo_links(line, log=log)
         fetch_url = line
         if "github.com" in line and "/blob/" in line:
             fetch_url = line.replace("github.com", "raw.githubusercontent.com", 1) \
                             .replace("/blob/", "/", 1)
-        log("Fetching subscription: %s" % line)
+        log("Fetching subscription: %s" % _host)
         try:
             found = decode_subscription(fetch_text(fetch_url))
             log("  -> %d config(s)" % len(found))
             return found
         except Exception as exc:
-            log("  fetch failed: %s" % exc)
+            log("  fetch failed: %s" % type(exc).__name__)
             return []
 
     if jobs:
@@ -1480,10 +1558,20 @@ def http_download_via_socks(socks_port, host, path="/", use_tls=True,
                    "Connection: close\r\n\r\n"
                    % (path, host, "IranConfigScanner/1.0"))
         started = clock()
+        # Total download deadline, not a per-recv timeout: a
+        # slow-drip server otherwise holds a speed worker (and
+        # process exit) far past the scan deadline.
+        _deadline = time.monotonic() + max(0.1, float(timeout))
+        def _recv(size):
+            remaining = _deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("download deadline exceeded")
+            sock.settimeout(remaining)
+            return sock.recv(size)
         sock.sendall(request.encode())
         buffer = b""
         while b"\r\n\r\n" not in buffer:
-            chunk = sock.recv(65536)
+            chunk = _recv(65536)
             if not chunk:
                 raise ConnectionError("connection closed before headers")
             buffer += chunk
@@ -1513,7 +1601,7 @@ def http_download_via_socks(socks_port, host, path="/", use_tls=True,
             # potentially huge response.
             while received < target:
                 while b"\r\n" not in pending:
-                    chunk = sock.recv(65536)
+                    chunk = _recv(65536)
                     if not chunk:
                         pending = b""
                         break
@@ -1528,7 +1616,7 @@ def http_download_via_socks(socks_port, host, path="/", use_tls=True,
                 if size == 0:
                     break
                 while len(pending) < size + 2 and received + len(pending) < target:
-                    chunk = sock.recv(65536)
+                    chunk = _recv(65536)
                     if not chunk:
                         break
                     pending += chunk
@@ -1540,7 +1628,7 @@ def http_download_via_socks(socks_port, host, path="/", use_tls=True,
         else:
             received = min(len(pending), target)
             while received < target:
-                chunk = sock.recv(min(65536, target - received))
+                chunk = _recv(min(65536, target - received))
                 if not chunk:
                     break
                 received += len(chunk)
@@ -2987,15 +3075,27 @@ def _atomic_write(path, text):
     os.replace(tmp, path)
 
 
-def dedup_by_exit_ip(results):
-    """Keep the lowest-latency result per exit IP (tunnel-verified only)."""
+def dedup_by_exit_ip(results, prefer_first=False):
+    """One result per exit IP (tunnel-verified only).
+
+    Default keeps the lowest-latency copy. With prefer_first the
+    first copy in input order wins, for callers that already
+    sorted plain-first: lowest-latency alone silently replaced a
+    plain config with a faster Reality/WS copy on the same exit.
+    """
     best = {}
     for res in results:
         if not res.tunnel_ok or not res.exit_ip:
             continue
         current = best.get(res.exit_ip)
-        if current is None or res.latency_ms < current.latency_ms:
+        if current is None:
             best[res.exit_ip] = res
+        elif not prefer_first:
+            lat = res.latency_ms if res.latency_ms >= 0 else float("inf")
+            cur = current.latency_ms if current.latency_ms >= 0 \
+                else float("inf")
+            if lat < cur:
+                best[res.exit_ip] = res
     return list(best.values())
 
 
@@ -3167,7 +3267,15 @@ def export_results(results, output_dir, funnel=None):
 
     by_country = {}
     for res in verified:
-        by_country.setdefault(res.country or "UNKNOWN", []).append(res)
+        # Country comes from a geo lookup over plain HTTP through
+        # the tested tunnel; never let it become a path component
+        # unsanitised ("../../x" would write outside output_dir).
+        cc = str(res.country or "").strip().upper()
+        if cc == "UK":
+            cc = "GB"
+        if len(cc) != 2 or not cc.isalpha():
+            cc = "UNKNOWN"
+        by_country.setdefault(cc, []).append(res)
     for country, items in by_country.items():
         _atomic_write(os.path.join(output_dir, "By_Country",
                                    "%s.txt" % country),

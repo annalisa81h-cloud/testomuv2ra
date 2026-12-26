@@ -556,7 +556,7 @@ def fetch_prioritized_links(collect_fn=None, log_fn=None,
                    for i, e in enumerate(sources)}
         timeout = None
         if deadline is not None:
-            timeout = max(1, deadline - time.time())
+            timeout = max(0.0, deadline - time.time())
         try:
             for fut in as_completed(futures, timeout=timeout):
                 try:
@@ -663,9 +663,10 @@ def freshness_score(cfg):
 def _cfg_param(cfg, *keys):
     params = cfg.params or {}
     vmess = cfg.vmess or {}
+    lowered_params = {str(k).lower(): v for k, v in params.items()}
     lowered = {str(k).lower(): v for k, v in vmess.items()}
     for key in keys:
-        value = params.get(key)
+        value = lowered_params.get(key)
         if value in (None, ""):
             value = lowered.get(key)
         if value not in (None, ""):
@@ -674,10 +675,40 @@ def _cfg_param(cfg, *keys):
 
 
 def config_transport(cfg):
-    transport = _cfg_param(cfg, "type", "network", "net").lower()
+    # VMess JSON: "net" is the transport and "type" is only the
+    # header camouflage type (none/http). Reading "type" first
+    # classified every real VMess link as transport "none", so
+    # VMess TCP+TLS was never plain and VMess WS escaped WS caps.
+    if cfg.protocol == "vmess":
+        transport = _cfg_param(cfg, "net", "network").lower()
+        if not transport:
+            header = _cfg_param(cfg, "type").lower()
+            transport = header if header not in ("none", "http") else "tcp"
+    else:
+        transport = _cfg_param(cfg, "type", "network", "net").lower()
     aliases = {"websocket": "ws", "splithttp": "xhttp",
-               "http-upgrade": "httpupgrade"}
-    return aliases.get(transport, transport or "tcp")
+               "http-upgrade": "httpupgrade", "raw": "tcp"}
+    transport = aliases.get(transport, transport or "tcp")
+    # TCP with an HTTP header camouflage (headerType=http, or
+    # VMess net=tcp + type=http) is not plain TCP on the wire.
+    if transport == "tcp":
+        header = _cfg_param(cfg, "headertype").lower()
+        if cfg.protocol == "vmess":
+            header = header or _cfg_param(cfg, "type").lower()
+        if header == "http":
+            return "http"
+    return transport
+
+
+def _effective_sni(cfg):
+    """SNI the core actually presents (mirrors build_outbound):
+    explicit sni, else Trojan peer, else VMess host fallback."""
+    sni = _cfg_param(cfg, "sni")
+    if not sni and cfg.protocol == "trojan":
+        sni = _cfg_param(cfg, "peer")
+    if not sni and cfg.protocol == "vmess":
+        sni = _cfg_param(cfg, "host")
+    return sni
 
 
 def config_security(cfg):
@@ -745,7 +776,7 @@ def is_cloudflare_fronted(cfg):
     if transport not in ("ws", "httpupgrade", "xhttp"):
         return False
     host = _domain_of(cfg.host)
-    presented = [_domain_of(_cfg_param(cfg, "sni")),
+    presented = [_domain_of(_effective_sni(cfg)),
                  _domain_of(_cfg_param(cfg, "host"))]
     presented = [d for d in presented if d]
     if _is_cloudflare_host(host):
@@ -762,7 +793,7 @@ def config_alpn(cfg):
 
 def _sni_matches_host(cfg):
     host = _domain_of(cfg.host)
-    sni = _domain_of(_cfg_param(cfg, "sni"))
+    sni = _domain_of(_effective_sni(cfg))
     return bool(host and sni and not _is_ip(host)
                 and not _is_ip(sni)
                 and (sni == host or sni.endswith("." + host)
@@ -791,7 +822,7 @@ def is_ip_no_sni_tcp_tls(cfg):
     return bool(_plain_tls_security_ok(cfg)
                 and config_transport(cfg) == "tcp"
                 and _is_ip(_domain_of(cfg.host))
-                and not _domain_of(_cfg_param(cfg, "sni")))
+                and not _domain_of(_effective_sni(cfg)))
 
 
 def is_plain_tcp_tls(cfg):
@@ -864,7 +895,7 @@ def iran_reachability_score(cfg):
     transport = config_transport(cfg)
     security = config_security(cfg)
     host = _domain_of(cfg.host)
-    sni = _domain_of(_cfg_param(cfg, "sni"))
+    sni = _domain_of(_effective_sni(cfg))
     if is_domain_tcp_tls(cfg):
         score = 160
     elif is_ip_no_sni_tcp_tls(cfg):
@@ -1140,7 +1171,7 @@ def select_finalists(candidates, cap=FINALIST_CAP):
     ordered = []
     seen_host_port = set()
     for res in order_finalists(candidates):
-        key = (res.config.host.lower(), res.config.port)
+        key = (core.norm_host(res.config.host), res.config.port)
         if key in seen_host_port:
             continue
         seen_host_port.add(key)
@@ -1466,7 +1497,7 @@ def select_iran_check_candidates(clean, risky=None, limit=IRAN_CHECK_MAX):
     for res in usable:
         if res.config.protocol in UDP_PROTOCOLS:
             continue
-        key = (res.config.host.lower(), res.config.port)
+        key = (core.norm_host(res.config.host), res.config.port)
         if key in seen:
             continue
         seen.add(key)
@@ -1554,17 +1585,17 @@ def annotate_iran_reachability(clean, risky=None, opener=None,
                 continue
             except Exception:
                 continue
-            outcomes[(res.config.host.lower(), res.config.port)] = outcome
+            outcomes[(core.norm_host(res.config.host), res.config.port)] = outcome
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     for res in usable:
-        outcome = outcomes.get((res.config.host.lower(),
+        outcome = outcomes.get((core.norm_host(res.config.host),
                                 res.config.port))
         if outcome:
             res.iran_ok = outcome["ok"]
             res.iran_tested = outcome["tested"]
     for res in candidates:
-        outcome = outcomes.get((res.config.host.lower(),
+        outcome = outcomes.get((core.norm_host(res.config.host),
                                 res.config.port))
         if outcome:
             stats["checked"] += 1
@@ -1836,8 +1867,9 @@ def tls_applicable(cfg):
 
 
 def config_sni(cfg):
-    return (_domain_of(_cfg_param(cfg, "sni"))
-            or _domain_of(_cfg_param(cfg, "host"))
+    # SNI the core presents; a WS Host header is not the TLS SNI
+    # for non-VMess configs, so do not probe with it.
+    return (_domain_of(_effective_sni(cfg))
             or _domain_of(cfg.host))
 
 
@@ -2013,28 +2045,34 @@ def checkhost_one_tcp(host, port, opener=None, deadline=None,
     """TCP-ping host:port from Iranian check-host.one servers."""
     clock = clock or time.time
     sleep_fn = sleep_fn or time.sleep
+    end = clock() + poll_timeout
+    if deadline is not None:
+        end = min(end, deadline)
+    if clock() >= end:
+        return {"ok": 0, "tested": 0, "error": "deadline"}
     created = _checkhost_one_request(
         "POST", "/api/v1/measurements",
         {"type": "ping", "target": host, "limit": probes,
          "locations": [{"country": "IR"}],
          "measurementOptions": {"protocol": "TCP", "port": int(port),
                                 "packets": 2}},
-        opener, timeout=15)
-    mid = created.get("id")
+        opener, timeout=min(15, max(0.1, end - clock())))
+    mid = created.get("id") if isinstance(created, dict) else None
     if not mid:
         return {"ok": 0, "tested": 0, "error": "no_id"}
-    end = clock() + poll_timeout
-    if deadline is not None:
-        end = min(end, deadline)
     while True:
-        data = _checkhost_one_request(
-            "GET", "/api/v1/measurements/" + str(mid), None,
-            opener, timeout=15)
-        if data.get("status") != "in-progress":
-            return parse_checkhost_one_result(data)
         if clock() >= end:
             return {"ok": 0, "tested": 0, "error": "poll_timeout"}
-        sleep_fn(poll_interval)
+        data = _checkhost_one_request(
+            "GET", "/api/v1/measurements/" + str(mid), None,
+            opener, timeout=min(15, max(0.1, end - clock())))
+        if not isinstance(data, dict) \
+                or data.get("status") != "in-progress":
+            return parse_checkhost_one_result(
+                data if isinstance(data, dict) else {})
+        if clock() >= end:
+            return {"ok": 0, "tested": 0, "error": "poll_timeout"}
+        sleep_fn(min(poll_interval, max(0.0, end - clock())))
 
 
 def annotate_checkhost_one_reachability(
@@ -2050,7 +2088,8 @@ def annotate_checkhost_one_reachability(
              "unknown": 0, "rate_limited": False, "errors": {}}
     deadline = clock() + deadline_seconds
     outcomes = {}
-    for res in list(candidates)[:max_checks]:
+    _candidates = list(candidates)[:max_checks]
+    for _idx, res in enumerate(_candidates):
         if clock() > deadline:
             stats["unknown"] += 1
             stats["errors"]["deadline"] = \
@@ -2067,10 +2106,14 @@ def annotate_checkhost_one_reachability(
         except Exception as exc:
             outcome = {"ok": 0, "tested": 0,
                        "error": type(exc).__name__}
-        outcomes[(res.config.host.lower(), res.config.port)] = outcome
-        sleep_fn(CHECKHOST_ONE_CREATE_DELAY)
+        outcomes[(core.norm_host(res.config.host), res.config.port)] = outcome
+        if _idx + 1 < len(_candidates):
+            # Pace creations without sleeping past the deadline;
+            # the next iteration then counts as deadline-unknown.
+            sleep_fn(min(CHECKHOST_ONE_CREATE_DELAY,
+                         max(0.0, deadline - clock())))
     for res in usable:
-        outcome = outcomes.get((res.config.host.lower(),
+        outcome = outcomes.get((core.norm_host(res.config.host),
                                 res.config.port))
         if outcome and outcome.get("tested"):
             res.cho_ok = outcome["ok"]
@@ -2187,19 +2230,19 @@ def annotate_globalping_reachability(
                 continue
             except Exception:
                 continue
-            outcomes[(res.config.host.lower(),
+            outcomes[(core.norm_host(res.config.host),
                       res.config.port)] = outcome
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     for res in usable:
-        outcome = outcomes.get((res.config.host.lower(),
+        outcome = outcomes.get((core.norm_host(res.config.host),
                                 res.config.port))
         if outcome and outcome.get("tested"):
             res.gp_ok = outcome["ok"]
             res.gp_tested = outcome["tested"]
             res.gp_network = outcome.get("network", "eyeball")
     for res in candidates:
-        outcome = outcomes.get((res.config.host.lower(),
+        outcome = outcomes.get((core.norm_host(res.config.host),
                                 res.config.port))
         if outcome and outcome.get("tested"):
             stats["checked"] += 1
@@ -2351,7 +2394,7 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN,
                   "tls_transport": 0, "bucket": {}}
     good, penalised, overflow_good, overflow_penalised = [], [], [], []
     for res in ordered:
-        host_port = (res.config.host.lower(), res.config.port)
+        host_port = (core.norm_host(res.config.host), res.config.port)
         if host_port in seen_host_port:
             continue
         seen_host_port.add(host_port)
@@ -2563,14 +2606,12 @@ def server_credential_hash(res_or_raw):
     query order ignored) for cross-run duplicate detection."""
     cfg = getattr(res_or_raw, "config", None)
     if cfg is not None:
-        key = "%s|%s|%s|%s" % (cfg.protocol, cfg.host.lower(), cfg.port, cfg.credential or "")
+        key = "|".join(str(x) for x in cfg.dedup_key())
     else:
         raw = str(res_or_raw or "").split("#")[0]
-        try:
-            parsed = core.parse_config(raw)
-            key = "%s|%s|%s|%s" % (parsed.protocol, parsed.host.lower(), parsed.port, parsed.credential or "")
-        except Exception:
-            key = raw
+        parsed = core.parse_config(raw)
+        key = ("|".join(str(x) for x in parsed.dedup_key())
+               if parsed is not None else raw)
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
@@ -2582,10 +2623,12 @@ def annotate_previous(results, state, now_ts=None):
     history = {}
     for entry in (state or {}).get("shown_history") or []:
         if isinstance(entry, dict) and entry.get("hash"):
-            history[entry["hash"]] = float(entry.get("ts") or 0)
-    for h, entry in ((state or {}).get("configs") or {}).items():
-        if isinstance(entry, dict) and int(entry.get("sent_count") or 0) > 0:
-            history.setdefault(h, float(entry.get("last_seen") or 0))
+            history[entry["hash"]] = _safe_float(entry.get("ts"))
+    configs = (state or {}).get("configs")
+    for h, entry in (configs.items() if isinstance(configs, dict) else []):
+        if isinstance(entry, dict) \
+                and _safe_float(entry.get("sent_count")) > 0:
+            history.setdefault(h, _safe_float(entry.get("last_seen")))
     cutoff = now_ts - 72 * 3600
     marked = 0
     for res in results:
@@ -2639,7 +2682,7 @@ def select_strict_top(items, limit=TOP_N):
 
 
 def host_port_key(res):
-    return (res.config.host.lower(), res.config.port)
+    return (core.norm_host(res.config.host), res.config.port)
 
 
 def _qualified_distinct_count(items, plain_only=False):
@@ -3400,22 +3443,37 @@ def config_hash(res_or_raw):
         str(raw or "").strip().encode("utf-8")).hexdigest()
 
 
+def _safe_float(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def load_state(path):
+    """Persisted scan memory. Every section save_state writes must
+    survive the round trip: geo_cache and shown_history used to be
+    dropped here, so DNS geo was re-resolved and previous-run
+    marking reset on every scan."""
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
     except Exception:
-        return {"version": 1, "configs": {}}
-    if not isinstance(data, dict) \
-            or not isinstance(data.get("configs"), dict):
-        return {"version": 1, "configs": {}, "source_stats": {}}
-    source_stats = data.get("source_stats")
-    return {"version": 1, "configs": data["configs"],
-            "source_stats": source_stats
-            if isinstance(source_stats, dict) else {},
-            "pool": data.get("pool") if isinstance(data.get("pool"), list) else [],
-            "evidence_cache": data.get("evidence_cache")
-            if isinstance(data.get("evidence_cache"), dict) else {}}
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    def _dict(key):
+        value = data.get(key)
+        return value if isinstance(value, dict) else {}
+    def _list(key):
+        value = data.get(key)
+        return value if isinstance(value, list) else []
+    return {"version": 1, "configs": _dict("configs"),
+            "source_stats": _dict("source_stats"),
+            "pool": _list("pool"),
+            "evidence_cache": _dict("evidence_cache"),
+            "geo_cache": _dict("geo_cache"),
+            "shown_history": _list("shown_history")}
 
 
 def save_state(path, state):
@@ -3431,7 +3489,7 @@ def prune_state(state, now_ts, max_age_days=STATE_MAX_AGE_DAYS):
     configs = state.get("configs", {})
     kept = {h: e for h, e in configs.items()
             if isinstance(e, dict)
-            and float(e.get("last_seen") or 0) >= cutoff}
+            and _safe_float(e.get("last_seen")) >= cutoff}
     removed = len(configs) - len(kept)
     state["configs"] = kept
     return removed
@@ -3525,8 +3583,8 @@ def prune_pool(state, now_ts=None):
     cutoff = now_ts - POOL_TTL_HOURS * 3600
     pool = [e for e in (state.get("pool") or [])
             if isinstance(e, dict) and e.get("raw")
-            and float(e.get("last_qualified") or 0) >= cutoff]
-    pool.sort(key=lambda e: -float(e.get("last_qualified") or 0))
+            and _safe_float(e.get("last_qualified")) >= cutoff]
+    pool.sort(key=lambda e: -_safe_float(e.get("last_qualified")))
     state["pool"] = pool[:POOL_MAX]
     return state["pool"]
 
@@ -3569,7 +3627,7 @@ def stamp_pool_evidence(results, state, now_ts=None):
                     res.usability_status = "ok"
                 stamped += 1
             continue
-        cached = cache.get("%s:%d" % (res.config.host.lower(),
+        cached = cache.get("%s:%d" % (core.norm_host(res.config.host),
                                       res.config.port))
         if cached and float(cached.get("ts") or 0) >= cutoff:
             for field in ("gp_ok", "gp_tested", "iran_ok",
@@ -3632,7 +3690,7 @@ def update_evidence_cache(state, results, now_ts=None):
         if not (getattr(res, "gp_tested", 0) or getattr(res, "iran_tested", 0)
                 or getattr(res, "cho_tested", 0)):
             continue
-        cache["%s:%d" % (res.config.host.lower(), res.config.port)] = {
+        cache["%s:%d" % (core.norm_host(res.config.host), res.config.port)] = {
             "ts": now_ts,
             **{f: int(getattr(res, f, 0) or 0) for f in
                ("gp_ok", "gp_tested", "iran_ok", "iran_tested",
@@ -3712,7 +3770,7 @@ def build_telegram_message(funnel, clean, risky=None, when="",
         "زنده تست‌شده (تونل کار می‌کند): %d\n"
         "تست سرعت: %d/%d قبول\n"
         "از دکمه «کشورها» بر اساس کشور بگیر.\n" % (
-            n("raw_fetched_sources", n("raw_fetched")),
+            n("raw_fetched", n("raw_fetched_sources")),
             n("deduped_count", n("after_dedup")),
             n("duplicates_removed"),
             n("catalog_total", n("deduped_count")),
@@ -3929,7 +3987,8 @@ def select_by_country(items, limit=None):
     alive = [r for r in items if getattr(r, "tunnel_ok", False)]
     alive.sort(key=lambda r: (
         1 if getattr(r, "is_previous", False) else 0,
-        quality_band(r), -effective_speed(r),
+        pattern_tier(r.config), quality_band(r),
+        -effective_speed(r),
         r.latency_ms if r.latency_ms >= 0 else 1e9))
     out, seen = {}, set()
     for r in alive:
@@ -3937,7 +3996,7 @@ def select_by_country(items, limit=None):
         if key in seen:
             continue
         seen.add(key)
-        code = (r.country or "").upper() or "??"
+        code = _norm_country_code(r.country) or "??"
         out.setdefault(code, []).append(r)
     if limit:
         out = {k: v[:limit] for k, v in out.items()}
@@ -4023,6 +4082,17 @@ def config_type_key(cfg):
     return "other"
 
 
+def _norm_country_code(value):
+    """ISO alpha-2 or "" (UK, the reserved alias some geo sources
+    emit, maps to GB so it lands in the GB bucket)."""
+    code = str(value or "").strip().upper()
+    if code == "UK":
+        code = "GB"
+    if len(code) != 2 or not code.isalpha() or code == "ZZ":
+        return ""
+    return code
+
+
 def parse_rir_delegated(text):
     """[(start_int, end_int, cc, version)] from delegated stats text."""
     ranges = []
@@ -4030,19 +4100,31 @@ def parse_rir_delegated(text):
         parts = line.split("|")
         if len(parts) < 7 or parts[2] not in ("ipv4", "ipv6"):
             continue
-        cc = parts[1].strip().upper()
-        if len(cc) != 2 or not cc.isalpha() or cc == "ZZ":
+        # available/reserved blocks are not allocated to the cc.
+        if parts[6].strip().lower() in ("available", "reserved"):
+            continue
+        cc = _norm_country_code(parts[1])
+        if not cc:
             continue
         try:
-            start = int(ipaddress.ip_address(parts[3].strip()))
+            addr = ipaddress.ip_address(parts[3].strip())
+            start = int(addr)
             value = int(parts[4])
         except ValueError:
             continue
         if parts[2] == "ipv4":
-            end = start + max(value, 1) - 1
-            ranges.append((start, end, cc, 4))
+            if addr.version != 4 or not 1 <= value <= (1 << 32) \
+                    or start + value > (1 << 32):
+                continue
+            ranges.append((start, start + value - 1, cc, 4))
         else:
-            end = start + (1 << max(0, 128 - value)) - 1
+            # value is a prefix length; an out-of-range one used
+            # to build a gigantic end integer (1 << huge).
+            if addr.version != 6 or not 0 <= value <= 128:
+                continue
+            end = start + (1 << (128 - value)) - 1
+            if end >= (1 << 128):
+                continue
             ranges.append((start, end, cc, 6))
     return ranges
 
@@ -4054,30 +4136,38 @@ class IpCountryIndex:
         self.by_version = {}
         for version in (4, 6):
             rows = sorted(r for r in ranges if r[3] == version)
-            # Drop ranges fully contained in an earlier wider range is
-            # unnecessary: bisect on starts + walk back a few entries
-            # finds the narrowest containing range in practice.
+            # Prefix max of range ends: scanning back from the
+            # bisect point can stop as soon as no earlier range
+            # can still contain the address. (A fixed 64-entry
+            # window missed a wide allocation containing >64
+            # narrower ones that started before the address.)
+            prefix_max_end = []
+            widest = -1
+            for _s, end, _cc, _v in rows:
+                widest = max(widest, end)
+                prefix_max_end.append(widest)
             self.by_version[version] = (
-                [r[0] for r in rows], rows)
+                [r[0] for r in rows], rows, prefix_max_end)
 
     def lookup(self, ip_text):
         try:
             addr = ipaddress.ip_address(str(ip_text).strip())
         except ValueError:
             return ""
-        starts, rows = self.by_version.get(addr.version, ([], []))
+        starts, rows, prefix_max_end = self.by_version.get(
+            addr.version, ([], [], []))
         value = int(addr)
         idx = bisect.bisect_right(starts, value) - 1
         best = ""
         best_span = None
-        # Allocations are mostly disjoint; a few nested ranges exist,
-        # so scan back a bounded window for the narrowest container.
-        for j in range(idx, max(-1, idx - 64), -1):
+        j = idx
+        while j >= 0 and prefix_max_end[j] >= value:
             start, end, cc, _v = rows[j]
             if start <= value <= end:
                 span = end - start
                 if best_span is None or span < best_span:
                     best, best_span = cc, span
+            j -= 1
         return best
 
 
@@ -4111,10 +4201,11 @@ def classify_config_countries(configs, state=None, deadline=None,
         index, range_count = fetch_ip_country_index()
         log_fn("Geo: %d RIR allocation ranges loaded" % range_count)
     cache = {}
-    if isinstance(state, dict):
-        cache = {str(k).lower(): str(v).upper()
-                 for k, v in (state.get("geo_cache") or {}).items()
-                 if len(str(v)) == 2}
+    if isinstance(state, dict) \
+            and isinstance(state.get("geo_cache"), dict):
+        cache = {str(k).lower(): _norm_country_code(v)
+                 for k, v in state["geo_cache"].items()
+                 if _norm_country_code(v)}
     result = {}
     domains = {}
     for cfg in configs:
@@ -4145,7 +4236,7 @@ def classify_config_countries(configs, state=None, deadline=None,
     if domains:
         timeout = None
         if deadline is not None:
-            timeout = max(1.0, deadline - time.time())
+            timeout = max(0.0, deadline - time.time())
         pool = ThreadPoolExecutor(max_workers=200)
         try:
             for host, cc in pool.map(resolve, list(domains),
@@ -4188,11 +4279,13 @@ def build_all_catalog_payload(configs, results_by_cfg_id, geo_map,
         res = results_by_cfg_id.get(id(cfg))
         alive = bool(res is not None and getattr(res, "tunnel_ok", False))
         tcp_ok = bool(res is not None and getattr(res, "tcp_ok", False))
-        if alive and getattr(res, "country", ""):
-            code = str(res.country).upper()
+        exit_code = _norm_country_code(
+            getattr(res, "country", "")) if alive else ""
+        if exit_code:
+            code = exit_code
             source = "exit"
         else:
-            code = (geo_map.get(id(cfg)) or "??").upper()
+            code = _norm_country_code(geo_map.get(id(cfg))) or "??"
             source = "server" if code != "??" else "unknown"
         flag_digit = "2" if alive else "1" if tcp_ok else "0"
         type_key = config_type_key(cfg)
@@ -4201,15 +4294,21 @@ def build_all_catalog_payload(configs, results_by_cfg_id, geo_map,
         groups.setdefault(code, []).append((
             0 if alive else 1 if tcp_ok else 2,
             pattern_tier(cfg),
+            # Within alive+plain, fastest first so the embedded
+            # per-country cap keeps the best, not just earliest
+            # source. Untested rows keep source order.
+            quality_band(res) if alive else 0,
+            -effective_speed(res) if alive else 0,
             getattr(cfg, "source_priority", 5),
             cfg, flag_digit, type_key, source))
     countries = {}
     for code in sorted(groups, key=lambda c: -len(groups[c])):
-        rows = sorted(groups[code], key=lambda r: (r[0], r[1], r[2]))
+        rows = sorted(groups[code],
+                      key=lambda r: (r[0], r[1], r[2], r[3], r[4]))
         _cc, name_fa, country_flag, _dn = country_display(
             code if code != "??" else "", 1)
         links, flags, types = [], [], []
-        for rank, (_s, _t, _p, cfg, flag_digit, type_key,
+        for rank, (_s, _t, _q, _v, _p, cfg, flag_digit, type_key,
                    _src) in enumerate(rows, 1):
             label = "%s %s %d%s" % (
                 country_flag, name_fa, rank,
@@ -4220,8 +4319,8 @@ def build_all_catalog_payload(configs, results_by_cfg_id, geo_map,
         countries[code] = {
             "code": code, "name_fa": name_fa, "flag": country_flag,
             "count": len(rows),
-            "alive_count": sum(1 for r in rows if r[4] == "2"),
-            "tcp_count": sum(1 for r in rows if r[4] == "1"),
+            "alive_count": sum(1 for r in rows if r[6] == "2"),
+            "tcp_count": sum(1 for r in rows if r[6] == "1"),
             "links": "\n".join(links),
             "flags": "".join(flags),
             "types": "".join(types),
@@ -4286,9 +4385,20 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     by_country = catalog_payload or build_latest_by_country_payload(
         qualified_pool if qualified_pool is not None else top10,
         generated_at=payload["generated_at"], funnel=funnel)
-    payload["country_counts"] = by_country["counts"]
-    payload["catalog_total"] = by_country.get("total", 0)
-    payload["catalog_alive_total"] = by_country.get("alive_total", 0)
+    payload["country_counts"] = by_country.get("counts") or {}
+    # Fallback by-country payloads carry counts/items but no
+    # total/alive_total; derive them instead of publishing 0
+    # (which also disarmed the catalog anti-shrink gate).
+    payload["catalog_total"] = by_country.get("total") or sum(
+        int(v or 0) for v in payload["country_counts"].values())
+    payload["catalog_alive_total"] = by_country.get("alive_total")
+    if payload["catalog_alive_total"] is None:
+        payload["catalog_alive_total"] = sum(
+            int(e.get("alive_count") or 0)
+            if e.get("alive_count") is not None else
+            sum(1 for i in e.get("items") or [] if i.get("alive"))
+            for e in (by_country.get("countries") or {}).values()
+            if isinstance(e, dict))
     payload["type_counts"] = by_country.get("type_counts", {})
     # Embed a capped, type-diverse slice of catalog links per
     # country: latest_by_country.json is not committed by the
@@ -4297,9 +4407,31 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     # in latest_by_country.json when the workflow commits it.
     embedded = {}
     for code, entry in (by_country.get("countries") or {}).items():
+        if not isinstance(entry, dict):
+            continue
         links = [x for x in str(entry.get("links") or "").split("\n") if x]
         flags = str(entry.get("flags") or "")
         types = str(entry.get("types") or "")
+        if not links and entry.get("items"):
+            # Fallback payload shape: synthesize links/flags/types
+            # from items so embedded subs are not silently empty.
+            _type_by_transport = {"ws": "2", "httpupgrade": "2",
+                                  "grpc": "3", "xhttp": "4"}
+            _type_by_protocol = {"trojan": "5", "vmess": "6",
+                                 "ss": "7", "hysteria2": "8"}
+            for _item in entry["items"]:
+                if not isinstance(_item, dict) or not _item.get("config"):
+                    continue
+                links.append(str(_item["config"]))
+                flags += "2" if _item.get("alive") else "0"
+                if str(_item.get("pattern") or "").startswith("plain_"):
+                    types += "0"
+                elif _item.get("security") == "reality":
+                    types += "1"
+                else:
+                    types += _type_by_transport.get(
+                        _item.get("transport"),
+                        _type_by_protocol.get(_item.get("protocol"), "9"))
         def _flag(i):
             return flags[i] if i < len(flags) else "0"
         def _type(i):
@@ -4360,7 +4492,15 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     _all_links = []
     _seen_links = set()
     for _entry in (by_country.get("countries") or {}).values():
-        for _link in str(_entry.get("links") or "").split("\n"):
+        if not isinstance(_entry, dict):
+            continue
+        _entry_links = [x for x in
+                        str(_entry.get("links") or "").split("\n") if x]
+        if not _entry_links:
+            _entry_links = [str(i["config"])
+                            for i in _entry.get("items") or []
+                            if isinstance(i, dict) and i.get("config")]
+        for _link in _entry_links:
             _link = _link.strip()
             if _link and _link not in _seen_links:
                 _seen_links.add(_link)
@@ -4449,8 +4589,11 @@ def top10_reply_keyboard():
 def split_message(text, limit=TELEGRAM_LIMIT):
     """Split into <=limit-char chunks on line boundaries. A single
     over-long line (a config link) is hard-split as a last resort."""
+    if not limit or int(limit) <= 0:
+        raise ValueError("split_message limit must be positive")
+    limit = int(limit)
     chunks, current = [], ""
-    for line in text.split("\n"):
+    for line in (text or "").split("\n"):
         while len(line) > limit:
             if current:
                 chunks.append(current)
@@ -4507,28 +4650,42 @@ def send_telegram(message, token, chat_id, opener=None,
         except Exception as exc:
             raise RuntimeError(redact(
                 "Telegram send failed: %s" % exc, token))
-        if not data.get("ok"):
+        if not isinstance(data, dict) or not data.get("ok"):
             raise RuntimeError(redact(
-                "Telegram API error: %s" % data.get("description", data),
+                "Telegram API error: %s" % (
+                    data.get("description", data)
+                    if isinstance(data, dict) else type(data).__name__),
                 token))
         sent += 1
     return sent
 
 def parallel(items, fn, workers, deadline):
+    """Run fn over items; return results completed by deadline.
+
+    as_completed gets the remaining time as its timeout: without
+    it, a stage where every worker hangs never re-checks the
+    deadline. Running workers are not killed (threads cannot be),
+    so callers' fn must still carry its own socket/process
+    timeout; queued futures are cancelled.
+    """
+    items = list(items or [])
     out = []
     if not items:
         return out
-    pool = ThreadPoolExecutor(max_workers=workers)
+    pool = ThreadPoolExecutor(max_workers=max(1, int(workers)))
     try:
         futures = {pool.submit(fn, it): it for it in items}
-        for fut in as_completed(futures):
-            if time.time() > deadline:
-                log("Deadline guard hit; stopping this stage early.")
-                break
-            try:
-                out.append(fut.result())
-            except Exception as exc:
-                log("worker error: %s" % exc)
+        timeout = None
+        if deadline is not None:
+            timeout = max(0.0, deadline - time.time())
+        try:
+            for fut in as_completed(futures, timeout=timeout):
+                try:
+                    out.append(fut.result())
+                except Exception as exc:
+                    log("worker error: %s" % type(exc).__name__)
+        except Exception:
+            log("Deadline guard hit; stopping this stage early.")
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     return out
@@ -4602,6 +4759,8 @@ def schedule_guard_skip(latest_path, guard_minutes, now=None):
     except Exception:
         return False
     now = now or datetime.datetime.now(datetime.timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=datetime.timezone.utc)
     age = (now - generated).total_seconds()
     # A version change always runs (new behaviour must build a
     # fresh catalog immediately, not wait out the daily guard).
@@ -4610,6 +4769,40 @@ def schedule_guard_skip(latest_path, guard_minutes, now=None):
     # Daily alive catalog: scheduled hourly attempts are deduped
     # to one full scan per ~20h (manual force bypasses guard).
     return 0 <= age < max(guard_minutes, 20 * 60) * 60
+
+
+def catalog_gate_reason(previous, catalog):
+    """Why a new catalog must not overwrite the previous one, or
+    None. A partial fetch / tunnel-stage / geo failure must not
+    replace a good catalog and then lock in for ~20h via the
+    daily guard. Checks total, tunnel-alive and geo-known counts
+    (geo failure alone leaves total unchanged while collapsing
+    every country into "??"). Manual --force bypasses this gate
+    in main(), so a permanently shrunk source set can recover.
+    """
+    if not isinstance(previous, dict) or not isinstance(catalog, dict):
+        return None
+    def _num(mapping, key):
+        return _safe_float(mapping.get(key))
+    prev_total = _num(previous, "catalog_total")
+    new_total = _num(catalog, "total")
+    if prev_total >= 100 and new_total < prev_total * 0.5:
+        return ("total %d < 50%% of previous %d"
+                % (new_total, prev_total))
+    prev_alive = _num(previous, "catalog_alive_total")
+    new_alive = _num(catalog, "alive_total")
+    if prev_alive >= 50 and new_alive < prev_alive * 0.25:
+        return ("alive %d < 25%% of previous %d"
+                % (new_alive, prev_alive))
+    prev_counts = previous.get("country_counts")
+    new_counts = catalog.get("counts")
+    if isinstance(prev_counts, dict) and isinstance(new_counts, dict):
+        prev_known = prev_total - _safe_float(prev_counts.get("??"))
+        new_known = new_total - _safe_float(new_counts.get("??"))
+        if prev_known >= 100 and new_known < prev_known * 0.5:
+            return ("geo-known %d < 50%% of previous %d"
+                    % (new_known, prev_known))
+    return None
 
 
 def main(argv=None):
@@ -4747,7 +4940,7 @@ def main(argv=None):
     # server over a Reality/WS copy sharing the exit IP.
     working.sort(key=lambda r: (pattern_tier(r.config),
                                 -candidate_score(r)))
-    deduped = core.dedup_by_exit_ip(working)
+    deduped = core.dedup_by_exit_ip(working, prefer_first=True)
     funnel["deduped"] = len(deduped)
     log("Stage 1: %d working, %d unique exit IPs"
         % (len(working), len(deduped)))
@@ -4964,15 +5157,17 @@ def main(argv=None):
     try:
         with open(os.path.join(BASE, LATEST_TOP10_JSON),
                   encoding="utf-8") as _fh:
-            _prev_total = int(json.load(_fh).get("catalog_total") or 0)
+            _previous = json.load(_fh)
     except Exception:
-        _prev_total = 0
-    if _prev_total > 1000 and catalog["total"] < _prev_total * 0.5:
-        log("Catalog gate: new total %d < 50%% of previous %d; "
-            "keeping previous files" % (catalog["total"], _prev_total))
+        _previous = {}
+    _gate = catalog_gate_reason(_previous, catalog)
+    if _gate and forced:
+        log("Catalog gate bypassed by forced run: " + _gate)
+    elif _gate:
+        log("Catalog gate: %s; keeping previous files" % _gate)
         print(json.dumps({"ok": False, "skipped": "catalog_gate",
-                          "catalog_total": catalog["total"],
-                          "previous_total": _prev_total}))
+                          "reason": _gate,
+                          "catalog_total": catalog["total"]}))
         return 2
     latest_payload = write_latest_top10(
         top10,

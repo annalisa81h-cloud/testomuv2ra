@@ -74,18 +74,21 @@ export const BOT_COMMANDS = [
 
 let botMenuSetupAt = 0;
 export async function setupBotMenu(env, fetchImpl = fetch, chatId = null) {
+  let ok = true;
   try {
     if (!(fetchImpl === fetch && Date.now() - botMenuSetupAt < 6 * 3600 * 1000)) {
       await telegram(env, "setMyCommands",
         { commands: BOT_COMMANDS }, fetchImpl);
       if (fetchImpl === fetch) botMenuSetupAt = Date.now();
     }
+  } catch { ok = false; }
+  try {
     await telegram(env, "setChatMenuButton", {
       ...(chatId ? { chat_id: chatId } : {}),
       menu_button: { type: "commands" },
     }, fetchImpl);
-    return true;
-  } catch { return false; }
+  } catch { ok = false; }
+  return ok;
 }
 
 export function inlineKeyboard() {
@@ -120,12 +123,18 @@ export async function testPageUrlForUser(env, userId) {
   const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
   const token = await testSessionToken(env, userHash, exp);
   const base = String(env.TEST_PAGE_URL || DEFAULT_TEST_PAGE_URL);
+  if (!token) return base;
   const sep = base.includes("?") ? "&" : "?";
   return `${base}${sep}t=${token}`;
 }
 
-export async function replyKeyboardForUser(env, userId) {
-  if (userId == null) return replyKeyboard(env);
+export async function replyKeyboardForUser(env, userId, chatId = null) {
+  // Group/supergroup chat ids are negative: a reply keyboard there
+  // is visible to every member, so it must never carry the signed
+  // per-user test token (and WebApp reply buttons are private-only).
+  if (userId == null || (chatId != null && Number(chatId) < 0)) {
+    return replyKeyboard(env);
+  }
   return replyKeyboard(env, await testPageUrlForUser(env, userId));
 }
 
@@ -206,11 +215,12 @@ export function formatTop10Messages(payload) {
 
 export function itemId(item) {
   const id = String(item?.id || "");
-  if (/^[A-Za-z0-9_-]{1,64}$/.test(id)) return id;
+  // "single:" + id must fit Telegram's 64-byte callback_data limit.
+  if (/^[A-Za-z0-9_-]{1,57}$/.test(id)) return id;
   // Fallback items (old latest_top10.json) may lack an id; derive a
   // short stable one from the config so callbacks/reports still join.
   let h1 = 0x811c9dc5, h2 = 0x01000193;
-  const s = String(item?.config || "");
+  const s = String(item?.config || id);
   for (let i = 0; i < s.length; i += 1) {
     h1 = Math.imul(h1 ^ s.charCodeAt(i), 0x01000193) >>> 0;
     h2 = Math.imul(h2 ^ s.charCodeAt(s.length - 1 - i), 0x85ebca6b) >>> 0;
@@ -280,7 +290,8 @@ function speedText(item) {
   return (speed < 0 ? "سرعت نامشخص" : `${speed.toFixed(2)} Mbps`) + yt;
 }
 function pingText(ms) {
-  return ms == null ? "?ms" : `${Math.round(Number(ms))}ms`;
+  const n = finiteNumberOrNull(ms);
+  return n == null ? "?ms" : `${Math.round(n)}ms`;
 }
 function countryText(item) {
   const parts = [item?.country_flag, item?.country_name_fa,
@@ -302,17 +313,24 @@ export function formatConfigEntry(item, index, myMs = null) {
 }
 
 export const CONFIG_CHUNK_SIZE = 5;
-export function chunkEntries(entries) {
-  const chunks = []; let cur = []; let len = 0;
-  for (const entry of entries) {
-    const add = entry.length + 2;
+// Index groups actually used for chunking (a chunk may hold fewer
+// than CONFIG_CHUNK_SIZE entries when configs are long). Keyboards
+// must be built from these groups, not from a fixed stride, or
+// "send single" buttons point at the wrong configs.
+export function chunkGroups(entries) {
+  const groups = []; let cur = []; let len = 0;
+  (entries || []).forEach((entry, i) => {
+    const add = String(entry).length + 2;
     if (cur.length && (cur.length >= CONFIG_CHUNK_SIZE || len + add > 3500)) {
-      chunks.push(cur); cur = []; len = 0;
+      groups.push(cur); cur = []; len = 0;
     }
-    cur.push(entry); len += add;
-  }
-  if (cur.length) chunks.push(cur);
-  return chunks;
+    cur.push(i); len += add;
+  });
+  if (cur.length) groups.push(cur);
+  return groups;
+}
+export function chunkEntries(entries) {
+  return chunkGroups(entries).map((g) => g.map((i) => entries[i]));
 }
 
 export function formatTop50Messages(payload) {
@@ -369,20 +387,35 @@ export function parseSingleCallback(data) {
 // into payload.type_keys. Old alive-only payloads (items arrays)
 // still work through the same helpers.
 export function catalogEntryItems(entry, code = "") {
-  if (Array.isArray(entry?.items)) return entry.items;
-  const links = String(entry?.links || "").split("\n").filter(Boolean);
+  if (Array.isArray(entry?.items)) {
+    // Old alive-only payloads: items may lack country fields; fill
+    // them from the entry or country/type subs silently drop them.
+    return entry.items.map((item) => ({
+      ...item,
+      country_code: item?.country_code || code || entry?.code || "",
+      country_name_fa: item?.country_name_fa || entry?.name_fa || "",
+      country_flag: item?.country_flag || entry?.flag || "",
+    }));
+  }
+  // Keep original indexes: filtering blank lines first would shift
+  // flags/types onto the wrong configs. Tolerate CRLF endings.
+  const links = String(entry?.links || "").split(/\r?\n/);
   const flags = String(entry?.flags || "");
   const types = String(entry?.types || "");
-  return links.map((config, i) => ({
-    config, catalog: true,
-    alive: flags[i] === "2",
-    tcp_only: flags[i] === "1",
-    type: CATALOG_TYPE_KEYS[Number(types[i])] || "other",
-    country_code: code || entry?.code || "",
-    country_name_fa: entry?.name_fa || "",
-    country_flag: entry?.flag || "",
-    display_name: `${entry?.flag || ""} ${entry?.name_fa || code} ${i + 1}`.trim(),
-  }));
+  return links.map((raw, i) => {
+    const config = raw.trim();
+    if (!config) return null;
+    return {
+      config, catalog: true,
+      alive: flags[i] === "2",
+      tcp_only: flags[i] === "1",
+      type: CATALOG_TYPE_KEYS[Number(types[i])] || "other",
+      country_code: code || entry?.code || "",
+      country_name_fa: entry?.name_fa || "",
+      country_flag: entry?.flag || "",
+      display_name: `${entry?.flag || ""} ${entry?.name_fa || code} ${i + 1}`.trim(),
+    };
+  }).filter(Boolean);
 }
 export const CATALOG_TYPE_KEYS = ["plain", "reality", "ws", "grpc",
   "xhttp", "trojan", "vmess", "ss", "hysteria2", "other"];
@@ -401,7 +434,8 @@ export function catalogAllItems(payload, { country = "", type = "" } = {}) {
   }
   // Alive-tested first across the whole selection, stable otherwise.
   return out.map((item, i) => [item, i])
-    .sort((a, b) => (Number(b[0].alive) - Number(a[0].alive)) || a[1] - b[1])
+    .sort((a, b) => (Number(b[0].alive) - Number(a[0].alive))
+      || (Number(b[0].tcp_only) - Number(a[0].tcp_only)) || a[1] - b[1])
     .map(([item]) => item);
 }
 export function catalogTypeCounts(payload) {
@@ -419,9 +453,17 @@ export function catalogTypeCounts(payload) {
 export const COUNTRY_PAGE_SIZE = 40;
 export function countryKeyboard(payload, offset = 0) {
   const countries = payload?.countries || {};
+  const countOf = (c) => countries[c]?.count ?? countries[c]?.items?.length ?? 0;
   const codes = Object.keys(countries)
-    .filter((c) => (countries[c]?.count ?? countries[c]?.items?.length ?? 0) > 0)
-    .sort((a, b) => (countries[b].count || 0) - (countries[a].count || 0));
+    .filter((c) => countOf(c) > 0)
+    .sort((a, b) => countOf(b) - countOf(a));
+  // Clamp stale/huge offsets to the last page instead of sending
+  // an empty keyboard.
+  offset = codes.length
+    ? Math.min(Math.max(0, Math.floor(offset) || 0),
+               Math.floor((codes.length - 1) / COUNTRY_PAGE_SIZE)
+                 * COUNTRY_PAGE_SIZE)
+    : 0;
   const rows = []; let row = [];
   for (const code of codes.slice(offset, offset + COUNTRY_PAGE_SIZE)) {
     const entry = countries[code] || {};
@@ -445,12 +487,23 @@ export function countryKeyboard(payload, offset = 0) {
 
 export function formatCountryMessages(payload, code, offset = 0) {
   const entry = payload?.countries?.[code];
-  const all = catalogEntryItems(entry, code);
+  // Header promises alive-tested first; scanner order is not
+  // guaranteed, so sort (stable) here. catalogEntryItems order
+  // itself must stay raw for test-target refs.
+  const all = catalogEntryItems(entry, code)
+    .map((item, i) => [item, i])
+    .sort((a, b) => (Number(b[0].alive) - Number(a[0].alive))
+      || (Number(b[0].tcp_only) - Number(a[0].tcp_only)) || a[1] - b[1])
+    .map(([item]) => item);
+  offset = all.length
+    ? Math.min(Math.max(0, Math.floor(offset) || 0),
+               Math.floor((all.length - 1) / 50) * 50)
+    : 0;
   const items = all.slice(offset, offset + 50);
   if (!items.length) {
     return [`برای ${entry?.flag || ""} ${entry?.name_fa || code} فعلاً کانفیگی در کاتالوگ روزانه نیست.`];
   }
-  const header = `${entry.flag || ""} <b>همه کانفیگ‌های ${escapeHtml(entry.name_fa || code)}</b> — ${offset + 1} تا ${offset + items.length} از ${all.length}` +
+  const header = `${escapeHtml(entry.flag || "")} <b>همه کانفیگ‌های ${escapeHtml(entry.name_fa || code)}</b> — ${offset + 1} تا ${offset + items.length} از ${all.length}` +
     (entry.alive_count != null ? ` (✅ ${entry.alive_count} زنده تست‌شده اول لیست)` : "") +
     `\nبه‌روزرسانی روزانه: <code>${escapeHtml(payload.generated_at || "نامشخص")}</code>`;
   const messages = [header];
@@ -520,6 +573,10 @@ export function typeKeyboard(items, counts = null) {
 export function formatTypeMessages(items, type, offset = 0, generatedAt = "") {
   const label = (CONFIG_TYPES.find(([k]) => k === type) || [type, type])[1];
   const all = groupByType(items)[type] || [];
+  offset = all.length
+    ? Math.min(Math.max(0, Math.floor(offset) || 0),
+               Math.floor((all.length - 1) / 50) * 50)
+    : 0;
   const chunk = all.slice(offset, offset + 50);
   if (!chunk.length) return [`کانفیگی از نوع ${label} در کاتالوگ روزانه نیست.`];
   const messages = [`<b>همه کانفیگ‌های ${escapeHtml(label)}</b> (✅ زنده تست‌شده اول) — ${offset + 1} تا ${offset + chunk.length} از ${all.length}` +
@@ -539,7 +596,9 @@ export const WORKER_BASE_URL =
   "https://iran-config-scanner-bot.annalisa81h.workers.dev";
 export function subUrl(env, path) {
   const base = String(env?.WORKER_URL || WORKER_BASE_URL).replace(/\/$/, "");
-  return `${base}/sub/${path}`;
+  const encoded = String(path).split("/")
+    .map(encodeURIComponent).join("/");
+  return `${base}/sub/${encoded}`;
 }
 export function subscriptionBody(items) {
   const seen = new Set(); const lines = [];
@@ -575,29 +634,42 @@ export async function handleSubscription(request, env, fetchImpl = fetch) {
   const url = new URL(request.url);
   const mine = /^\/sub\/mine\/(.+)$/.exec(url.pathname);
   if (mine) {
-    const userHash = await verifyPersonalSubToken(env, decodeURIComponent(mine[1]));
+    let token = "";
+    try { token = decodeURIComponent(mine[1]); } catch { /* 404 below */ }
+    const userHash = await verifyPersonalSubToken(env, token);
     if (!userHash) return new Response("Not found", { status: 404 });
     const stored = await getUserResults(env, userHash);
     const cutoff = Date.now() - 14 * 24 * 3600 * 1000;
     const items = (stored?.top || []).filter((t) => t.config && (!t.ts || t.ts >= cutoff))
       .map((t) => ({ config: t.config }));
+    if (!items.length) {
+      return new Response("No configs in this subscription yet. Run the test in the bot again.", {
+        status: 404,
+        headers: { "content-type": "text/plain; charset=utf-8",
+          "cache-control": "private, no-store", "x-config-count": "0" } });
+    }
     return new Response(subscriptionBody(items), { headers: {
       "content-type": "text/plain; charset=utf-8",
       "cache-control": "private, no-store",
       "profile-title": "My-Passed-Configs",
       "x-config-count": String(items.length) } });
   }
-  const parts = url.pathname.split("/").filter(Boolean).slice(1)
-    .map((x) => decodeURIComponent(x).toLowerCase());
-  let country = "", type = "", title = "All-Configs";
+  let parts;
+  try {
+    parts = url.pathname.split("/").filter(Boolean).slice(1)
+      .map((x) => decodeURIComponent(x).toLowerCase());
+  } catch { return new Response("Not found", { status: 404 }); }
+  let country = "", type = "", title = "All-Configs", aliveOnly = false;
   const typeKeys = new Set(CONFIG_TYPES.map(([k]) => k));
   if (parts.length === 1 && parts[0] === "all") {
-    // all alive
-  } else if (parts.length === 1 && /^[a-z]{2}$/.test(parts[0])) {
+    // every catalog config, alive-tested first
+  } else if (parts.length === 1 && parts[0] === "alive") {
+    aliveOnly = true; title = "Alive-Configs";
+  } else if (parts.length === 1 && (/^[a-z]{2}$/.test(parts[0]) || parts[0] === "??")) {
     country = parts[0].toUpperCase(); title = `All-${country}`;
   } else if (parts.length === 2 && parts[0] === "type" && typeKeys.has(parts[1])) {
     type = parts[1]; title = `All-${type}`;
-  } else if (parts.length === 2 && /^[a-z]{2}$/.test(parts[0]) && typeKeys.has(parts[1])) {
+  } else if (parts.length === 2 && (/^[a-z]{2}$/.test(parts[0]) || parts[0] === "??") && typeKeys.has(parts[1])) {
     country = parts[0].toUpperCase(); type = parts[1];
     title = `All-${country}-${type}`;
   } else {
@@ -607,7 +679,8 @@ export async function handleSubscription(request, env, fetchImpl = fetch) {
     const payload = await fetchCatalog(env, fetchImpl);
     const all = catalogAllItems(payload, { country, type });
     const items = filterSubscriptionItems(all, { country, type })
-      .slice(0, country || type ? 20000 : 5000);
+      .filter((item) => !aliveOnly || isIranQualified(item))
+      .slice(0, country || type || aliveOnly ? 20000 : 5000);
     const plain = url.searchParams.get("format") === "plain";
     if (!items.length) {
       return new Response("No configs in this subscription yet. Try again after the next scan.", {
@@ -643,7 +716,7 @@ export function githubContentsUrl(env, filePath) {
   return `https://api.github.com/repos/${owner}/${repo}/contents/${path}?ref=${branch}`;
 }
 
-async function telegram(env, method, payload, fetchImpl = fetch) {
+async function telegram(env, method, payload, fetchImpl = fetch, retried = false) {
   const response = await fetchWithTimeout(fetchImpl,
     `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`,
     {
@@ -655,11 +728,14 @@ async function telegram(env, method, payload, fetchImpl = fetch) {
   const data = await response.json().catch(() => ({}));
   if (!response.ok || data.ok === false) {
     const retryAfter = Number(data?.parameters?.retry_after || 0);
-    if (response.status === 429 && retryAfter > 0 && retryAfter <= 10
-        && !payload.__retried) {
+    if (response.status === 429 && retryAfter >= 0 && retryAfter <= 30
+        && !retried) {
       await sleep(retryAfter * 1000);
-      return telegram(env, method, { ...payload, __retried: true }, fetchImpl);
+      return telegram(env, method, payload, fetchImpl, true);
     }
+    // A failed callback answer (expired query etc.) must not block
+    // the actual action the user asked for.
+    if (method === "answerCallbackQuery") return { ok: false };
     throw new Error(`Telegram ${method} failed (${response.status}): ${data?.description || ""}`);
   }
   return data;
@@ -939,8 +1015,8 @@ export function formatProxyMessages(result) {
       ? ` — ${Math.round(Math.min(...latencies))}ms` : "";
     const tls = p.tls?.tested ? ` — TLS ${p.tls.ok}/${p.tls.tested}` : "";
     const rounds = p.tcp2?.tested
-      ? `${p.tcp.ok}/${p.tcp.tested} + تأیید دوباره ${p.tcp2.ok}/${p.tcp2.tested}`
-      : `${p.tcp.ok}/${p.tcp.tested}`;
+      ? `${p.tcp?.ok ?? "?"}/${p.tcp?.tested ?? "?"} + تأیید دوباره ${p.tcp2.ok}/${p.tcp2.tested}`
+      : `${p.tcp?.ok ?? "?"}/${p.tcp?.tested ?? "?"}`;
     messages.push(`<b>${i + 1}.</b> 🇮🇷✅ ${rounds} ${p.iranScope === "any" ? "پروب ایران" : "پروب خانگی ایران"}${latency}${tls} — @${escapeHtml(p.channel)}\n<a href="${escapeHtml(p.link)}">اتصال پروکسی ${i + 1}</a>`);
   });
   if (items.length < 10) messages.push(`فقط ${items.length} پروکسی از تست ایران رد شدن؛ با پروکسی فیلترشده پرش نکردم.`);
@@ -978,7 +1054,23 @@ async function fetchChannelProxies(fetchImpl) {
   return byChannel;
 }
 
+let proxyRefreshInFlight = null;
 export async function refreshProxies(fetchImpl = fetch) {
+  // Cron + stale-background + live-press refreshes must not run
+  // duplicate Globalping batches concurrently.
+  if (proxyRefreshInFlight?.fetchImpl === fetchImpl) {
+    return proxyRefreshInFlight.promise;
+  }
+  const promise = refreshProxiesOnce(fetchImpl);
+  proxyRefreshInFlight = { fetchImpl, promise };
+  try { return await promise; }
+  finally {
+    if (proxyRefreshInFlight?.promise === promise) {
+      proxyRefreshInFlight = null;
+    }
+  }
+}
+async function refreshProxiesOnce(fetchImpl = fetch) {
   const byChannel = await fetchChannelProxies(fetchImpl);
   const candidates = balancedProxyCandidates(byChannel);
   const result = candidates.length
@@ -1012,6 +1104,17 @@ export class ProxyStore {
     const path = new URL(request.url).pathname;
     if (request.method === "PUT" && path.endsWith("/latest")) {
       const payload = await request.json();
+      // Atomic (queue-serialized) guard: a thinner refresh must not
+      // overwrite a fuller list younger than 12h, even when two
+      // isolates refresh concurrently.
+      const existing = await this.state.storage.get("latest");
+      const existingAge = Date.now()
+        - Date.parse(existing?.generated_at || 0);
+      if ((existing?.items?.length || 0) > (payload.items?.length || 0)
+          && existingAge < 12 * 60 * 60 * 1000) {
+        return Response.json({ ok: true, kept_previous: true,
+          count: existing.items.length });
+      }
       await this.state.storage.put("latest", payload);
       return Response.json({ ok: true, count: payload.items?.length || 0 });
     }
@@ -1050,6 +1153,13 @@ export class ProxyStore {
         agg[key].n += 1;
         if (r?.outcome === "ok") { agg[key].ok += 1; agg[key].ms_total += Math.min(10000, Number(r.ms) || 0); }
       }
+      // Bound the aggregate value (DO storage values are capped):
+      // keep the 1000 highest-volume pattern|ASN buckets.
+      const aggKeys = Object.keys(agg);
+      if (aggKeys.length > 1000) {
+        aggKeys.sort((a, b) => (agg[b].n || 0) - (agg[a].n || 0));
+        for (const k of aggKeys.slice(1000)) delete agg[k];
+      }
       await this.state.storage.put("browser_agg", agg);
       // Per-user results, keyed only by the SHA-256 hash of the
       // Telegram user id (computed in the Worker, salted with the
@@ -1079,16 +1189,33 @@ export class ProxyStore {
           }
         }
         const prev = await this.state.storage.get(`user:${userHash}`);
-        const cutoff = Date.now() - 14 * 24 * 3600 * 1000;
+        const now = Date.now();
+        const cutoff = now - 14 * 24 * 3600 * 1000;
         for (const t of (prev?.top || [])) {
-          if (t.ts && t.ts < cutoff) continue;
+          // Legacy entries without ts age from the last update,
+          // not from "now" on every report (never expiring).
+          const prevTs = t.ts || Date.parse(prev?.updated_at || "") || now;
+          if (prevTs < cutoff) continue;
           const cur = bestById.get(t.id);
-          if (!cur || t.ms < cur.ms) bestById.set(t.id, t);
-          else if (!cur.config && t.config) bestById.set(t.id, { ...t, ms: cur.ms });
+          if (!cur) bestById.set(t.id, { ...t, ts: prevTs });
+          // Retested just now: refresh ts even if the older,
+          // better ms is kept, or it expires 14d after first seen.
+          else if (t.ms < cur.ms) bestById.set(t.id, { ...t, ts: now });
+          else if (!cur.config && t.config) {
+            bestById.set(t.id, { ...t, ms: cur.ms, ts: now });
+          }
         }
-        const top = [...bestById.values()]
-          .map((t) => ({ ...t, ts: t.ts || Date.now() }))
+        let top = [...bestById.values()]
+          .map((t) => ({ ...t, ts: t.ts || now }))
           .sort((a, b) => a.ms - b.ms).slice(0, 200);
+        // DO storage values are size-capped (~128KB); long configs
+        // x200 can exceed it and fail the whole report. Trim the
+        // slowest entries to stay safely under.
+        let size = 0;
+        top = top.filter((t) => {
+          size += JSON.stringify(t).length + 1;
+          return size <= 100000;
+        });
         await this.state.storage.put(`user:${userHash}`, {
           updated_at: new Date().toISOString(), asn, top,
           tested: (prev?.tested || 0) + reports.length,
@@ -1207,12 +1334,14 @@ export async function hashUserId(userId, salt = "") {
 }
 
 export async function personalSubToken(env, userHash, exp) {
+  if (!env.TELEGRAM_WEBHOOK_SECRET) return "";
   const sig = bytesToHex(await hmacSha256(
-    textEncoder.encode(env.TELEGRAM_WEBHOOK_SECRET || "dev"),
+    textEncoder.encode(env.TELEGRAM_WEBHOOK_SECRET),
     `mine:${userHash}:${exp}`));
   return `${userHash}.${exp}.${sig}`;
 }
 export async function verifyPersonalSubToken(env, token) {
+  if (!env.TELEGRAM_WEBHOOK_SECRET) return null;
   const m = /^([0-9a-f]{64})\.(\d{10})\.([0-9a-f]{64})$/.exec(String(token || ""));
   if (!m || Number(m[2]) < Date.now() / 1000) return null;
   return (await personalSubToken(env, m[1], m[2])) === token ? m[1] : null;
@@ -1221,12 +1350,14 @@ export async function verifyPersonalSubToken(env, token) {
 // WebApp URL. Reply-keyboard WebApp buttons do not reliably carry
 // initData user identity, so identity must not depend on it alone.
 export async function testSessionToken(env, userHash, exp) {
+  if (!env.TELEGRAM_WEBHOOK_SECRET) return "";
   const sig = bytesToHex(await hmacSha256(
-    textEncoder.encode(env.TELEGRAM_WEBHOOK_SECRET || "dev"),
+    textEncoder.encode(env.TELEGRAM_WEBHOOK_SECRET),
     `test:${userHash}:${exp}`));
   return `${userHash}.${exp}.${sig}`;
 }
 export async function verifyTestSessionToken(env, token) {
+  if (!env.TELEGRAM_WEBHOOK_SECRET) return null;
   const m = /^([0-9a-f]{64})\.(\d{10})\.([0-9a-f]{64})$/.exec(String(token || ""));
   if (!m || Number(m[2]) < Date.now() / 1000) return null;
   return (await testSessionToken(env, m[1], m[2])) === token ? m[1] : null;
@@ -1290,7 +1421,8 @@ export function publicStatus(storeStatus) {
     browserByPattern[pattern] = cur;
   }
   return {
-    ok: true,
+    ok: Boolean(storeStatus),
+    store_available: Boolean(storeStatus),
     proxy_count: storeStatus?.proxy_count || 0,
     proxy_generated_at: storeStatus?.proxy_generated_at || null,
     proxy_channels: storeStatus?.proxy_channels || {},
@@ -1373,14 +1505,16 @@ async function sendProxyPayload(env, chatId, payload, fetchImpl, userId = null) 
       disable_web_page_preview: true,
       reply_markup: item
         ? feedbackKeyboard("proxy", item.channel)
-        : await replyKeyboardForUser(env, userId),
+        : await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
   }
   return { ok: true, action: "proxy", count: items.length };
 }
 
 let proxyRefreshStartedAt = 0;
+let proxyEmptyAt = 0;
 async function sendProxies(env, chatId, fetchImpl, ctx, userId = null) {
+  let attemptedLive = false;
   try {
     const stored = await getStoredProxies(env);
     if (stored?.items?.length) {
@@ -1393,27 +1527,58 @@ async function sendProxies(env, chatId, fetchImpl, ctx, userId = null) {
       }
       return await sendProxyPayload(env, chatId, stored, fetchImpl, userId);
     }
+    // A recent live test that found nothing must not re-run the
+    // ~150s probe batch on every press (spam / rate-limit burn).
+    if (Date.now() - proxyEmptyAt < 10 * 60 * 1000) {
+      return await sendProxyPayload(env, chatId,
+        { items: [], unavailable: 1 }, fetchImpl, userId);
+    }
     // Nothing stored yet (first ever press): test live once, store
     // the result, and every later press is instant.
+    attemptedLive = true;
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "در حال گرفتن آخرین پروکسی‌ها و تست از ایران…",
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     const payload = await refreshProxies(fetchImpl);
+    if (!payload.items?.length) proxyEmptyAt = Date.now();
     await storeProxies(env, payload).catch(() => false);
     return await sendProxyPayload(env, chatId, payload, fetchImpl, userId);
   } catch (_error) {
+    if (attemptedLive) proxyEmptyAt = Date.now();
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم پروکسی‌ها رو بگیرم یا تست کنم. چند دقیقه دیگه دوباره امتحان کن.",
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: false, action: "proxy_error" };
   }
 }
 
+const githubInFlight = new Map();
+const fetchImplIds = new WeakMap();
+let nextFetchImplId = 1;
+function fetchImplId(fetchImpl) {
+  if (!fetchImplIds.has(fetchImpl)) {
+    fetchImplIds.set(fetchImpl, nextFetchImplId++);
+  }
+  return fetchImplIds.get(fetchImpl);
+}
 async function fetchGithubJson(env, filePath, fetchImpl = fetch) {
+  // Concurrent button presses / subs / test batches share one
+  // GitHub fetch (catalog is ~10MB) instead of stampeding it.
+  const key = [fetchImplId(fetchImpl), env.GITHUB_OWNER, env.GITHUB_REPO,
+    env.GITHUB_BRANCH || "main", filePath].join("/");
+  if (githubInFlight.has(key)) return githubInFlight.get(key);
+  const promise = fetchGithubJsonOnce(env, filePath, fetchImpl);
+  githubInFlight.set(key, promise);
+  try { return await promise; }
+  finally {
+    if (githubInFlight.get(key) === promise) githubInFlight.delete(key);
+  }
+}
+async function fetchGithubJsonOnce(env, filePath, fetchImpl = fetch) {
   if (!env.GITHUB_OWNER || !env.GITHUB_REPO || !env.GITHUB_TOKEN) {
     throw new Error("GitHub webhook settings are incomplete");
   }
@@ -1528,14 +1693,17 @@ async function fetchByCountry(env, fetchImpl = fetch) {
 }
 
 async function sendConfigMessages(env, chatId, messages, items, fetchImpl, userId = null) {
+  // Feedback button on a chunk refers to that chunk's first item;
+  // chunks are not always CONFIG_CHUNK_SIZE long (long configs).
+  const groups = chunkGroups(items.map((item, i) => formatConfigEntry(item, i)));
   for (let i = 0; i < messages.length; i += 1) {
-    const item = items[i - 1];
+    const item = i === 0 ? null : items[groups[i - 1]?.[0]];
     await telegram(env, "sendMessage", {
       chat_id: chatId, text: messages[i], parse_mode: "HTML",
       disable_web_page_preview: true,
       reply_markup: item
         ? feedbackKeyboard("config", item.pattern || "unknown")
-        : await replyKeyboardForUser(env, userId),
+        : await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
   }
 }
@@ -1556,7 +1724,7 @@ async function sendLatestTop10(env, chatId, fetchImpl, userId = null) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم آخرین لیست رو از گیت‌هاب بخونم. بعد از اسکن بعدی دوباره امتحان کن.",
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: false, action: "top10_error" };
   }
@@ -1583,13 +1751,13 @@ async function sendTop50(env, chatId, fetchImpl, userId = null) {
     const items = sortTop50Items(payload.items).slice(0, 50);
     const messages = formatTop50Messages(payload);
     if (messages.length) {
-      messages[0] += `\n🔗 لینک ساب همه کانفیگ‌های زنده:\n<code>${escapeHtml(subUrl(env, "all"))}</code>`;
+      messages[0] += `\n🔗 لینک ساب همه کانفیگ‌های زنده:\n<code>${escapeHtml(subUrl(env, "alive"))}</code>`;
     }
     for (let i = 0; i < messages.length; i += 1) {
       await telegram(env, "sendMessage", {
         chat_id: chatId, text: messages[i], parse_mode: "HTML",
         disable_web_page_preview: true,
-        ...(i === 0 ? { reply_markup: await replyKeyboardForUser(env, userId) } : {}),
+        ...(i === 0 ? { reply_markup: await replyKeyboardForUser(env, userId, chatId) } : {}),
       }, fetchImpl);
     }
     return { ok: true, action: "top50", count: items.length,
@@ -1598,7 +1766,7 @@ async function sendTop50(env, chatId, fetchImpl, userId = null) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم آخرین لیست رو از گیت‌هاب بخونم. بعد از اسکن بعدی دوباره امتحان کن.",
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: false, action: "top50_error" };
   }
@@ -1612,13 +1780,17 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "هنوز نتیجه تستی برای اینترنت تو ندارم. اول VPN رو خاموش کن و دکمه «تست از اینترنت من» رو بزن تا کانفیگ‌ها از اینترنت خودت تست بشن؛ بعد این دکمه ۵۰ تای برتر اینترنت تو رو می‌فرسته.",
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: true, action: "mytop50_empty", count: 0 };
   }
   try {
     const payload = await fetchAliveCatalog(env, fetchImpl).catch(() => ({ items: [] }));
-    const byId = new Map((payload.items || []).map((i) => [itemId(i), i]));
+    const byId = new Map();
+    for (const i of payload.items || []) {
+      byId.set(itemId(i), i);
+      if (i?.id) byId.set(String(i.id), i);
+    }
     const cutoff = Date.now() - 14 * 24 * 3600 * 1000;
     const entries = [...stored.top].filter((t) => !t.ts || t.ts >= cutoff)
       .sort((a, b) => a.ms - b.ms)
@@ -1633,23 +1805,27 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
       await telegram(env, "sendMessage", {
         chat_id: chatId,
         text: "کانفیگ‌های تست قبلی‌ت دیگه توی اسکن جدید نیستن. VPN رو خاموش کن و دوباره «تست از اینترنت من» رو بزن.",
-        reply_markup: await replyKeyboardForUser(env, userId),
+        reply_markup: await replyKeyboardForUser(env, userId, chatId),
       }, fetchImpl);
       return { ok: true, action: "mytop50_stale", count: 0 };
     }
     const messages = formatMyTop50Messages(entries, payload.generated_at);
     const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
     const token = await personalSubToken(env, userHash, exp);
-    messages[0] += `\n🔗 لینک ساب فقط کانفیگ‌های قبول‌شده تست تو:\n<code>${escapeHtml(subUrl(env, `mine/${token}`))}</code>`;
+    if (token) {
+      messages[0] += `\n🔗 لینک ساب فقط کانفیگ‌های قبول‌شده تست تو:\n<code>${escapeHtml(subUrl(env, `mine/${token}`))}</code>`;
+    }
+    const groups = chunkGroups(
+      entries.map((e, i) => formatConfigEntry(e.item, i, e.ms)));
     for (let i = 0; i < messages.length; i += 1) {
-      const offset = (i - 1) * CONFIG_CHUNK_SIZE;
+      const group = groups[i - 1] || [];
       await telegram(env, "sendMessage", {
         chat_id: chatId, text: messages[i], parse_mode: "HTML",
         disable_web_page_preview: true,
         reply_markup: i === 0
-          ? await replyKeyboardForUser(env, userId)
+          ? await replyKeyboardForUser(env, userId, chatId)
           : myTop50ChunkKeyboard(
-              entries.slice(offset, offset + CONFIG_CHUNK_SIZE), offset),
+              group.map((j) => entries[j]), group[0] || 0),
       }, fetchImpl);
     }
     return { ok: true, action: "mytop50", count: entries.length };
@@ -1657,7 +1833,7 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم آخرین لیست رو از گیت‌هاب بخونم. بعد از اسکن بعدی دوباره امتحان کن.",
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: false, action: "mytop50_error" };
   }
@@ -1677,27 +1853,28 @@ async function sendSingle(env, chatId, id, fetchImpl, userId = null) {
     }
     if (!item) {
       const payload = await fetchAliveCatalog(env, fetchImpl);
-      item = (payload.items || []).find((i) => itemId(i) === id);
+      item = (payload.items || []).find(
+        (i) => itemId(i) === id || String(i?.id || "") === id);
     }
     if (!item) {
       await telegram(env, "sendMessage", {
         chat_id: chatId,
         text: "این کانفیگ دیگه توی اسکن جدید نیست. دوباره «۵۰ تای برتر اینترنت من» رو بزن (اگه لازم شد تست رو تکرار کن).",
-        reply_markup: await replyKeyboardForUser(env, userId),
+        reply_markup: await replyKeyboardForUser(env, userId, chatId),
       }, fetchImpl);
       return { ok: true, action: "single_missing", count: 0 };
     }
     await telegram(env, "sendMessage", {
       chat_id: chatId, text: formatConfigEntry(item, 0),
       parse_mode: "HTML", disable_web_page_preview: true,
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: true, action: "single", count: 1 };
   } catch (_error) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم این کانفیگ رو بگیرم. چند دقیقه دیگه دوباره امتحان کن.",
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: false, action: "single_error" };
   }
@@ -1706,10 +1883,13 @@ async function sendSingle(env, chatId, id, fetchImpl, userId = null) {
 async function sendCountries(env, chatId, fetchImpl, userId = null, offset = 0) {
   try {
     const payload = await fetchByCountry(env, fetchImpl);
-    const countryCount = Object.keys(payload.countries || {}).length;
+    const countryCount = Object.values(payload.countries || {})
+      .filter((e) => (e?.count ?? e?.items?.length ?? 0) > 0).length;
+    const total = Number(payload.total) || Object.values(payload.counts || {})
+      .reduce((a, b) => a + (Number(b) || 0), 0);
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: `کشور موردنظرت رو انتخاب کن (عدد اول = همه کانفیگ‌های اون کشور، ✅ = زنده تست‌شده؛ مجموع ${payload.total || Object.values(payload.counts || {}).reduce((a, b) => a + b, 0)} کانفیگ در ${countryCount} کشور):`,
+      text: `کشور موردنظرت رو انتخاب کن (عدد اول = همه کانفیگ‌های اون کشور، ✅ = زنده تست‌شده؛ مجموع ${total} کانفیگ در ${countryCount} کشور):`,
       reply_markup: countryKeyboard(payload, offset),
     }, fetchImpl);
     return { ok: true, action: "countries", offset, country_count: countryCount };
@@ -1717,7 +1897,7 @@ async function sendCountries(env, chatId, fetchImpl, userId = null, offset = 0) 
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "لیست کشورها هنوز ساخته نشده؛ بعد از اسکن ساعتی بعدی دوباره دکمه کشورها رو بزن.",
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: false, action: "countries_error" };
   }
@@ -1727,6 +1907,10 @@ async function sendCountry(env, chatId, code, fetchImpl, offset = 0, userId = nu
   try {
     const payload = await fetchByCountry(env, fetchImpl);
     const all = catalogEntryItems(payload.countries?.[code], code);
+    offset = all.length
+      ? Math.min(Math.max(0, Math.floor(offset) || 0),
+                 Math.floor((all.length - 1) / 50) * 50)
+      : 0;
     const items = all.slice(offset, offset + 50);
     const messages = formatCountryMessages(payload, code, offset);
     if (offset === 0 && messages.length) {
@@ -1738,7 +1922,7 @@ async function sendCountry(env, chatId, code, fetchImpl, offset = 0, userId = nu
       await telegram(env, "sendMessage", {
         chat_id: chatId, text: messages[i], parse_mode: "HTML",
         disable_web_page_preview: true,
-        reply_markup: more || await replyKeyboardForUser(env, userId),
+        reply_markup: more || await replyKeyboardForUser(env, userId, chatId),
       }, fetchImpl);
     }
     return { ok: true, action: "country", code, count: items.length,
@@ -1747,7 +1931,7 @@ async function sendCountry(env, chatId, code, fetchImpl, offset = 0, userId = nu
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "فعلاً نتونستم لیست این کشور رو بخونم. بعد از اسکن بعدی دوباره امتحان کن.",
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: false, action: "country_error", code };
   }
@@ -1766,7 +1950,7 @@ async function sendTypes(env, chatId, fetchImpl, userId = null) {
   } catch (_error) {
     await telegram(env, "sendMessage", {
       chat_id: chatId, text: "کاتالوگ روزانه هنوز آماده نیست؛ بعداً دوباره امتحان کن.",
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: false, action: "types_error" };
   }
@@ -1777,6 +1961,10 @@ async function sendType(env, chatId, type, fetchImpl, offset = 0, userId = null)
     const payload = await fetchCatalog(env, fetchImpl);
     const items = catalogAllItems(payload, { type });
     const all = items;
+    offset = all.length
+      ? Math.min(Math.max(0, Math.floor(offset) || 0),
+                 Math.floor((all.length - 1) / 50) * 50)
+      : 0;
     const messages = formatTypeMessages(items, type, offset, payload.generated_at);
     if (offset === 0 && messages.length) {
       messages[0] += `\n🔗 لینک ساب این نوع (کپی کن توی برنامه‌ت):\n<code>${escapeHtml(subUrl(env, `type/${type}`))}</code>`;
@@ -1787,14 +1975,14 @@ async function sendType(env, chatId, type, fetchImpl, offset = 0, userId = null)
       await telegram(env, "sendMessage", {
         chat_id: chatId, text: messages[i], parse_mode: "HTML",
         disable_web_page_preview: true,
-        reply_markup: more || await replyKeyboardForUser(env, userId),
+        reply_markup: more || await replyKeyboardForUser(env, userId, chatId),
       }, fetchImpl);
     }
     return { ok: true, action: "type", type, count: Math.min(50, Math.max(0, all.length - offset)), total: all.length, offset };
   } catch (_error) {
     await telegram(env, "sendMessage", {
       chat_id: chatId, text: "فعلاً نتونستم کاتالوگ رو بخونم. بعداً دوباره امتحان کن.",
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: false, action: "type_error", type };
   }
@@ -1810,12 +1998,24 @@ async function sendStatus(env, chatId, fetchImpl, userId = null) {
     text: formatStatusMessage(top10, storeStatus),
     parse_mode: "HTML",
     disable_web_page_preview: true,
-    reply_markup: await replyKeyboardForUser(env, userId),
+    reply_markup: await replyKeyboardForUser(env, userId, chatId),
   }, fetchImpl);
   return { ok: true, action: "status" };
 }
 
+const seenUpdateIds = new Set();
 export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
+  // Telegram retries webhook deliveries that time out (long proxy /
+  // 50-config sends); without dedupe the user gets everything twice.
+  if (update?.update_id != null) {
+    if (seenUpdateIds.has(update.update_id)) {
+      return { ok: true, ignored: true, duplicate: true };
+    }
+    seenUpdateIds.add(update.update_id);
+    if (seenUpdateIds.size > 1000) {
+      seenUpdateIds.delete(seenUpdateIds.values().next().value);
+    }
+  }
   const message = update?.message;
   const callback = update?.callback_query;
 
@@ -1828,7 +2028,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
       chat_id: chatId,
       text: "سلام! 👋\n\n📶 <b>تست از اینترنت من</b>: VPN رو خاموش کن و تست بگیر؛ قبول‌شده‌ها ذخیره می‌شن.\n🏆 <b>۵۰ تای برتر اینترنت من</b>: بهترین‌های تست خودت + ساب شخصی.\n🌍 <b>کشورها / نوع کانفیگ</b>: همه کانفیگ‌ها با لینک ساب جدا.\n🔌 <b>پروکسی</b>: پروکسی تلگرام تست‌شده از ایران.\n\nدکمه‌های پایین صفحه یا منوی کنار کادر پیام رو بزن:",
       parse_mode: "HTML",
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: true, action: "start" };
   }
@@ -1855,6 +2055,14 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
+    if (message.chat?.type && message.chat.type !== "private") {
+      // Personal list + signed sub link must not leak to a group.
+      await telegram(env, "sendMessage", {
+        chat_id: chatId,
+        text: "«۵۰ تای برتر اینترنت من» رو توی چت خصوصی ربات بزن تا لینک ساب شخصی‌ت اینجا دیده نشه.",
+      }, fetchImpl);
+      return { ok: true, action: "mytop50_private_only" };
+    }
     return sendMyTop50(env, chatId, userId, fetchImpl);
   }
 
@@ -1880,6 +2088,13 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
+    if (message.chat?.type && message.chat.type !== "private") {
+      await telegram(env, "sendMessage", {
+        chat_id: chatId,
+        text: "تست از اینترنت من رو توی چت خصوصی ربات بزن.",
+      }, fetchImpl);
+      return { ok: true, action: "test_private_only" };
+    }
     const testUrl = await testPageUrlForUser(env, userId);
     await telegram(env, "sendMessage", {
       chat_id: chatId,
@@ -1964,7 +2179,13 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
   if (countryListMatch) {
     const chatId = callback.message?.chat?.id;
     const userId = callback.from?.id;
-    if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
+    if (!isAllowed(env, chatId, userId)) {
+      await telegram(env, "answerCallbackQuery", {
+        callback_query_id: callback.id,
+        text: "این ربات برای این چت فعال نیست.", show_alert: true,
+      }, fetchImpl);
+      return { ok: true, ignored: true };
+    }
     await telegram(env, "answerCallbackQuery", {
       callback_query_id: callback.id, text: "کشور‌های بعدی…",
     }, fetchImpl);
@@ -2017,7 +2238,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "راهنما:\n📶 تست از اینترنت من — با VPN خاموش\n🏆 ۵۰ تای برتر اینترنت من — قبول‌شده‌های تست تو\n۵۰ کانفیگ / ۱۰ کانفیگ برتر\n🌍 کشورها — ساب هر کشور\nنوع کانفیگ — ساب Reality/TCP/WS و…\n🔌 پروکسی تلگرام\n📊 وضعیت اسکنر",
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: true, action: "help" };
   }
@@ -2029,11 +2250,17 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: "از دکمه‌های پایین صفحه یا منوی کنار کادر پیام استفاده کن؛ برای راهنما /help رو بزن.",
-      reply_markup: await replyKeyboardForUser(env, userId),
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: true, action: "unknown_text_help" };
   }
 
+  if (callback?.id) {
+    await telegram(env, "answerCallbackQuery", {
+      callback_query_id: callback.id,
+      text: "این دکمه دیگه فعال نیست؛ از دکمه‌های پایین صفحه استفاده کن.",
+    }, fetchImpl);
+  }
   return { ok: true, ignored: true };
 }
 
@@ -2042,19 +2269,33 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
 // Only id/host/port/pattern/name/speed leave the Worker — never
 // config links or credentials.
 export function validTestHost(host) {
-  const h = String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const h = String(host || "").trim().toLowerCase()
+    .replace(/^\[|\]$/g, "").replace(/\.$/, "");
   if (!h || h.length > 253 || h.includes("_")) return "";
-  if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|0\.|169\.254\.)/.test(h)) return "";
   if (h === "localhost" || h.endsWith(".local")) return "";
-  // IPv4 / IPv6 literal
+  // IPv4 / IPv6 literal: only globally routable addresses may be
+  // probed from the user's browser (no LAN/CGNAT/reserved targets).
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
-    return h.split(".").every((p) => Number(p) <= 255) ? h : "";
+    const [a, b] = h.split(".").map(Number);
+    if (!h.split(".").every((p) => Number(p) <= 255)) return "";
+    if (a === 0 || a === 10 || a === 127 || a >= 224
+        || (a === 100 && b >= 64 && b <= 127)
+        || (a === 169 && b === 254)
+        || (a === 172 && b >= 16 && b <= 31)
+        || (a === 192 && (b === 0 || b === 88 || b === 168))
+        || (a === 198 && (b === 18 || b === 19))) return "";
+    return h;
   }
   if (h.includes(":")) {
     if (!/^[0-9a-f:]+$/i.test(h)) return "";
-    if (h === "::1" || h.startsWith("fe8") || h.startsWith("fe9")
+    const groups = h.split(":").filter(Boolean);
+    if (groups.every((g) => /^0+$/.test(g))) return "";
+    if (groups.length && groups.slice(0, -1).every((g) => /^0+$/.test(g))
+        && /^0*1$/.test(groups[groups.length - 1])) return "";
+    if (h.startsWith("fe8") || h.startsWith("fe9")
         || h.startsWith("fea") || h.startsWith("feb")
-        || h.startsWith("fc") || h.startsWith("fd")) return "";
+        || h.startsWith("fc") || h.startsWith("fd")
+        || h.startsWith("ff")) return "";
     return h;
   }
   // Domain: labels + alpha TLD. This rejects the old bug where a
@@ -2070,7 +2311,9 @@ export function parseConfigHostPort(item) {
   // first (URL parsing alone breaks vmess/ss links).
   let host = validTestHost(item?.host);
   let port = Number(item?.port);
-  if (host && port > 0 && port < 65536) return { host, port };
+  if (host && Number.isInteger(port) && port > 0 && port < 65536) {
+    return { host, port };
+  }
   const raw = String(item?.config || "");
   try {
     if (raw.startsWith("vmess://")) {
@@ -2093,7 +2336,8 @@ export function parseConfigHostPort(item) {
       }
     }
   } catch { return null; }
-  return host && port > 0 && port < 65536 ? { host, port } : null;
+  return host && Number.isInteger(port) && port > 0 && port < 65536
+    ? { host, port } : null;
 }
 
 export function extractTestTargets(payload, limit = 500) {
@@ -2283,7 +2527,7 @@ async function loadBatch(){
  $('exit').innerHTML='خروجی اینترنت تو: <b>'+esc(ex.country||'?')+'</b>'+
   (ex.org||ex.asn?' — '+esc(ex.org||('ASN '+ex.asn)):'')+
   (ex.asn&&ex.org?' (ASN '+esc(ex.asn)+')':'');
- $('count').textContent=fa(batch.total||0)+' کانفیگ یکتا از همه منابع برای تست آماده‌ست (دسته‌ای و سریع تست می‌شن).';
+ $('count').textContent=fa(batch.total||0)+' کانفیگ یکتا از همه منابع آماده‌ست'+((batch.total||0)>2000?'؛ توی هر تست ۲۰۰۰ تای اول (زنده‌ها جلوتر) تست می‌شن.':' (دسته‌ای و سریع تست می‌شن).');
  if(ex.country&&ex.country!=='IR'){
   $('exit').innerHTML+='<br><span class="bad">⚠️ خروجی تو ایران نیست (VPN روشنه؟)؛ نتیجه ثبت نمی‌شه. VPN رو خاموش کن و صفحه رو دوباره باز کن.</span>';
   $('start').disabled=true;return false;}
@@ -2321,7 +2565,7 @@ $('start').onclick=async function(){
  if(running)return;
  running=true;$('start').disabled=true;$('start').textContent='در حال تست… ⏳';
  $('progressCard').hidden=false;$('resultsCard').hidden=false;$('stats').hidden=false;
- var okList=[];var done=0;var offset=0;var personal=false;var stored=0;var passedById={};var personalSub='';var pendingReports=[];
+ var okList=[];var done=0;var offset=0;var personal=false;var authNote='';var stored=0;var passedById={};var personalSub='';var pendingReports=[];
  var initData=getInitData();
  if(!initData&&!sessionToken)$('status').innerHTML='<span class="bad">⚠️ این صفحه از داخل ربات باز نشده؛ نتیجه شخصی ذخیره نمی‌شه.</span>';
  else $('status').textContent='در حال تست…';
@@ -2346,6 +2590,7 @@ async function report(reports){
    headers:{'content-type':'application/json'},
    body:JSON.stringify({initData:initData,token:sessionToken,reports:reports.map(function(r){
     return {id:r.id,ref:r.ref,pattern:r.pattern,outcome:r.outcome,ms:r.ms};})})})).json();
+   if(res.auth_note)authNote=res.auth_note;
    if(res.personal){personal=true;stored=res.stored_count||stored;
     if(res.personal_sub_url)personalSub=res.personal_sub_url;
     (res.passed||[]).forEach(function(x){passedById[x.id]=x;});renderPassed();}
@@ -2378,7 +2623,7 @@ async function report(reports){
   }
   $('status').innerHTML=personal
    ?'✅ تموم شد! '+fa(stored)+' کانفیگ قبول‌شده ذخیره شد و پایین همین صفحه با دکمه کپی و لینک ساب اومده؛ توی ربات هم دکمه «۵۰ تای برتر اینترنت من» همونا رو می‌فرسته.'
-   :'✅ تموم شد و آمار کلی ثبت شد. برای لیست شخصی، این صفحه رو از دکمه «تست از اینترنت من» داخل ربات باز کن.';
+   :(authNote==='token_expired'?'✅ تموم شد ولی لینک تستت منقضی شده بود و نتیجه شخصی ذخیره نشد؛ توی ربات /start رو بزن تا دکمه تست تازه بشه و دوباره تست بگیر.':'✅ تموم شد و آمار کلی ثبت شد. برای لیست شخصی، این صفحه رو از دکمه «تست از اینترنت من» داخل ربات باز کن.');
  }catch(e){$('status').innerHTML='<span class="bad">خطا در تست ('+esc(e&&e.message||e)+')؛ دوباره امتحان کن.</span>';}
  $('start').textContent='تست دوباره 🔄';$('start').disabled=false;running=false;batch=null;
 };
@@ -2394,9 +2639,10 @@ export async function handleTestBatch(request, env, fetchImpl = fetch) {
     asn: request.cf?.asn ? String(request.cf.asn) : "",
     org: request.cf?.asOrganization || "" };
   const url = new URL(request.url);
-  const offset = Math.max(0, Number(url.searchParams.get("offset")) || 0);
+  const offset = Math.max(0,
+    Math.floor(Number(url.searchParams.get("offset"))) || 0);
   const limit = Math.min(500, Math.max(1,
-    Number(url.searchParams.get("limit")) || 300));
+    Math.floor(Number(url.searchParams.get("limit"))) || 300));
   try {
     const catalog = await fetchCatalog(env, fetchImpl);
     let all = extractCatalogTestTargets(catalog);
@@ -2415,7 +2661,13 @@ export async function handleTestBatch(request, env, fetchImpl = fetch) {
 
 export async function handleTestReport(request, env, fetchImpl = fetch) {
   let body;
-  try { body = await request.json(); } catch {
+  try {
+    const text = await request.text();
+    if (text.length > 262144) {
+      return Response.json({ ok: false }, { status: 413, headers: CORS });
+    }
+    body = JSON.parse(text);
+  } catch {
     return Response.json({ ok: false }, { status: 400, headers: CORS });
   }
   let reports = (Array.isArray(body?.reports) ? body.reports : [])
@@ -2445,7 +2697,11 @@ export async function handleTestReport(request, env, fetchImpl = fetch) {
   if (reports.some((r) => r.outcome === "ok" && !r.config)) {
     try {
       const payload = await fetchAliveCatalog(env, fetchImpl);
-      const byId = new Map((payload.items || []).map((i) => [itemId(i), i]));
+      const byId = new Map();
+      for (const i of payload.items || []) {
+        byId.set(itemId(i), i);
+        if (i?.id) byId.set(String(i.id), i);
+      }
       reports = reports.map((r) => {
         if (r.outcome !== "ok" || r.config) return r;
         const item = byId.get(r.id);
@@ -2484,11 +2740,13 @@ export async function handleTestReport(request, env, fetchImpl = fetch) {
   if (personal) {
     const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
     const token = await personalSubToken(env, userHash, exp);
-    personalSubUrl = subUrl(env, `mine/${token}`);
+    if (token) personalSubUrl = subUrl(env, `mine/${token}`);
   }
+  const authNote = !userHash && body?.token ? "token_expired" : "";
   return Response.json({ ok: res.ok, recorded: data.recorded ?? reports.length,
                          personal,
                          stored_count: data.stored_count || 0,
+                         auth_note: authNote,
                          personal_sub_url: personalSubUrl,
                          passed: personal ? reports
                            .filter((r) => r.outcome === "ok" && r.config)
@@ -2504,23 +2762,31 @@ export default {
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    if (request.method === "GET" && url.pathname === "/status.json") {
-      return Response.json(publicStatus(await getStoreStatus(env)));
+    const path = url.pathname.length > 1
+      ? url.pathname.replace(/\/+$/, "") : url.pathname;
+    const headOnly = request.method === "HEAD";
+    const stripBody = (res) => headOnly
+      ? new Response(null, { status: res.status, headers: res.headers })
+      : res;
+    if ((request.method === "GET" || headOnly) && path === "/status.json") {
+      return stripBody(Response.json(publicStatus(await getStoreStatus(env))));
     }
-    if (request.method === "GET" && url.pathname.startsWith("/sub/")) {
-      return handleSubscription(request, env);
+    if ((request.method === "GET" || headOnly) && path.startsWith("/sub/")) {
+      return stripBody(await handleSubscription(request, env));
     }
-    if (request.method === "GET" && url.pathname === "/test") {
-      return new Response(testPageHtml(), {
-        headers: { "content-type": "text/html; charset=utf-8" } });
+    if ((request.method === "GET" || headOnly) && path === "/test") {
+      return stripBody(new Response(testPageHtml(), {
+        headers: { "content-type": "text/html; charset=utf-8",
+          "cache-control": "private, no-store",
+          "referrer-policy": "no-referrer" } }));
     }
-    if (request.method === "GET" && url.pathname === "/api/test-batch") {
+    if (request.method === "GET" && path === "/api/test-batch") {
       return handleTestBatch(request, env);
     }
-    if (request.method === "OPTIONS" && url.pathname.startsWith("/api/test-")) {
+    if (request.method === "OPTIONS" && path.startsWith("/api/test-")) {
       return new Response(null, { headers: CORS });
     }
-    if (request.method === "POST" && url.pathname === "/api/test-report") {
+    if (request.method === "POST" && path === "/api/test-report") {
       return handleTestReport(request, env);
     }
     if (request.method === "GET") {
@@ -2532,15 +2798,26 @@ export default {
       return new Response("Method not allowed", { status: 405 });
     }
     const expectedSecret = env.TELEGRAM_WEBHOOK_SECRET || "";
-    if (expectedSecret) {
-      const actual = request.headers.get("x-telegram-bot-api-secret-token") || "";
-      if (actual !== expectedSecret) {
-        return new Response("Forbidden", { status: 403 });
-      }
+    if (!expectedSecret) {
+      // Fail closed: without the secret anyone could POST forged
+      // updates impersonating any user and harvest personal subs.
+      return new Response("Webhook secret not configured", { status: 503 });
+    }
+    const actual = request.headers.get("x-telegram-bot-api-secret-token") || "";
+    let diff = actual.length ^ expectedSecret.length;
+    for (let i = 0; i < expectedSecret.length; i += 1) {
+      diff |= expectedSecret.charCodeAt(i) ^ (actual.charCodeAt(i) || 0);
+    }
+    if (diff !== 0) {
+      return new Response("Forbidden", { status: 403 });
     }
     let update;
     try {
-      update = await request.json();
+      const text = await request.text();
+      if (text.length > 1000000) {
+        return new Response("Payload too large", { status: 413 });
+      }
+      update = JSON.parse(text);
     } catch (_error) {
       return new Response("Bad JSON", { status: 400 });
     }

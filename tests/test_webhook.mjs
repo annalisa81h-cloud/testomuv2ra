@@ -49,6 +49,11 @@ import {
   testSessionToken,
   verifyTestSessionToken,
   fetchCatalog,
+  chunkGroups,
+  itemId,
+  verifyPersonalSubToken,
+  validTestHost,
+  setupBotMenu,
 } from "../telegram_webhook/worker.js";
 import { createHmac } from "node:crypto";
 
@@ -114,6 +119,7 @@ async function fakeFetch(url, options = {}) {
 
 const env = {
   TELEGRAM_BOT_TOKEN: "test-token",
+  TELEGRAM_WEBHOOK_SECRET: "test-webhook-secret",
   GITHUB_TOKEN: "github-test-token",
   GITHUB_OWNER: "owner",
   GITHUB_REPO: "repo",
@@ -1009,3 +1015,391 @@ console.log("full user-flow tests passed");
   assert.equal(kb3.inline_keyboard.flat().filter((b) => b.callback_data.startsWith("country:")).length, 26);
 }
 console.log("country pagination tests passed");
+
+// --- QA audit regressions ---
+{
+  // chunkGroups reflects length-based splits, not a fixed stride.
+  assert.deepEqual(chunkGroups(["a".repeat(2000), "b".repeat(2000), "c"]),
+    [[0], [1, 2]]);
+  // Long scanner ids must keep single: callback_data <= 64 bytes.
+  const longId = itemId({ id: "a".repeat(64), config: "vless://u@h.example.com:443#x" });
+  assert.ok(("single:" + longId).length <= 64);
+  assert.equal(parseSingleCallback("single:" + longId), longId);
+  // Proxy message with missing tcp stats must not crash.
+  assert.match(formatProxyMessages({ items: [{
+    channel: "iRoProxy", link: "https://t.me/proxy?server=x&port=443&secret=aa",
+    tcp: null, tls: null }] }).join("\n"), /\?\/\?/);
+  // Public status must not claim ok when the store is unavailable.
+  assert.equal(publicStatus(null).ok, false);
+  assert.equal(publicStatus(null).store_available, false);
+  // Tokens fail closed without the webhook secret.
+  const uh = await hashUserId(1, "");
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  assert.equal(await personalSubToken({}, uh, exp), "");
+  assert.equal(await testSessionToken({}, uh, exp), "");
+  assert.equal(await verifyPersonalSubToken({}, `${uh}.${exp}.${"0".repeat(64)}`), null);
+  assert.equal(await verifyTestSessionToken({}, `${uh}.${exp}.${"0".repeat(64)}`), null);
+  // subUrl encodes the unknown-country code; route accepts it.
+  assert.match(subUrl({}, "??"), /\/sub\/%3F%3F$/);
+  const qqCatalog = { generated_at: "g", total: 1, countries: {
+    "??": { code: "??", name_fa: "نامشخص", flag: "", count: 1, alive_count: 1,
+      links: "vless://u@qq.example.com:443#q", flags: "2", types: "1" } } };
+  const qqFetch = async () => new Response(JSON.stringify(qqCatalog), { status: 200 });
+  const qqEnv = { GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t" };
+  const qqRes = await handleSubscription(
+    new Request("https://x/sub/%3F%3F"), qqEnv, qqFetch);
+  assert.equal(qqRes.headers.get("x-config-count"), "1");
+  const malformed = await handleSubscription(
+    new Request("https://x/sub/%E0%A4%A"), qqEnv, qqFetch);
+  assert.equal(malformed.status, 404);
+  // Catalog compact format: blank lines / CRLF must not shift flags.
+  const blanky = catalogEntryItems({ code: "DE", name_fa: "آلمان", flag: "",
+    links: "vless://u@a.example.com:443#1\r\n\r\nvless://u@b.example.com:443#2",
+    flags: "002", types: "111" }, "DE");
+  assert.equal(blanky.length, 2);
+  assert.equal(blanky[1].alive, true);
+  assert.ok(!blanky[0].config.includes("\r"));
+  // Old items-format entries get country fields filled from entry.
+  const filled = catalogEntryItems({ code: "DE", name_fa: "آلمان", flag: "🇩🇪",
+    items: [{ config: "vless://u@a.example.com:443#1", alive: true }] }, "DE");
+  assert.equal(filled[0].country_code, "DE");
+  assert.equal(filterSubscriptionItems(filled, { country: "DE" }).length, 1);
+  // Country page: alive first even if scanner order is not, and
+  // stale offsets clamp to the last page.
+  const unsorted = { generated_at: "g", countries: { DE: {
+    code: "DE", name_fa: "آلمان", flag: "🇩🇪", count: 2, alive_count: 1,
+    links: "vless://u@dead.example.com:443#d\nvless://u@alive.example.com:443#a",
+    flags: "02", types: "11" } } };
+  const countryText = formatCountryMessages(unsorted, "DE").join("\n");
+  assert.ok(countryText.indexOf("alive.example.com")
+    < countryText.indexOf("dead.example.com"));
+  const many = { generated_at: "g", countries: { DE: {
+    code: "DE", name_fa: "آلمان", flag: "", count: 60, alive_count: 0,
+    links: Array.from({ length: 60 },
+      (_, i) => `vless://u@h${i}.example.com:443#${i}`).join("\n"),
+    flags: "0".repeat(60), types: "1".repeat(60) } } };
+  assert.match(formatCountryMessages(many, "DE", 9999)[0], /51 تا 60 از 60/);
+  const typeItems = Array.from({ length: 60 }, (_, i) => ({
+    id: `t${i}`, alive: true, type: "reality",
+    config: `vless://u@h${i}.example.com:443#${i}`, display_name: `c${i}` }));
+  assert.match(formatTypeMessages(typeItems, "reality", 9999)[0], /51 تا 60 از 60/);
+  // Country keyboard stale offset clamps instead of empty keyboard.
+  const countries = {};
+  for (let i = 0; i < 106; i += 1) {
+    const code = String.fromCharCode(65 + Math.floor(i / 26))
+      + String.fromCharCode(65 + (i % 26));
+    countries[code] = { code, name_fa: code, flag: "", count: 106 - i, items: [] };
+  }
+  const clampedKb = countryKeyboard({ countries }, 9999);
+  assert.ok(clampedKb.inline_keyboard.flat()
+    .some((b) => b.callback_data.startsWith("country:")));
+  assert.ok(JSON.stringify(clampedKb).includes("countrylist:40"));
+  // setupBotMenu: one failing call must not block the other.
+  const menuCalls = [];
+  const menuFetch = async (url) => {
+    menuCalls.push(String(url));
+    return String(url).includes("setMyCommands")
+      ? { ok: false, status: 400, json: async () => ({ ok: false }) }
+      : { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  assert.equal(await setupBotMenu({ TELEGRAM_BOT_TOKEN: "t" }, menuFetch, 1), false);
+  assert.ok(menuCalls.some((u) => u.includes("setChatMenuButton")));
+}
+console.log("qa unit regressions passed");
+
+{
+  // Duplicate webhook delivery (Telegram retry) is ignored.
+  const sent = [];
+  const dupFetch = async (url, options = {}) => {
+    sent.push({ url: String(url), options });
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const dupEnv = { TELEGRAM_BOT_TOKEN: "t", TELEGRAM_WEBHOOK_SECRET: "s" };
+  const upd = { update_id: 987654321,
+    message: { text: "/help", chat: { id: 5, type: "private" }, from: { id: 6 } } };
+  assert.equal((await handleUpdate(upd, dupEnv, dupFetch)).action, "help");
+  const again = await handleUpdate(upd, dupEnv, dupFetch);
+  assert.equal(again.duplicate, true);
+  assert.equal(sent.filter((c) => c.url.includes("sendMessage")).length, 1);
+
+  // 429 retry body must not carry internal fields.
+  const bodies429 = [];
+  let first429 = true;
+  const fetch429 = async (url, options = {}) => {
+    bodies429.push(JSON.parse(options.body));
+    if (first429) {
+      first429 = false;
+      return { ok: false, status: 429, json: async () => ({
+        ok: false, parameters: { retry_after: 0 } }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  await handleUpdate({ message: { text: "/help",
+    chat: { id: 5, type: "private" }, from: { id: 6 } } }, dupEnv, fetch429);
+  assert.equal(bodies429.length, 2);
+  assert.ok(!("__retried" in bodies429[1]));
+
+  // Failed answerCallbackQuery must not block the requested action.
+  const topPayload = { generated_at: "g", items: Array.from({ length: 10 },
+    (_, i) => ({ id: `c${i}`, display_name: `c${i}`,
+      config: `vless://u@h${i}.example.com:443#${i}`,
+      pattern: i < 5 ? "plain_domain_sni" : "ss",
+      latency_ms: 50, speed_mbps: 10, alive: true })) };
+  const sent2 = [];
+  const fetchAns = async (url, options = {}) => {
+    const u = String(url); sent2.push({ url: u, options });
+    if (u.includes("answerCallbackQuery")) {
+      return { ok: false, status: 400, json: async () => ({ ok: false }) };
+    }
+    if (u.includes("api.github.com")) {
+      return { ok: true, status: 200, json: async () => topPayload };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const ghEnv = { ...dupEnv, GITHUB_OWNER: "o", GITHUB_REPO: "r",
+    GITHUB_TOKEN: "t" };
+  const topRes = await handleUpdate({ callback_query: { id: "q1",
+    data: "top10", from: { id: 6 }, message: { chat: { id: 5 } } } },
+    ghEnv, fetchAns);
+  assert.equal(topRes.action, "top10");
+  // Feedback pattern follows the chunk's first item (item 6 = ss).
+  const fbData = sent2.filter((c) => c.url.includes("sendMessage"))
+    .map((c) => JSON.parse(c.options.body)
+      .reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data)
+    .filter(Boolean);
+  assert.deepEqual(fbData, ["fb:config:plain_domain_sni:ok", "fb:config:ss:ok"]);
+
+  // Unknown callback + disallowed countrylist still get an answer.
+  sent2.length = 0;
+  const unknown = await handleUpdate({ callback_query: { id: "q2",
+    data: "bogus", from: { id: 6 }, message: { chat: { id: 5 } } } },
+    ghEnv, fetchAns);
+  assert.equal(unknown.ignored, true);
+  assert.ok(sent2.some((c) => c.url.includes("answerCallbackQuery")));
+  sent2.length = 0;
+  const denied = await handleUpdate({ callback_query: { id: "q3",
+    data: "countrylist:40", from: { id: 6 }, message: { chat: { id: 5 } } } },
+    { ...ghEnv, ALLOWED_CHAT_IDS: "111" }, fetchAns);
+  assert.equal(denied.ignored, true);
+  assert.ok(sent2.some((c) => c.url.includes("answerCallbackQuery")));
+
+  // Group chats: no signed token in keyboard, personal features private-only.
+  const groupSent = [];
+  const groupFetch = async (url, options = {}) => {
+    groupSent.push({ url: String(url), options });
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const groupChat = { id: -100123, type: "supergroup" };
+  await handleUpdate({ message: { text: "/start", chat: groupChat,
+    from: { id: 6 } } }, dupEnv, groupFetch);
+  const startBody = JSON.parse(groupSent
+    .find((c) => c.url.includes("sendMessage")).options.body);
+  const testBtn = startBody.reply_markup.keyboard.flat()
+    .find((b) => b.text === "تست از اینترنت من");
+  assert.equal(testBtn.web_app, undefined);
+  assert.equal((await handleUpdate({ message: { text: "/test",
+    chat: groupChat, from: { id: 6 } } }, dupEnv, groupFetch)).action,
+    "test_private_only");
+  assert.equal((await handleUpdate({ message: { text: "/mine",
+    chat: groupChat, from: { id: 6 } } }, dupEnv, groupFetch)).action,
+    "mytop50_private_only");
+}
+console.log("qa update regressions passed");
+
+{
+  // My-top50 single buttons align with actual (length-split) chunks.
+  const storage = new Map();
+  const store = new ProxyStore({ storage: {
+    get: async (k) => storage.get(k), put: async (k, v) => storage.set(k, v) } });
+  const userHash = await hashUserId(42, "wh");
+  storage.set(`user:${userHash}`, { top: Array.from({ length: 5 }, (_, i) => ({
+    id: `cfg${i}`, ms: 50 + i, ts: Date.now(),
+    config: `vless://u@h${i}.example.com:443?x=${"a".repeat(1100)}#${i}`,
+    name: `c${i}` })) });
+  const sent = [];
+  const flowFetch = async (url, options = {}) => {
+    if (String(url).includes("api.github.com")) {
+      return { ok: true, status: 200, json: async () => ({
+        generated_at: "g", items: [], alive_pool: [], speed_pool: [] }) };
+    }
+    sent.push({ url: String(url), options });
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const envM = { TELEGRAM_BOT_TOKEN: "t", TELEGRAM_WEBHOOK_SECRET: "wh",
+    GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t",
+    PROXY_STORE: { idFromName: () => "id", get: () => ({
+      fetch: (url, options = {}) => store.fetch(new Request(url, options)) }) } };
+  const mine = await handleUpdate({ message: {
+    text: "۵۰ تای برتر اینترنت من", chat: { id: 7, type: "private" },
+    from: { id: 42 } } }, envM, flowFetch);
+  assert.equal(mine.count, 5);
+  const bodies = sent.filter((c) => c.url.includes("sendMessage"))
+    .map((c) => JSON.parse(c.options.body));
+  let buttonCount = 0;
+  for (const body of bodies.slice(1)) {
+    for (const row of body.reply_markup.inline_keyboard) {
+      buttonCount += 1;
+      const idx = row[0].callback_data.replace("single:cfg", "");
+      assert.ok(body.text.includes(`h${idx}.example.com`),
+        `button cfg${idx} must be in its own message chunk`);
+    }
+  }
+  assert.equal(buttonCount, 5);
+
+  // DO: retest refreshes ts (keeps better ms); legacy entries expire.
+  const storage2 = new Map();
+  const store2 = new ProxyStore({ storage: {
+    get: async (k) => storage2.get(k), put: async (k, v) => storage2.set(k, v) } });
+  const uh2 = "b".repeat(64);
+  storage2.set(`user:${uh2}`, {
+    updated_at: new Date(Date.now() - 20 * 86400e3).toISOString(),
+    top: [
+      { id: "keep", ms: 10, ts: Date.now() - 13 * 86400e3,
+        config: "vless://u@k.example.com:443#k" },
+      { id: "legacy", ms: 20, config: "vless://u@l.example.com:443#l" },
+    ] });
+  await store2.fetch(new Request("https://x/browser-report", {
+    method: "POST", body: JSON.stringify({ asn: "1", user_hash: uh2,
+      reports: [{ id: "keep", pattern: "unknown", outcome: "ok", ms: 99,
+        config: "vless://u@k.example.com:443#k" }] }) }));
+  const merged = storage2.get(`user:${uh2}`).top;
+  assert.deepEqual(merged.map((t) => t.id), ["keep"]);
+  assert.equal(merged[0].ms, 10);
+  assert.ok(Date.now() - merged[0].ts < 60000);
+  // DO latest: thinner PUT must not overwrite fuller fresh list.
+  const mkLatest = (n) => new Request("https://x/latest", { method: "PUT",
+    body: JSON.stringify({ generated_at: new Date().toISOString(),
+      items: Array.from({ length: n }, () => ({ channel: "x" })) }) });
+  await store2.fetch(mkLatest(2));
+  const kept = await (await store2.fetch(mkLatest(1))).json();
+  assert.equal(kept.kept_previous, true);
+  assert.equal(storage2.get("latest").items.length, 2);
+
+  // Concurrent subscriptions share one GitHub catalog fetch.
+  let ghCalls = 0;
+  const catalog = { generated_at: "g", total: 1, countries: { DE: {
+    code: "DE", name_fa: "آلمان", flag: "", count: 1, alive_count: 1,
+    links: "vless://u@de.example.com:443#d", flags: "2", types: "1" } } };
+  const countingFetch = async () => {
+    ghCalls += 1;
+    return new Response(JSON.stringify(catalog), { status: 200 });
+  };
+  const envG = { GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t" };
+  const [r1, r2] = await Promise.all([
+    handleSubscription(new Request("https://x/sub/DE"), envG, countingFetch),
+    handleSubscription(new Request("https://x/sub/DE"), envG, countingFetch),
+  ]);
+  assert.equal(r1.status, 200); assert.equal(r2.status, 200);
+  assert.equal(ghCalls, 1);
+
+  // Empty personal sub is a clear 404, not an empty 200.
+  const uh3 = await hashUserId(9, "wh");
+  storage.set(`user:${uh3}`, { top: [] });
+  const exp3 = Math.floor(Date.now() / 1000) + 3600;
+  const tok3 = await personalSubToken(envM, uh3, exp3);
+  const emptyMine = await handleSubscription(
+    new Request(`https://x/sub/mine/${tok3}`), envM);
+  assert.equal(emptyMine.status, 404);
+  assert.equal(emptyMine.headers.get("x-config-count"), "0");
+
+  // Test-report: oversized body 413; expired token noted.
+  const big = new Request("https://x/api/test-report", { method: "POST",
+    body: JSON.stringify({ reports: [], pad: "x".repeat(300000) }) });
+  big.cf = { country: "IR", asn: 1 };
+  assert.equal((await handleTestReport(big, envM)).status, 413);
+  const expiredTok = `${uh3}.${Math.floor(Date.now() / 1000) - 10}.${"0".repeat(64)}`;
+  const expReq = new Request("https://x/api/test-report", { method: "POST",
+    body: JSON.stringify({ token: expiredTok, reports: [] }) });
+  expReq.cf = { country: "IR", asn: 1 };
+  const expData = await (await handleTestReport(expReq, envM)).json();
+  assert.equal(expData.auth_note, "token_expired");
+  assert.equal(expData.personal, false);
+
+  // Test-batch floors fractional offset/limit.
+  const batchCatalog = { generated_at: "g", total: 3, countries: { DE: {
+    code: "DE", name_fa: "آلمان", flag: "", count: 3, alive_count: 3,
+    links: [0, 1, 2].map((i) => `vless://u@h${i}.example.com:443#${i}`).join("\n"),
+    flags: "222", types: "111" } } };
+  const batchRes = await handleTestBatch(
+    new Request("https://x/api/test-batch?offset=1.9&limit=1.9"), envG,
+    async () => new Response(JSON.stringify(batchCatalog), { status: 200 }));
+  const batchData = await batchRes.json();
+  assert.equal(batchData.offset, 1);
+  assert.equal(batchData.targets.length, 1);
+  assert.equal(batchData.next_offset, 2);
+}
+console.log("qa store/sub regressions passed");
+
+{
+  // Default fetch: webhook fails closed without secret; HEAD /test.
+  const worker = (await import("../telegram_webhook/worker.js")).default;
+  const noSecret = await worker.fetch(new Request("https://x/", {
+    method: "POST", body: "{}" }), {}, {});
+  assert.equal(noSecret.status, 503);
+  const wrongSecret = await worker.fetch(new Request("https://x/", {
+    method: "POST", body: "{}",
+    headers: { "x-telegram-bot-api-secret-token": "nope" } }),
+    { TELEGRAM_WEBHOOK_SECRET: "right" }, {});
+  assert.equal(wrongSecret.status, 403);
+  const head = await worker.fetch(
+    new Request("https://x/test", { method: "HEAD" }), {}, {});
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), "");
+  assert.equal(head.headers.get("referrer-policy"), "no-referrer");
+  const slash = await worker.fetch(
+    new Request("https://x/test/"), {}, {});
+  assert.equal(slash.status, 200);
+  assert.match(await slash.text(), /تست کانفیگ/);
+}
+console.log("qa routing regressions passed");
+
+// Empty live proxy result is cooldown-cached, not re-probed per press.
+{
+  let channelFetches = 0;
+  const emptyFetch = async (url) => {
+    if (String(url).startsWith("https://t.me/s/")) {
+      channelFetches += 1;
+      return { ok: true, status: 200, text: async () => "<html></html>",
+        json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const envP = { TELEGRAM_BOT_TOKEN: "t", TELEGRAM_WEBHOOK_SECRET: "s" };
+  const press = () => handleUpdate({ message: { text: "پروکسی",
+    chat: { id: 5, type: "private" }, from: { id: 6 } } }, envP, emptyFetch);
+  assert.equal((await press()).count, 0);
+  const afterFirst = channelFetches;
+  assert.ok(afterFirst > 0);
+  assert.equal((await press()).count, 0);
+  assert.equal(channelFetches, afterFirst);
+}
+console.log("qa proxy cooldown regression passed");
+
+{
+  // /sub/alive excludes untested configs (top50 header promise).
+  const catalog = { generated_at: "g", total: 2, countries: { DE: {
+    code: "DE", name_fa: "آلمان", flag: "", count: 2, alive_count: 1,
+    links: "vless://u@alive.example.com:443#a\nvless://u@dead.example.com:443#d",
+    flags: "20", types: "11" } } };
+  const envG = { GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t" };
+  const fetchMock = async () => new Response(JSON.stringify(catalog), { status: 200 });
+  const aliveRes = await handleSubscription(
+    new Request("https://x/sub/alive"), envG, fetchMock);
+  assert.equal(aliveRes.headers.get("x-config-count"), "1");
+  assert.ok(!Buffer.from(await aliveRes.text(), "base64").toString()
+    .includes("dead.example.com"));
+  const allRes = await handleSubscription(
+    new Request("https://x/sub/all"), envG, fetchMock);
+  assert.equal(allRes.headers.get("x-config-count"), "2");
+  // Test-host hardening: CGNAT/reserved/loopback forms rejected,
+  // trailing-dot domains accepted.
+  assert.equal(validTestHost("100.64.1.1"), "");
+  assert.equal(validTestHost("224.0.0.1"), "");
+  assert.equal(validTestHost("0:0:0:0:0:0:0:1"), "");
+  assert.equal(validTestHost("example.com."), "example.com");
+  assert.equal(parseConfigHostPort(
+    { host: "example.com", port: 443.5, config: "vless://u@example.com:443#x" }).port, 443);
+}
+console.log("qa alive-sub/host regressions passed");
+assert.match(testPageHtml(), /token_expired/);
+console.log("qa auth-note page regression passed");

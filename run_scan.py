@@ -32,6 +32,7 @@ import base64
 import bisect
 import socket
 import datetime
+import gzip
 import hashlib
 import html
 import ipaddress
@@ -55,7 +56,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-final-23"
+SCAN_VERSION = "2026-12-26-catalog-gzip-24"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -4326,6 +4327,26 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     by_country_text = json.dumps(
         by_country, ensure_ascii=False, separators=(",", ":")) + chr(10)
     txt_text = format_latest_top10_text(payload)
+    # Full deduped catalog (all ~77k configs) rides gzip+base64 in
+    # latest_top10.txt, which the deployed workflow commits every
+    # scan (latest_by_country.json is not committed by it, 404).
+    # The laptop tester downloads this file and extracts the block
+    # between the markers to ping-test EVERY config locally.
+    _all_links = []
+    _seen_links = set()
+    for _entry in (by_country.get("countries") or {}).values():
+        for _link in str(_entry.get("links") or "").split("\n"):
+            _link = _link.strip()
+            if _link and _link not in _seen_links:
+                _seen_links.add(_link)
+                _all_links.append(_link)
+    if _all_links:
+        _blob = base64.b64encode(gzip.compress(
+            "\n".join(_all_links).encode(), compresslevel=6)).decode()
+        txt_text += ("\n#CATALOG-GZIP-BEGIN count=%d\n" % len(_all_links)
+                     + "\n".join(_blob[i:i + 100]
+                                 for i in range(0, len(_blob), 100))
+                     + "\n#CATALOG-GZIP-END\n")
     speed_pool = build_latest_speed_pool_payload(
         speed_pool_results if speed_pool_results is not None
         else (qualified_pool if qualified_pool is not None else top10),

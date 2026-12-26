@@ -1,22 +1,24 @@
-۱۰ کانفیگ برتر — 2026-12-26T12:49:39+00:00
+۱۰ کانفیگ برتر — 2026-12-26T13:06:19+00:00
 معیار: وصل‌شدن از ایران، بعد سرعت اندازه‌گیری‌شده
 
 
-1. 🇺🇸 آمریکا 1 — iran_home_ok — 1262ms — 34.62 Mbps
-vless://2785c8cb-a8c9-4233-a59f-ce43cf9b3a91@aws17-c3e7.ir-learn.com:443?path=/Cpanel/Api/Logs/key=t2pbubf3irftgbja1x7eh2o9i52nh6mi8z19uoz5p4jo5423x8550yywrdf3yove&security=tls&alpn=http/1.1&encryption=none&insecure=0&fp=chrome&type=ws&allowInsecure=0&sni=aws17-c3e7.ir-learn.com#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%201
-2. 🇨🇦 کانادا 2 — iran_home_ok — 1370ms — 27.83 Mbps
-vless://117a1ac9-67ed-4857-afe0-b71e36df2e1c@aws12-4383.ir-learn.com:443?path=/Cpanel/Api/Logs/key=sw7wa5hd23h6tpdg5zyyjhz29te2p1kubcufs7bati9w26sxmad21onibouzqu39&security=tls&alpn=http/1.1&encryption=none&insecure=0&host=aws12-4383.ir-learn.com&fp=chrome&type=ws&allowInsecure=0&sni=aws12-4383.ir-learn.com#%F0%9F%87%A8%F0%9F%87%A6%20%DA%A9%D8%A7%D9%86%D8%A7%D8%AF%D8%A7%202
-3. 🇨🇦 کانادا 3 — iran_home_ok — 1216ms — 27.37 Mbps
-vless://96ef3729-5154-4be4-a050-92e7f1d7088e@aws48-a255.ir-learn.com:443?encryption=none&type=ws&security=tls&path=%2FCpanel%2FApi%2FLogs%2Fkey%3Dr8324wmvfdr2r5jzl5sd0dhxwu19h6dlpdw3xztiay6crnxjsblm2wo6bhhryulu&sni=aws48-a255.ir-learn.com&alpn=http%2F1.1&fp=chrome&insecure=1&allowInsecure=1#%F0%9F%87%A8%F0%9F%87%A6%20%DA%A9%D8%A7%D9%86%D8%A7%D8%AF%D8%A7%203
-4. 🇺🇸 آمریکا 4 — iran_home_ok — 1249ms — 21.00 Mbps
-vless://9015c509-fcfe-46b9-b417-cebac4a0273b@aws36-dec3.ir-learn.com:443?path=%2FCpanel%2FApi%2FLogs%2Fkey%3Dai6vmhp33s654tgkqkt6iswsb1v3p4my2ootmzy8tpuo7wuxc5j18t30a5aldjud&security=tls&alpn=http%2F1.1&encryption=none&insecure=0&fp=chrome&type=ws&allowInsecure=0&sni=aws36-dec3.ir-learn.com#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%204
-5. 🇬🇧 بریتانیا 5 — iran_home_ok — 1496ms — 10.04 Mbps
-vless://576e7234-470e-4fef-b094-6d1ddad49d35@aws49-1d3e.ir-learn.com:443?security=tls&encryption=none&fp=chrome&type=ws&sni=aws49-1d3e.ir-learn.com&host=aws49-1d3e.ir-learn.com&path=%2FCpanel%2FApi%2FLogs%2Fkey%3Da6v18wfw23q4e7e60juzjt2nhfqre1mh0ak05aw5egfkeezk1p598t4orqyylbyo&alpn=http%2F1.1#%F0%9F%87%AC%F0%9F%87%A7%20%D8%A8%D8%B1%DB%8C%D8%AA%D8%A7%D9%86%DB%8C%D8%A7%205
-6. 🇳🇬 نیجریه 6 — iran_home_ok — 4303ms — 9.05 Mbps
-vless://55bd4521-3f45-4749-9855-6f37d0140984@196.196.149.4:443?mode=gun&security=reality&encryption=none&pbk=1NW9DQLSRIp0w5yRRxl6MIBwfG9N_qFC_wmOeLxZRy8&fp=chrome&type=grpc&serviceName=fbff9296e4c2&sni=ec5a2bg.es2.hopnode.icu&sid=5bdc33e6167b1475#%F0%9F%87%B3%F0%9F%87%AC%20%D9%86%DB%8C%D8%AC%D8%B1%DB%8C%D9%87%206
-7. 🇸🇬 سنگاپور 7 — iran_home_ok — 1185ms — 7.33 Mbps
-vless://54a84681-99f5-4cff-b42a-832746b0877d@104.18.99.69:443?security=tls&sni=xx.jimobenpao.com&alpn=http/1.1&fp=&type=ws&path=/&host=xx.jimobenpao.com&packetEncoding=xudp&encryption=none#%F0%9F%87%B8%F0%9F%87%AC%20%D8%B3%D9%86%DA%AF%D8%A7%D9%BE%D9%88%D8%B1%207
-8. 🇳🇱 هلند 8 — iran_home_ok — 1441ms — 7.32 Mbps
-vless://cda0862a-0f87-4be9-8ed8-1d0c9e382839@13.141.37.212:443?fp=firefox&mode=gun&pbk=zbz--PMjcIC4Ggr3j-ibDf0fzXRTj0lM_HzjPJyMkVE&security=reality&serviceName=5b79e8a94241&sid=50a749f0eccb628c&sni=15b171g.nl7.h1clayd.click&type=grpc#%F0%9F%87%B3%F0%9F%87%B1%20%D9%87%D9%84%D9%86%D8%AF%208
-9. 🇸🇪 سوئد 9 — iran_home_ok — 3006ms — 3.74 Mbps
-vless://42ec63f5-f550-4d66-b2f7-2151020dca14@37.32.40.85:15230?security=tls&amp;alpn=h2%2Chttp%2F1.1&amp;encryption=none&amp;insecure=0&amp;headerType=&amp;fp=chrome&amp;ech=AF7%2BDQBaAAAgACBHOpbCBMIlUVdmIPtipACZliWn1FL8SbuwSlxJiKoCJgAkAAEAAQABAAIAAQADAAIAAQACAAIAAgADAAMAAQADAAIAAwADAAszNy4zMi40MC44NQAA&amp;type=tcp&amp;allowInsecure=0&amp;sni=37.32.40.85#%F0%9F%87%B8%F0%9F%87%AA%20%D8%B3%D9%88%D8%A6%D8%AF%209
+1. 🇸🇬 سنگاپور 1 — iran_home_ok — 1696ms — 5.92 Mbps
+vless://59413788-5d3f-4860-8fbb-d411b82cb4eb@onhit.shalanax.com:443?type=tcp&security=tls&headerType=none&insecure=1&alpn=h2%2Chttp%2F1.1&sni=teams.microsoft.com&encryption=none&allowInsecure=1&fp=chrome#%F0%9F%87%B8%F0%9F%87%AC%20%D8%B3%D9%86%DA%AF%D8%A7%D9%BE%D9%88%D8%B1%201
+2. 🇫🇮 فنلاند 2 — iran_home_ok — 2058ms — 8.02 Mbps
+vless://VnexVpn@s.vnexjet.ir:9443?fp=chrome&security=tls&sni=s.vnexjet.ir&type=tcp#%F0%9F%87%AB%F0%9F%87%AE%20%D9%81%D9%86%D9%84%D8%A7%D9%86%D8%AF%202
+3. 🇸🇪 سوئد 3 — iran_home_ok — 3308ms — 0.75 Mbps
+vless://42ec63f5-f550-4d66-b2f7-2151020dca14@37.32.40.85:15230?security=tls&amp;alpn=h2%2Chttp%2F1.1&amp;encryption=none&amp;insecure=0&amp;headerType=&amp;fp=chrome&amp;ech=AF7%2BDQBaAAAgACBHOpbCBMIlUVdmIPtipACZliWn1FL8SbuwSlxJiKoCJgAkAAEAAQABAAIAAQADAAIAAQACAAIAAgADAAMAAQADAAIAAwADAAszNy4zMi40MC44NQAA&amp;type=tcp&amp;allowInsecure=0&amp;sni=37.32.40.85#%F0%9F%87%B8%F0%9F%87%AA%20%D8%B3%D9%88%D8%A6%D8%AF%203
+4. 🇩🇪 آلمان 4 — iran_home_ok — 1386ms — 6.21 Mbps
+vless://03fcc618-b93d-6796-6aed-8a38c975d581@216.106.187.170:443?encryption=none&type=tcp&security=tls&headerType=none&sni=kuruish.org&fp=chrome&spx=/?TELEGRAM--B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub-B2Hub--TELEGRAM&insecure=1&allowInsecure=1#%F0%9F%87%A9%F0%9F%87%AA%20%D8%A2%D9%84%D9%85%D8%A7%D9%86%204
+5. 🇮🇩 اندونزی 5 — iran_home_ok — 1999ms — 5.30 Mbps
+vless://d50a4001-5263-4e79-be17-9a8e39aa2bcc@23.27.98.35:443?flow=xtls-rprx-vision&fp=chrome&security=tls&sni=ins.burmy.xyz&type=tcp#%F0%9F%87%AE%F0%9F%87%A9%20%D8%A7%D9%86%D8%AF%D9%88%D9%86%D8%B2%DB%8C%205
+6. 🇩🇪 آلمان 6 — iran_home_ok — 2135ms — 0.65 Mbps
+vless://d3ef4b75-1bd6-4e0f-9c85-f30acd846006@194.77.69.247:443?security=tls&encryption=none&insecure=0&host=%2F%3F&headerType=none&fp=firefox&type=tcp&allowInsecure=0&flow=xtls-rprx-vision&sni=de11.hagrid-connected.com#%F0%9F%87%A9%F0%9F%87%AA%20%D8%A2%D9%84%D9%85%D8%A7%D9%86%206
+7. 🇸🇬 سنگاپور 7 — iran_home_ok — 649ms — 0.60 Mbps
+trojan://WvH8ooM9hom4KOOJHFJz1x5umE0aV4R0@43.156.36.253:443/?type=tcp&security=tls&sni=43.156.36.253&allowInsecure=1&fp=chrome#%F0%9F%87%B8%F0%9F%87%AC%20%D8%B3%D9%86%DA%AF%D8%A7%D9%BE%D9%88%D8%B1%207
+8. 🇺🇸 آمریکا 8 — iran_home_ok — 1085ms — 40.70 Mbps
+vmess://eyJhZGQiOiIzOC44Ni4xMzUuMTgzIiwiYWlkIjoiMCIsImFscG4iOm51bGwsImZwIjpudWxsLCJob3N0IjoiIiwiaWQiOiI1YzA0MGYxZC00NWRiLTQzYmQtOGQ0Ni1lNDk1MGU0MzM3MzUiLCJuYW1lIjoiVVMg8J+HuvCfh7ggfCBAUmF5ZGlrYWx4IHwgQ0Q2NjVEIiwibmV0IjoidGNwIiwicGF0aCI6Ii8iLCJwb3J0IjoxMjcwLCJwcyI6IvCfh7rwn4e4INii2YXYsduM2qnYpyA4Iiwic2N5IjoiYXV0byIsInNuaSI6InhtZmhscHkuY29tIiwidGxzIjoidGxzIiwidHlwZSI6bnVsbCwidiI6bnVsbH0=#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%208
+9. 🇺🇸 آمریکا 9 — iran_home_ok — 1094ms — 28.36 Mbps
+vmess://eyJ2IjpudWxsLCJwcyI6IvCfh7rwn4e4INii2YXYsduM2qnYpyA5IiwiYWRkIjoiMzguMTA3LjIyNi4xNDQiLCJwb3J0IjoxMjcwLCJpZCI6IjVjMDQwZjFkLTQ1ZGItNDNiZC04ZDQ2LWU0OTUwZTQzMzczNSIsImFpZCI6IjAiLCJzY3kiOiJhdXRvIiwibmV0IjoidGNwIiwidHlwZSI6bnVsbCwiaG9zdCI6IiIsImFscG4iOm51bGwsInBhdGgiOiIvIiwidGxzIjoidGxzIiwic25pIjoieG1maGxweS5jb20iLCJmcCI6bnVsbCwibmFtZSI6IlVTIPCfh7rwn4e4IHwgQFJheWRpa2FseCB8IDcyMzEyRSJ9#%F0%9F%87%BA%F0%9F%87%B8%20%D8%A2%D9%85%D8%B1%DB%8C%DA%A9%D8%A7%209
+10. 🇬🇧 بریتانیا 10 — iran_home_ok — 1448ms — 12.42 Mbps
+vless://576e7234-470e-4fef-b094-6d1ddad49d35@aws49-1d3e.ir-learn.com:443?security=tls&encryption=none&fp=chrome&type=ws&sni=aws49-1d3e.ir-learn.com&host=aws49-1d3e.ir-learn.com&path=%2FCpanel%2FApi%2FLogs%2Fkey%3Da6v18wfw23q4e7e60juzjt2nhfqre1mh0ak05aw5egfkeezk1p598t4orqyylbyo&alpn=http%2F1.1#%F0%9F%87%AC%F0%9F%87%A7%20%D8%A8%D8%B1%DB%8C%D8%AA%D8%A7%D9%86%DB%8C%D8%A7%2010

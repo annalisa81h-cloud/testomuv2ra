@@ -53,27 +53,27 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-rolling-pool-9"
+SCAN_VERSION = "2026-12-26-full-coverage-10"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
 # run < ~10 minutes; DEADLINE_SECONDS is the hard guard (job
 # timeout is 25 minutes). Stage sub-deadlines keep a slow stage 1
 # from starving the stage-3 clean hunt.
-TCP_CONCURRENCY = 800
-TCP_TIMEOUT = 1.5
-TCP_DEADLINE_SECONDS = 3 * 60
-TUNNEL_WORKERS = 50
-STAGE1_TUNNEL_TIMEOUT = 8
+TCP_CONCURRENCY = 1000
+TCP_TIMEOUT = 1.2
+TCP_DEADLINE_SECONDS = 4 * 60
+TUNNEL_WORKERS = 80
+STAGE1_TUNNEL_TIMEOUT = 6
 STAGE3_TUNNEL_TIMEOUT = 10
-STAGE1_CAP = 4500       # prioritised TCP survivors tunnel-tested
-STAGE1_DEADLINE_SECONDS = 8 * 60
+STAGE1_CAP = 12000      # tunnel-test (nearly) ALL TCP-alive configs
+STAGE1_DEADLINE_SECONDS = 13 * 60
 FINALIST_CAP = 60       # legacy first-batch size / compatibility
 QUALIFICATION_POOL_CAP = 1500  # plain-first, country-filling batches
 QUALIFICATION_BATCH_SIZE = 60  # speed-test batch size
 QUALIFICATION_TARGET = 80  # qualified pool for top10+countries
 QUALIFICATION_PLAIN_TARGET = 40  # plain qualified before stopping
-QUALIFICATION_RESERVE_SECONDS = 9 * 60
+QUALIFICATION_RESERVE_SECONDS = 7 * 60
 SOURCE_STAGE1_MIN = 40  # reserved tunnel slots per source, if alive
 SPEED_WORKERS = 20
 SPEED_TIMEOUT = 8
@@ -82,7 +82,7 @@ SPEED_RETRY_MAX_BYTES = 256 * 1024
 SPEED_RETRY_TIMEOUT = 6
 SPEED_RETRY_CAP = 60
 SPEED_DEADLINE_SECONDS = 180
-DEADLINE_SECONDS = 20 * 60
+DEADLINE_SECONDS = 22 * 60  # workflow timeout is 25 min
 TOP_N = 10
 IRAN_TOP_N = 5          # Iran-source section shown first in Telegram
 # Stage-1 tunnel slots reserved for Iran sources (CNT-Cafe,
@@ -1007,7 +1007,10 @@ def select_stage1(alive, cap=STAGE1_CAP,
         take(res)
     for res in ordered:
         take(res)
-    return [r for r in ordered if id(r) in chosen]
+    chosen_list = [r for r in ordered if id(r) in chosen]
+    return sorted(chosen_list,
+                  key=lambda r: (pattern_tier(r.config),
+                                 stage1_order_key(r)))
 
 
 def finalist_order_key(res):
@@ -3823,6 +3826,8 @@ def main(argv=None):
         if ok:
             alive.append(res)
     funnel["tcp_alive"] = len(alive)
+    funnel["tcp_tested"] = len(tcp)
+    funnel["dedup"] = len(configs)
     selected = select_stage1(alive)
     log("Stage 1: %d TCP alive of %d checked, tunnel-testing %d "
         "prioritised (%d Iran-source configs in reserved slots; "
@@ -3843,6 +3848,9 @@ def main(argv=None):
         results[id(res.config)] = res
     working = [r for r in results.values() if r.tunnel_ok]
     funnel["working"] = len(working)
+    funnel["tunnel_tested"] = len(stage1)
+    funnel["tunnel_ok"] = len(working)
+    funnel["tunnel_selected"] = len(selected)
     # Plain shapes first so exit-IP dedup keeps the plain copy of a
     # server over a Reality/WS copy sharing the exit IP.
     working.sort(key=lambda r: (pattern_tier(r.config),
@@ -3951,6 +3959,9 @@ def main(argv=None):
     funnel["pool_sources"] = qualification.get("pool_sources")
     funnel["qualification"] = qualification
     funnel["qualified"] = qualification["qualified"]
+    funnel["iran_probed"] = (qualification["gp_checked"]
+                             + qualification["iran_checked"]
+                             + (qualification.get("cho_checked") or 0))
     funnel["qualification_batches"] = qualification["batches"]
     funnel["speed_tested"] = qualification["speed_tested"]
     funnel["speed_ok"] = qualification["speed_ok"]

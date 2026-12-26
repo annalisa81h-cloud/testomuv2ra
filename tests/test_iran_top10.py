@@ -1027,3 +1027,16 @@ class CheckHostOneTests(unittest.TestCase):
             [res], [res], opener=limited, sleep_fn=lambda s: None,
             log_fn=lambda m: None)
         self.assertTrue(stats["rate_limited"])
+
+
+class FullCoverageTests(unittest.TestCase):
+    def test_caps_cover_all_alive_and_plain_first(self):
+        self.assertGreaterEqual(run_scan.STAGE1_CAP, 10000)
+        self.assertGreaterEqual(run_scan.TUNNEL_WORKERS, 80)
+        self.assertLessEqual(run_scan.DEADLINE_SECONDS, 22 * 60)
+        plain = make_plain("plain-0", iran="home")
+        other = make_result("other-0", latency=1)
+        selected = run_scan.select_stage1([other, plain], cap=10,
+                                          iran_reserve=0)
+        self.assertEqual(len(selected), 2)
+        self.assertIs(selected[0], plain)

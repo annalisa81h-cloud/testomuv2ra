@@ -23,15 +23,24 @@
 // Telegram updates. This Worker is the always-on piece that reads
 // latest_top10.json from the private repo and sends the latest stored
 // configs when the bottom button (or an old inline button) is pressed.
-// Pressing the button never starts a new scan.
+// Pressing the config button never starts a new scan. Proxies are
+// precomputed every 6 hours by the cron trigger (scheduled
+// handler) into the PROXY_STORE Durable Object; the proxy button
+// serves the stored list instantly.
 
 const CALLBACK_DATA = "top10";
 const BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر";
 const PROXY_BUTTON_TEXT = "پروکسی";
 const PROXY_CHANNELS = ["lazzzyturtle", "iMTProto", "proxy_teIegram", "iRoProxy"];
 const PROXY_CANDIDATE_LIMIT = 40;
-const PROXY_CACHE_TTL_MS = 10 * 60 * 1000;
-let proxyCache = null;
+// Proxies are precomputed by the Worker's cron trigger every 6
+// hours and stored in a Durable Object, so the button answers
+// instantly. A stored list older than this is served immediately
+// while a background refresh runs.
+const PROXY_STALE_MS = 6.5 * 60 * 60 * 1000;
+// Bootstrap seed injected only into the deployed copy on first
+// deploy; the Durable Object is the durable store afterwards.
+const SEED_PROXIES = null;
 
 export function inlineKeyboard() {
   // Kept so inline buttons on old hourly messages still work after
@@ -349,14 +358,27 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch) {
            unavailable: tested.filter((p) => !p.tcp).length };
 }
 
+export function proxyAgeText(generatedAt, now = Date.now()) {
+  const at = Date.parse(generatedAt || "");
+  if (!Number.isFinite(at)) return "";
+  const mins = Math.max(0, Math.round((now - at) / 60000));
+  if (mins < 2) return "همین الان تست شدن";
+  if (mins < 60) return `${mins} دقیقه پیش تست شدن`;
+  const hours = Math.floor(mins / 60);
+  const rest = mins % 60;
+  return rest ? `${hours} ساعت و ${rest} دقیقه پیش تست شدن`
+              : `${hours} ساعت پیش تست شدن`;
+}
+
 export function formatProxyMessages(result) {
-  const items = result.selected || [];
+  const items = result.selected || result.items || [];
   if (!items.length) {
     return [result.rateLimited || result.unavailable
       ? "تست پروکسی از ایران موقتاً در دسترس نیست؛ چند دقیقه دیگه دوباره دکمه پروکسی رو بزن."
       : "از آخرین پروکسی‌های کانال‌ها هیچ‌کدوم از پروب‌های ایران تأیید نشدن. بعداً دوباره امتحان کن."];
   }
-  const messages = [`🔌 <b>${items.length} پروکسی تأییدشده از ایران</b>\nروی هر لینک بزن تا در تلگرام وصل بشه:`];
+  const age = proxyAgeText(result.generated_at);
+  const messages = [`🔌 <b>${items.length} پروکسی تأییدشده از ایران</b>${age ? `\n${age}` : ""}\nروی هر لینک بزن تا در تلگرام وصل بشه:`];
   items.forEach((p, i) => {
     const latency = p.tcp?.latency != null ? ` — ${Math.round(p.tcp.latency)}ms` : "";
     const tls = p.tls?.tested ? ` — TLS ${p.tls.ok}/${p.tls.tested}` : "";
@@ -379,32 +401,103 @@ async function fetchChannelProxies(fetchImpl) {
   return byChannel;
 }
 
-async function sendProxies(env, chatId, fetchImpl) {
-  await telegram(env, "sendMessage", {
-    chat_id: chatId,
-    text: "در حال گرفتن آخرین پروکسی‌ها و تست از ایران…",
-    reply_markup: replyKeyboard(),
-  }, fetchImpl);
+export async function refreshProxies(fetchImpl = fetch) {
+  const byChannel = await fetchChannelProxies(fetchImpl);
+  const candidates = balancedProxyCandidates(byChannel);
+  const result = candidates.length
+    ? await testProxiesFromIran(candidates, fetchImpl)
+    : { selected: [], tested: 0, passing: 0, rateLimited: false, unavailable: 0 };
+  return {
+    generated_at: new Date().toISOString(),
+    items: result.selected.map((p) => ({
+      channel: p.channel, link: p.link, iranScope: p.iranScope,
+      tcp: p.tcp, tls: p.tls || null, score: p.score,
+    })),
+    tested: result.tested, passing: result.passing,
+    rateLimited: result.rateLimited, unavailable: result.unavailable || 0,
+  };
+}
+
+// Durable Object holding the latest precomputed proxy list.
+export class ProxyStore {
+  constructor(state) { this.state = state; }
+  async fetch(request) {
+    if (request.method === "PUT") {
+      const payload = await request.json();
+      await this.state.storage.put("latest", payload);
+      return Response.json({ ok: true, count: payload.items?.length || 0 });
+    }
+    const payload = await this.state.storage.get("latest");
+    if (!payload) return Response.json({ ok: false }, { status: 404 });
+    return Response.json(payload);
+  }
+}
+
+function proxyStoreStub(env) {
+  if (!env.PROXY_STORE) return null;
+  return env.PROXY_STORE.get(env.PROXY_STORE.idFromName("latest"));
+}
+
+export async function getStoredProxies(env) {
+  const stub = proxyStoreStub(env);
+  if (stub) {
+    try {
+      const res = await stub.fetch("https://proxy-store/latest");
+      if (res.ok) return await res.json();
+    } catch { /* fall through to seed */ }
+  }
+  return SEED_PROXIES;
+}
+
+export async function storeProxies(env, payload) {
+  const stub = proxyStoreStub(env);
+  if (!stub || !payload?.items?.length) return false;
+  const res = await stub.fetch("https://proxy-store/latest", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return res.ok;
+}
+
+export async function handleScheduled(env, fetchImpl = fetch) {
+  const payload = await refreshProxies(fetchImpl);
+  // Keep the previous list if this run found nothing confirmed.
+  const stored = await storeProxies(env, payload);
+  return { ok: true, count: payload.items.length, stored };
+}
+
+async function sendProxyPayload(env, chatId, payload, fetchImpl) {
+  for (const text of formatProxyMessages(payload)) {
+    await telegram(env, "sendMessage", {
+      chat_id: chatId, text, parse_mode: "HTML",
+      disable_web_page_preview: true, reply_markup: replyKeyboard(),
+    }, fetchImpl);
+  }
+  return { ok: true, action: "proxy", count: payload.items?.length || 0 };
+}
+
+async function sendProxies(env, chatId, fetchImpl, ctx) {
   try {
-    let result;
-    const useCache = fetchImpl === fetch;
-    if (useCache && proxyCache && Date.now() - proxyCache.at < (proxyCache.ttl ?? PROXY_CACHE_TTL_MS)) {
-      result = proxyCache.result;
-    } else {
-      const byChannel = await fetchChannelProxies(fetchImpl);
-      const candidates = balancedProxyCandidates(byChannel);
-      result = candidates.length
-        ? await testProxiesFromIran(candidates, fetchImpl)
-        : { selected: [], tested: 0, passing: 0, rateLimited: false };
-      if (useCache) proxyCache = { at: Date.now(), result, ttl: result.selected.length ? PROXY_CACHE_TTL_MS : 60000 };
+    const stored = await getStoredProxies(env);
+    if (stored?.items?.length) {
+      const ageMs = Date.now() - Date.parse(stored.generated_at || 0);
+      if (!(ageMs < PROXY_STALE_MS) && ctx?.waitUntil) {
+        // Serve instantly, refresh in the background for next time.
+        ctx.waitUntil(handleScheduled(env, fetchImpl).catch(() => {}));
+      }
+      return await sendProxyPayload(env, chatId, stored, fetchImpl);
     }
-    for (const text of formatProxyMessages(result)) {
-      await telegram(env, "sendMessage", {
-        chat_id: chatId, text, parse_mode: "HTML",
-        disable_web_page_preview: true, reply_markup: replyKeyboard(),
-      }, fetchImpl);
-    }
-    return { ok: true, action: "proxy", count: result.selected.length };
+    // Nothing stored yet (first ever press): test live once, store
+    // the result, and every later press is instant.
+    await telegram(env, "sendMessage", {
+      chat_id: chatId,
+      text: "در حال گرفتن آخرین پروکسی‌ها و تست از ایران…",
+      reply_markup: replyKeyboard(),
+    }, fetchImpl);
+    const payload = await refreshProxies(fetchImpl);
+    await storeProxies(env, payload).catch(() => false);
+    return await sendProxyPayload(env, chatId, payload, fetchImpl);
   } catch (_error) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
@@ -457,7 +550,7 @@ async function sendLatestTop10(env, chatId, fetchImpl) {
   }
 }
 
-export async function handleUpdate(update, env, fetchImpl = fetch) {
+export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
   const message = update?.message;
   const callback = update?.callback_query;
 
@@ -486,7 +579,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
-    return sendProxies(env, chatId, fetchImpl);
+    return sendProxies(env, chatId, fetchImpl, ctx);
   }
 
   // Old inline buttons on earlier hourly messages.
@@ -512,7 +605,10 @@ export async function handleUpdate(update, env, fetchImpl = fetch) {
 }
 
 export default {
-  async fetch(request, env) {
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(handleScheduled(env).catch(() => {}));
+  },
+  async fetch(request, env, ctx) {
     if (request.method === "GET") {
       return new Response("Iran config scanner webhook is running.", {
         headers: { "content-type": "text/plain; charset=utf-8" },
@@ -535,7 +631,7 @@ export default {
       return new Response("Bad JSON", { status: 400 });
     }
     try {
-      await handleUpdate(update, env);
+      await handleUpdate(update, env, fetch, ctx);
     } catch (_error) {
       // Return 200 after a handler failure so Telegram does not retry
       // the same update repeatedly; details stay out of the response.

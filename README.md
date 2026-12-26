@@ -34,10 +34,11 @@
 - پیام ساعتی تلگرام فقط تعداد را می‌گوید؛ مثل:
   `✅ اسکن انجام شد / تعداد کانفیگ‌ها: 10`
 - دکمه‌های ثابت **«دریافت ۱۰ کانفیگ برتر»** و **«پروکسی»** پایین چت
-  تلگرام قرار می‌گیرند. دکمه پروکسی آخرین پیام‌های کانال‌های
-  lazzzyturtle، iMTProto، proxy_teIegram و iRoProxy را می‌خواند،
-  پروکسی‌های MTProto را استخراج و با پروب‌های اینترنت خانگی ایران
-  (Globalping) تست می‌کند و حداکثر ۱۰ پروکسی تأییدشده می‌فرستد؛
+  تلگرام قرار می‌گیرند. پروکسی‌ها هر ۶ ساعت با cron trigger خود
+  Worker از آخرین پیام‌های کانال‌های lazzzyturtle، iMTProto،
+  proxy_teIegram و iRoProxy خوانده، با پروب‌های اینترنت خانگی
+  ایران (Globalping) تست و در Durable Object ذخیره می‌شوند؛ دکمه
+  «پروکسی» لیست ذخیره‌شده را فوری و با سن تست می‌فرستد.
   secret پروکسی هرگز برای API تست ارسال نمی‌شود.
 - `state.json` برای حافظه/تشخیص اسکن.
 - خروجی‌های کامل در Artifacts همان اجرای GitHub.
@@ -334,8 +335,12 @@ handshake success (Globalping HTTPS measurement, host/port/SNI
 only). Reality TCP is capped at 4 of the top 10 when alternatives
 exist; TLS WS/gRPC/HTTPUpgrade/XHTTP and Trojan rank ahead.
 
-Known-good configs on the user's ISP were plain VLESS TCP+TLS on
-443 to a domain with matching SNI and h2/http1.1 ALPN. That shape
-now ranks first and reserves up to 45% of the finalist pool;
-Reality-to-IP with borrowed SNI is penalised and Reality TCP is
-capped at 2 of the top 10 when alternatives exist.
+Known-good configs on the user's ISP are plain TCP+TLS (not
+Reality): domain with matching SNI on 443, and bare IP with no SNI
+on a high port. A 2026-12-26 list of 9 (mostly WS/TLS, 2 gRPC
+Reality) had only the plain TCP+TLS entry working, so plain
+TCP+TLS now ranks first, reserves up to 60% of the finalist pool,
+WS/gRPC are demoted to diversity fill, and the shown list caps
+Reality at 2, WS-family at 3, gRPC at 2, TLS transports at 4, and
+any transport+security+host-type+port-class bucket at 4 when
+alternatives exist.

@@ -634,5 +634,55 @@ class IranTop10Tests(unittest.TestCase):
         self.assertEqual(
             empty, "✅ اسکن انجام شد\nتعداد کانفیگ‌ها: 0\n")
 
+    def test_plain_tcp_tls_ip_no_sni_beats_ws_and_reality(self):
+        plain = make_result("plain-ip", iran="home", speed=5,
+                            host="203.0.113.30")
+        plain.config.port = 15230
+        plain.config.params = {"security": "tls", "type": "tcp"}
+        ws = make_result("ws-tls", iran="home", speed=90,
+                         host="cdn.example.com")
+        ws.config.params = {"security": "tls", "type": "ws",
+                            "sni": "cdn.example.com",
+                            "host": "cdn.example.com", "fp": "chrome"}
+        reality = make_result("reality2", iran="home", speed=90,
+                              host="203.0.113.31")
+        reality.config.params = {"security": "reality", "type": "tcp",
+                                 "sni": "www.example.com",
+                                 "flow": "xtls-rprx-vision"}
+        self.assertTrue(run_scan.is_plain_tcp_tls(plain.config))
+        self.assertEqual(run_scan.config_pattern_class(plain.config),
+                         "plain_tcp_tls")
+        self.assertGreater(run_scan.iran_reachability_score(plain.config),
+                           run_scan.iran_reachability_score(ws.config) + 40)
+        ranked = run_scan.sort_usable([ws, reality, plain])
+        self.assertEqual(ranked[0].config.name, "plain-ip")
+
+    def test_top_diversity_caps_ws_when_plain_exists(self):
+        items = []
+        for i in range(10):
+            r = make_result(f"cap-ws-{i}", iran="home", speed=90 - i,
+                            host=f"cdn{i}.example.com")
+            r.config.params = {"security": "tls", "type": "ws",
+                               "sni": f"cdn{i}.example.com",
+                               "host": f"cdn{i}.example.com"}
+            items.append(r)
+        for i in range(10):
+            r = make_result(f"cap-plain-{i}", iran="home", speed=20 - i,
+                            host=f"203.0.113.{50 + i}")
+            r.config.port = 8443 + i
+            r.config.params = {"security": "tls", "type": "tcp"}
+            items.append(r)
+        for i, r in enumerate(items):
+            r.exit_ip = f"198.51.100.{i + 1}"
+            r.ip_asn = f"AS{65100 + i} Example"
+        shown, _ = run_scan.select_top(items, limit=10)
+        self.assertEqual(len(shown), 10)
+        ws_count = sum(1 for r in shown
+                       if run_scan.config_transport(r.config) == "ws")
+        self.assertLessEqual(ws_count, run_scan.TOP_MAX_WS)
+        plain_count = sum(1 for r in shown
+                          if run_scan.is_plain_tcp_tls(r.config))
+        self.assertGreaterEqual(plain_count, 6)
+
 if __name__ == "__main__":
     unittest.main()

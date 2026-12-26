@@ -9,6 +9,8 @@ import {
   handleUpdate,
   inlineKeyboard,
   replyKeyboard,
+  handleScheduled,
+  proxyAgeText,
   isAllowed,
 } from "../telegram_webhook/worker.js";
 
@@ -230,3 +232,67 @@ assert.match(
   assert.ok(proxyCalls.some((c) => c.url.includes("api.globalping.io")));
 }
 console.log("proxy webhook tests passed");
+
+// --- Precomputed proxies: stored list served instantly ---
+{
+  assert.match(proxyAgeText(new Date(Date.now() - 2 * 3600e3).toISOString()), /2 ساعت/);
+  let storedPayload = {
+    generated_at: new Date().toISOString(),
+    items: [{ channel: "iRoProxy", link: "https://t.me/proxy?server=x.example&port=443&secret=aa",
+              iranScope: "eyeball", tcp: { ok: 3, tested: 3, latency: 70 }, tls: null }],
+  };
+  const fakeStore = {
+    idFromName: () => "id",
+    get: () => ({
+      fetch: async (url, options = {}) => {
+        if (options.method === "PUT") {
+          storedPayload = JSON.parse(options.body);
+          return { ok: true, json: async () => ({ ok: true }) };
+        }
+        return { ok: true, json: async () => storedPayload };
+      },
+    }),
+  };
+  const storeEnv = { ...env, PROXY_STORE: fakeStore };
+  const instantCalls = [];
+  async function instantFetch(url, options = {}) {
+    instantCalls.push(String(url));
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
+  const instant = await handleUpdate({
+    message: { text: "پروکسی", chat: { id: 123 }, from: { id: 456 } },
+  }, storeEnv, instantFetch);
+  assert.equal(instant.action, "proxy");
+  assert.equal(instant.count, 1);
+  // No channel fetch / probe test on button press.
+  assert.ok(!instantCalls.some((u) => u.includes("t.me/s/") || u.includes("globalping")));
+
+  // Scheduled refresh fetches channels, tests, and stores.
+  async function schedFetch(url, options = {}) {
+    const u = String(url);
+    if (u.startsWith("https://t.me/s/")) {
+      const channel = u.split("/").pop();
+      const html = [1, 2, 3].map((n) =>
+        `<a href="https://t.me/proxy?server=${channel}${n}.example&port=443&secret=${"44".repeat(16)}">p</a>`
+      ).join("");
+      return { ok: true, status: 200, text: async () => html, json: async () => ({}) };
+    }
+    if (u.includes("api.globalping.io") && options.method === "POST") {
+      return { ok: true, status: 201, json: async () => ({ id: "m2", probesCount: 3 }) };
+    }
+    if (u.includes("api.globalping.io")) {
+      return { ok: true, status: 200, json: async () => ({
+        status: "finished",
+        results: [0, 1, 2].map(() => ({ result: {
+          status: "finished", stats: { rcv: 2 }, timings: [{ rtt: 60 }],
+        } })),
+      }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
+  const sched = await handleScheduled(storeEnv, schedFetch);
+  assert.equal(sched.count, 10);
+  assert.equal(sched.stored, true);
+  assert.equal(storedPayload.items.length, 10);
+}
+console.log("precomputed proxy tests passed");

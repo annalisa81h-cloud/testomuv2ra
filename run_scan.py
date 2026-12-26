@@ -53,7 +53,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-domain-tls-pattern-3"
+SCAN_VERSION = "2026-12-26-plain-tcp-tls-diversity-4"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -126,6 +126,11 @@ GLOBALPING_PROBES = 5
 GLOBALPING_TLS_MAX = 15
 GLOBALPING_TLS_PROBES = 3
 TOP_MAX_REALITY_TCP = 2
+TOP_MAX_REALITY = 2       # any Reality transport
+TOP_MAX_WS = 3            # WS-family share of shown list
+TOP_MAX_GRPC = 2
+TOP_MAX_TLS_TRANSPORT = 4  # ws/grpc/httpupgrade/xhttp combined
+TOP_MAX_PATTERN_BUCKET = 4  # same transport+security+host-type+port-class
 GLOBALPING_WORKERS = 3
 GLOBALPING_DEADLINE_SECONDS = 120
 GLOBALPING_POLL_TIMEOUT = 35    # per measurement, create + polling
@@ -698,14 +703,29 @@ def is_domain_tcp_tls(cfg):
                 and _sni_matches_host(cfg))
 
 
+def is_plain_tcp_tls(cfg):
+    """Plain TCP+TLS (not Reality): domain with matching SNI, or
+    bare IP with no SNI, on any port. Both shapes have worked on
+    the user's ISP; WS/gRPC/Reality mostly have not, even when
+    Iran TCP/TLS probes passed them."""
+    if config_transport(cfg) != "tcp":
+        return False
+    if cfg.protocol == "trojan":
+        return config_security(cfg) in ("", "tls")
+    return (cfg.protocol in ("vless", "vmess")
+            and config_security(cfg) == "tls")
+
+
 def config_pattern_class(cfg):
     """Coarse protocol/transport class for pool quotas/diversity."""
     transport = config_transport(cfg)
     security = config_security(cfg)
     if is_domain_tcp_tls(cfg):
         return "domain_tcp_tls"
-    if security == "reality" and transport == "tcp":
-        return "reality_tcp"
+    if is_plain_tcp_tls(cfg):
+        return "plain_tcp_tls"
+    if security == "reality":
+        return "reality_tcp" if transport == "tcp" else "reality_other"
     if transport in ("ws", "httpupgrade", "xhttp", "grpc") and (
             security in ("tls", "reality")
             or cfg.protocol == "trojan"):
@@ -744,8 +764,26 @@ def iran_reachability_score(cfg):
             score += 5
         if not _cfg_param(cfg, "fp", "fingerprint"):
             score += 5
+    elif is_plain_tcp_tls(cfg):
+        # Second known-good shape: plain TCP+TLS to a bare IP with
+        # no SNI (any port), or domain/matching-SNI off 443.
+        score += 110
+        if _is_ip(host) and not sni:
+            score += 15
+        elif _sni_matches_host(cfg):
+            score += 15
+        alpn = config_alpn(cfg)
+        if {"h2", "http/1.1"}.issubset(alpn):
+            score += 10
+        if not _cfg_param(cfg, "flow"):
+            score += 5
+        if not _cfg_param(cfg, "fp", "fingerprint"):
+            score += 5
     elif transport in ("ws", "httpupgrade", "xhttp", "grpc") and tls_like:
-        score += 75
+        # Demoted: WS/gRPC TLS passed Iran probes yet failed on
+        # the user's ISP in the 2026-12-26 field result (only the
+        # plain TCP+TLS entry worked). Keep as diversity only.
+        score += 40
     elif cfg.protocol == "trojan":
         score += 60
     elif security == "tls":
@@ -756,16 +794,14 @@ def iran_reachability_score(cfg):
         score += 25
     elif cfg.protocol in ("vless", "vmess"):
         score -= 35
-    if transport == "grpc":
-        score += 10
-    elif transport in ("ws", "httpupgrade"):
-        score += 5
     if cfg.port == 443:
         score += 20
     elif cfg.port in (8443, 2053, 2083, 2087, 2096):
         score += 10
     elif cfg.port == 80:
         score -= 15
+    elif is_plain_tcp_tls(cfg):
+        score -= 2  # high port alone is not a bad sign for plain TLS
     else:
         score -= 10
     if cfg.protocol == "ss":
@@ -1006,16 +1042,24 @@ def select_finalists(candidates, cap=FINALIST_CAP):
     for res in ordered:
         classes.setdefault(config_pattern_class(res.config),
                            []).append(res)
-    # Reserve known-good domain TLS first (all of them if scarce).
+    # Reserve known-good plain TCP+TLS first: domain/matching-SNI
+    # up to 35%, then all plain TCP+TLS (incl. IP/no-SNI) to 60%,
+    # so speed/Iran-probe budgets are spent on the shapes that
+    # actually connect for the user before WS/gRPC/Reality.
     take_many(_round_robin_by_source(
         classes.get("domain_tcp_tls", []), cap),
-        max(1, int(cap * 0.45 + 0.999)))
+        max(1, int(cap * 0.35 + 0.999)))
+    plain = [r for r in ordered
+             if config_pattern_class(r.config)
+             in ("domain_tcp_tls", "plain_tcp_tls")]
+    take_many(_round_robin_by_source(plain, cap),
+              max(len(selected), int(cap * 0.60 + 0.999)))
     # Then diverse non-Reality alternatives.
     alternatives = [r for r in ordered
                     if config_pattern_class(r.config)
                     in ("tls_transport", "tls_other", "ss")]
     take_many(_round_robin_by_source(alternatives, cap),
-              max(len(selected), int(cap * 0.75 + 0.999)))
+              max(len(selected), int(cap * 0.85 + 0.999)))
     # Source representation across everything, then quality fill.
     take_many(_round_robin_by_source(ordered, cap), cap)
     take_many(ordered, cap)
@@ -1986,6 +2030,46 @@ def is_reality_tcp(res):
             and config_transport(res.config) == "tcp")
 
 
+def pattern_bucket(res):
+    cfg = res.config
+    host_type = "ip" if _is_ip(_domain_of(cfg.host)) else "domain"
+    port_class = "443" if cfg.port == 443 else "other"
+    return (config_transport(cfg), config_security(cfg) or cfg.protocol,
+            host_type, port_class)
+
+
+def _diversity_cap_hit(res, counts):
+    cfg = res.config
+    transport = config_transport(cfg)
+    if config_security(cfg) == "reality" and counts["reality"] >= TOP_MAX_REALITY:
+        return True
+    if transport in ("ws", "httpupgrade", "xhttp") and counts["ws"] >= TOP_MAX_WS:
+        return True
+    if transport == "grpc" and counts["grpc"] >= TOP_MAX_GRPC:
+        return True
+    if (transport in ("ws", "httpupgrade", "xhttp", "grpc")
+            and counts["tls_transport"] >= TOP_MAX_TLS_TRANSPORT):
+        return True
+    if counts["bucket"].get(pattern_bucket(res), 0) >= TOP_MAX_PATTERN_BUCKET:
+        return True
+    return False
+
+
+def _diversity_count(res, counts):
+    cfg = res.config
+    transport = config_transport(cfg)
+    if config_security(cfg) == "reality":
+        counts["reality"] += 1
+    if transport in ("ws", "httpupgrade", "xhttp"):
+        counts["ws"] += 1
+    if transport == "grpc":
+        counts["grpc"] += 1
+    if transport in ("ws", "httpupgrade", "xhttp", "grpc"):
+        counts["tls_transport"] += 1
+    bucket = pattern_bucket(res)
+    counts["bucket"][bucket] = counts["bucket"].get(bucket, 0) + 1
+
+
 def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
     """Diversified top list from usable results.
 
@@ -1997,6 +2081,8 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
     seen_ips = set()
     per_asn = {}
     reality_tcp = 0
+    div_counts = {"reality": 0, "ws": 0, "grpc": 0,
+                  "tls_transport": 0, "bucket": {}}
     good, penalised, overflow_good, overflow_penalised = [], [], [], []
     for res in ordered:
         if res.exit_ip:
@@ -2014,7 +2100,15 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN):
             (overflow_penalised if is_top_penalised(res)
              else overflow_good).append(res)
             continue
+        # Transport/security/host/port diversity caps: Iran probes
+        # do not predict the user's ISP handshake, so no single
+        # shape may fill the list. Excess is overflow backfill.
+        if _diversity_cap_hit(res, div_counts):
+            (overflow_penalised if is_top_penalised(res)
+             else overflow_good).append(res)
+            continue
         per_asn[key] = per_asn.get(key, 0) + 1
+        _diversity_count(res, div_counts)
         if is_reality_tcp(res):
             reality_tcp += 1
         if is_top_penalised(res):

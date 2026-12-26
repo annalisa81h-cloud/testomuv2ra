@@ -9,6 +9,7 @@ import {
   handleUpdate,
   inlineKeyboard,
   replyKeyboard,
+  extractTestTargets,
   handleScheduled,
   proxyAgeText,
   isAllowed,
@@ -25,7 +26,9 @@ import {
 assert.equal(inlineKeyboard().inline_keyboard[0][0].callback_data, "top10");
 assert.deepEqual(replyKeyboard(), {
   keyboard: [[{ text: "دریافت ۱۰ کانفیگ برتر" }, { text: "پروکسی" }],
-             [{ text: "کشورها" }]],
+             [{ text: "کشورها" },
+              { text: "تست از اینترنت من",
+                web_app: { url: "https://iran-config-scanner-bot.annalisa81h.workers.dev/test" } }]],
   resize_keyboard: true,
   is_persistent: true,
 });
@@ -407,3 +410,17 @@ console.log("precomputed proxy tests passed");
   assert.equal(statusResult.action, "status");
 }
 console.log("countries/feedback/status tests passed");
+
+// Browser community-test targets: host/port/pattern only, no credentials.
+{
+  const targets = extractTestTargets({ items: [
+    { config: "vless://uuid-secret@example.com:9443?security=tls#x",
+      pattern: "plain_domain_sni", display_name: "فنلاند 1" },
+    { config: "vless://uuid@192.168.1.1:443#lan", pattern: "other" },
+    { config: "not a url", pattern: "other" },
+  ]});
+  assert.equal(targets.length, 1);
+  assert.deepEqual(targets[0], { host: "example.com", port: 9443,
+    pattern: "plain_domain_sni", name: "فنلاند 1" });
+  assert.ok(!JSON.stringify(targets).includes("uuid-secret"));
+}

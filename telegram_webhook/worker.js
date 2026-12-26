@@ -32,6 +32,8 @@ const CALLBACK_DATA = "top10";
 const BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر";
 const PROXY_BUTTON_TEXT = "پروکسی";
 const COUNTRIES_BUTTON_TEXT = "کشورها";
+const TEST_BUTTON_TEXT = "تست از اینترنت من";
+const TEST_PAGE_URL = "https://iran-config-scanner-bot.annalisa81h.workers.dev/test";
 const COUNTRY_CODES = ["US","GB","DE","FR","FI","NL","CA","SE","CH","TR"];
 const PROXY_CHANNELS = ["lazzzyturtle", "iMTProto", "proxy_teIegram", "iRoProxy"];
 // Field results: most working proxies came from lazzzyturtle, so it
@@ -62,7 +64,8 @@ export function replyKeyboard() {
   // BUTTON_TEXT as a normal message.
   return {
     keyboard: [[{ text: BUTTON_TEXT }, { text: PROXY_BUTTON_TEXT }],
-               [{ text: COUNTRIES_BUTTON_TEXT }]],
+               [{ text: COUNTRIES_BUTTON_TEXT },
+                { text: TEST_BUTTON_TEXT, web_app: { url: TEST_PAGE_URL } }]],
     resize_keyboard: true,
     is_persistent: true,
   };
@@ -546,6 +549,22 @@ export class ProxyStore {
       await this.state.storage.put("feedback", feedback);
       return Response.json({ ok: true, counts: feedback[key] });
     }
+    if (request.method === "POST" && path.endsWith("/browser-report")) {
+      let body;
+      try { body = await request.json(); } catch { return Response.json({ ok: false }, { status: 400 }); }
+      const reports = Array.isArray(body?.reports) ? body.reports.slice(0, 25) : [];
+      const asn = String(body?.asn || "unknown").slice(0, 16);
+      const agg = (await this.state.storage.get("browser_agg")) || {};
+      for (const r of reports) {
+        const pattern = FEEDBACK_PATTERNS.has(r?.pattern) ? r.pattern : "unknown";
+        const key = `${pattern}|${asn}`;
+        agg[key] = agg[key] || { n: 0, ok: 0, ms_total: 0 };
+        agg[key].n += 1;
+        if (r?.outcome === "ok") { agg[key].ok += 1; agg[key].ms_total += Math.min(10000, Number(r.ms) || 0); }
+      }
+      await this.state.storage.put("browser_agg", agg);
+      return Response.json({ ok: true, recorded: reports.length });
+    }
     if (path.endsWith("/status")) {
       const payload = await this.state.storage.get("latest");
       const feedback = (await this.state.storage.get("feedback")) || {};
@@ -554,6 +573,7 @@ export class ProxyStore {
         proxy_count: payload?.items?.length || 0,
         proxy_generated_at: payload?.generated_at || null,
         feedback,
+        browser_agg: (await this.state.storage.get("browser_agg")) || {},
       });
     }
     const payload = await this.state.storage.get("latest");
@@ -924,11 +944,107 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
   return { ok: true, ignored: true };
 }
 
+
+export function extractTestTargets(payload) {
+  const items = Array.isArray(payload?.items) ? payload.items.slice(0, 10) : [];
+  const targets = [];
+  for (const item of items) {
+    try {
+      const u = new URL(String(item.config || ""));
+      const host = u.hostname;
+      const port = Number(u.port || 443);
+      if (!host || !(port > 0 && port < 65536)) continue;
+      if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|0\.)/.test(host)) continue;
+      targets.push({ host, port,
+        pattern: FEEDBACK_PATTERNS.has(item.pattern) ? item.pattern : "unknown",
+        name: String(item.display_name || item.name || "کانفیگ").slice(0, 40) });
+    } catch { /* skip unparseable */ }
+  }
+  return targets;
+}
+
+export function testPageHtml() {
+  return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>تست از اینترنت من</title>
+<style>body{font-family:system-ui,sans-serif;margin:20px;line-height:1.9}button{font-size:18px;padding:12px 24px;border-radius:12px}</style>
+</head><body>
+<h2>تست کانفیگ‌ها از اینترنت تو</h2>
+<p>این صفحه از مرورگر خودت به سرورهای کانفیگ وصل می‌شه تا ببینیم روی اپراتور تو باز هستن یا نه.
+فقط نتیجه کلی (موفق/ناموفق و زمان) ثبت می‌شه؛ اسم و آیدی تلگرامت ذخیره نمی‌شه.
+سرورها آی‌پی تو رو می‌بینن.</p>
+<p><b>مهم:</b> قبل از شروع، VPN/پروکسی رو خاموش کن تا تست روی اینترنت واقعی خودت انجام بشه.</p>
+<button id="start">شروع تست</button>
+<pre id="log"></pre>
+<script>
+const log=(t)=>{document.getElementById('log').textContent+=t+"\\n";};
+async function probe(t){
+  const t0=performance.now();
+  try{
+    const c=new AbortController(); const to=setTimeout(()=>c.abort(),5000);
+    await fetch('https://'+t.host+':'+t.port+'/',{mode:'no-cors',cache:'no-store',signal:c.signal});
+    clearTimeout(to);
+    return {pattern:t.pattern,outcome:'ok',ms:Math.round(performance.now()-t0)};
+  }catch(e){
+    const ms=Math.round(performance.now()-t0);
+    return {pattern:t.pattern,outcome:ms<2500?'fast_reject':'timeout',ms};
+  }
+}
+document.getElementById('start').onclick=async()=>{
+  document.getElementById('start').disabled=true;
+  log('در حال تست…');
+  const batch=await (await fetch('/api/test-batch')).json();
+  const reports=[];
+  for(const t of batch.targets){ const r=await probe(t); reports.push(r);
+    log(t.name+': '+(r.outcome==='ok'?'✅ '+r.ms+'ms':'❌')); }
+  await fetch('/api/test-report',{method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({reports})});
+  log('تموم شد، ممنون! نتیجه ثبت شد.');
+};
+</script></body></html>`;
+}
+
+async function handleTestBatch(env) {
+  try {
+    const payload = await fetchLatestTop10(env);
+    return Response.json({ targets: extractTestTargets(payload) });
+  } catch { return Response.json({ targets: [] }); }
+}
+
+async function handleTestReport(request, env) {
+  let body;
+  try { body = await request.json(); } catch { return Response.json({ ok: false }, { status: 400 }); }
+  const reports = Array.isArray(body?.reports) ? body.reports.slice(0, 25) : [];
+  const asn = request.cf?.asn ? String(request.cf.asn) : "unknown";
+  const country = request.cf?.country || "";
+  if (country && country !== "IR") {
+    return Response.json({ ok: true, recorded: 0, note: "non-ir" });
+  }
+  const stub = proxyStoreStub(env);
+  if (!stub) return Response.json({ ok: false }, { status: 503 });
+  const res = await stub.fetch("https://proxy-store/browser-report", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ reports, asn }),
+  });
+  return res;
+}
+
 export default {
   async scheduled(_event, env, ctx) {
     ctx.waitUntil(handleScheduled(env).catch(() => {}));
   },
   async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/test") {
+      return new Response(testPageHtml(), {
+        headers: { "content-type": "text/html; charset=utf-8" } });
+    }
+    if (request.method === "GET" && url.pathname === "/api/test-batch") {
+      return handleTestBatch(env);
+    }
+    if (request.method === "POST" && url.pathname === "/api/test-report") {
+      return handleTestReport(request, env);
+    }
     if (request.method === "GET") {
       return new Response("Iran config scanner webhook is running.", {
         headers: { "content-type": "text/plain; charset=utf-8" },

@@ -658,7 +658,7 @@ class IranTop10Tests(unittest.TestCase):
             top10, when="2026-12-25 22:00")
         self.assertIn("همه کانفیگ‌ها: 1000", message)
         self.assertIn("بعد حذف تکراری: 800 (حذف‌شده: 200)", message)
-        self.assertIn("زنده (تونل کار می‌کند): 100", message)
+        self.assertIn("زنده تست‌شده (تونل کار می‌کند): 100", message)
         self.assertIn("تست سرعت: 60/100 قبول", message)
         self.assertIn("کشورها", message)
         self.assertNotIn("vless://", message)
@@ -1273,3 +1273,32 @@ class RuntimeBudgetTests(unittest.TestCase):
         self.assertLessEqual(run_scan.SPEED_PHASE_MAX, 300)
         self.assertLessEqual(run_scan.DEEP_TEST_MAX, 80)
         self.assertGreaterEqual(run_scan.STAGE1_CAP, 10000)
+
+
+class AllCatalogTests(unittest.TestCase):
+    def test_rir_parse_and_lookup(self):
+        text = ("apnic|DE|ipv4|203.0.113.0|256|20200101|assigned\n"
+                "apnic|US|ipv4|198.51.100.0|256|20200101|assigned\n"
+                "apnic|ZZ|ipv4|192.0.2.0|256|20200101|assigned\n")
+        idx = run_scan.IpCountryIndex(run_scan.parse_rir_delegated(text))
+        self.assertEqual(idx.lookup("203.0.113.9"), "DE")
+        self.assertEqual(idx.lookup("198.51.100.9"), "US")
+        self.assertEqual(idx.lookup("192.0.2.9"), "")
+
+    def test_catalog_all_configs_alive_first(self):
+        alive = make_result("alive", country="FI", host="203.0.113.9")
+        dead_cfg = core.parse_config(
+            "vless://00000000-0000-0000-0000-000000000001@"
+            "198.51.100.7:443?security=tls&type=ws#dead")
+        dead_cfg.source_priority = 3
+        configs = [dead_cfg, alive.config]
+        geo = {id(dead_cfg): "US", id(alive.config): "DE"}
+        payload = run_scan.build_all_catalog_payload(
+            configs, {id(alive.config): alive}, geo)
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual(payload["alive_total"], 1)
+        # Exit country wins for alive; server geo for untested.
+        self.assertEqual(payload["counts"], {"US": 1, "FI": 1})
+        self.assertEqual(payload["countries"]["FI"]["flags"], "2")
+        self.assertEqual(payload["countries"]["US"]["flags"], "0")
+        self.assertEqual(payload["type_counts"].get("ws"), 1)

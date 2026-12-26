@@ -241,7 +241,9 @@ function countryText(item) {
 }
 
 export function formatConfigEntry(item, index, myMs = null) {
-  const label = (isIranQualified(item) ? "✅ زنده" : "⚡ تست سرعت")
+  const label = (isIranQualified(item) ? "✅ زنده تست‌شده"
+    : item?.tcp_only ? "🟡 فقط TCP وصل شد"
+    : item?.catalog ? "⚪ تست‌نشده" : "⚡ تست سرعت")
     + (item?.is_previous ? " — ♻️ قبلی/تکراری" : "");
   const country = countryText(item);
   const mine = myMs == null ? "" : ` — پینگ اینترنت تو: ${pingText(myMs)}`;
@@ -303,16 +305,69 @@ export function parseSingleCallback(data) {
   return m ? m[1] : null;
 }
 
+// Full catalog (all deduped configs by country, alive first).
+// Compact scanner format per country: links joined by \n, flags[i]
+// '2' tunnel-alive / '1' TCP-only / '0' untested, types[i] index
+// into payload.type_keys. Old alive-only payloads (items arrays)
+// still work through the same helpers.
+export function catalogEntryItems(entry, code = "") {
+  if (Array.isArray(entry?.items)) return entry.items;
+  const links = String(entry?.links || "").split("\n").filter(Boolean);
+  const flags = String(entry?.flags || "");
+  const types = String(entry?.types || "");
+  return links.map((config, i) => ({
+    config, catalog: true,
+    alive: flags[i] === "2",
+    tcp_only: flags[i] === "1",
+    type: CATALOG_TYPE_KEYS[Number(types[i])] || "other",
+    country_code: code || entry?.code || "",
+    country_name_fa: entry?.name_fa || "",
+    country_flag: entry?.flag || "",
+    display_name: `${entry?.flag || ""} ${entry?.name_fa || code} ${i + 1}`.trim(),
+  }));
+}
+export const CATALOG_TYPE_KEYS = ["plain", "reality", "ws", "grpc",
+  "xhttp", "trojan", "vmess", "ss", "hysteria2", "other"];
+export function catalogAllItems(payload, { country = "", type = "" } = {}) {
+  const out = [];
+  const countries = payload?.countries || {};
+  const codes = Object.keys(countries)
+    .sort((a, b) => (countries[b]?.count || 0) - (countries[a]?.count || 0));
+  for (const code of codes) {
+    if (country && code !== country) continue;
+    for (const item of catalogEntryItems(countries[code], code)) {
+      if (type && (item.type || configType(item)) !== type) continue;
+      out.push(item);
+    }
+  }
+  // Alive-tested first across the whole selection, stable otherwise.
+  return out.map((item, i) => [item, i])
+    .sort((a, b) => (Number(b[0].alive) - Number(a[0].alive)) || a[1] - b[1])
+    .map(([item]) => item);
+}
+export function catalogTypeCounts(payload) {
+  if (payload?.type_counts && Object.keys(payload.type_counts).length) {
+    return payload.type_counts;
+  }
+  const counts = {};
+  for (const item of catalogAllItems(payload)) {
+    const t = item.type || configType(item);
+    counts[t] = (counts[t] || 0) + 1;
+  }
+  return counts;
+}
+
 export function countryKeyboard(payload) {
   const countries = payload?.countries || {};
   const codes = Object.keys(countries)
     .filter((c) => (countries[c]?.count ?? countries[c]?.items?.length ?? 0) > 0)
     .sort((a, b) => (countries[b].count || 0) - (countries[a].count || 0));
   const rows = []; let row = [];
-  for (const code of codes.slice(0, 40)) {
+  for (const code of codes.slice(0, 60)) {
     const entry = countries[code] || {};
     const count = entry.count ?? entry.items?.length ?? 0;
-    row.push({ text: `${entry.flag || ""} ${entry.name_fa || code} (${count})`.trim(),
+    const alive = entry.alive_count;
+    row.push({ text: `${entry.flag || ""} ${entry.name_fa || code} (${count}${alive != null ? ` ✅${alive}` : ""})`.trim(),
       callback_data: `country:${code}:0` });
     if (row.length === 2) { rows.push(row); row = []; }
   }
@@ -322,12 +377,14 @@ export function countryKeyboard(payload) {
 
 export function formatCountryMessages(payload, code, offset = 0) {
   const entry = payload?.countries?.[code];
-  const all = Array.isArray(entry?.items) ? entry.items : [];
+  const all = catalogEntryItems(entry, code);
   const items = all.slice(offset, offset + 50);
   if (!items.length) {
-    return [`برای ${entry?.flag || ""} ${entry?.name_fa || code} فعلاً کانفیگ زنده‌ای در کاتالوگ روزانه نیست.`];
+    return [`برای ${entry?.flag || ""} ${entry?.name_fa || code} فعلاً کانفیگی در کاتالوگ روزانه نیست.`];
   }
-  const header = `${entry.flag || ""} <b>کانفیگ‌های زنده ${escapeHtml(entry.name_fa || code)}</b> — ${offset + 1} تا ${offset + items.length} از ${all.length}\nبه‌روزرسانی روزانه: <code>${escapeHtml(payload.generated_at || "نامشخص")}</code>`;
+  const header = `${entry.flag || ""} <b>همه کانفیگ‌های ${escapeHtml(entry.name_fa || code)}</b> — ${offset + 1} تا ${offset + items.length} از ${all.length}` +
+    (entry.alive_count != null ? ` (✅ ${entry.alive_count} زنده تست‌شده اول لیست)` : "") +
+    `\nبه‌روزرسانی روزانه: <code>${escapeHtml(payload.generated_at || "نامشخص")}</code>`;
   const messages = [header];
   for (let i = 0; i < items.length; i += CONFIG_CHUNK_SIZE) {
     messages.push(items.slice(i, i + CONFIG_CHUNK_SIZE)
@@ -365,17 +422,18 @@ export function configType(item) {
   return "other";
 }
 export function groupByType(items) {
+  // All catalog items (alive first), not only alive-tested.
   const groups = {};
-  for (const item of sortTop50Items(items || [])) {
-    const t = configType(item);
-    (groups[t] = groups[t] || []).push(item);
-  }
-  // sortTop50Items caps at usable; alive catalog may exceed: include rest
-  const seen = new Set(Object.values(groups).flat().map(itemId));
-  for (const item of (items || []).filter(isIranQualified)) {
-    if (seen.has(itemId(item))) continue;
-    seen.add(itemId(item));
-    const t = configType(item);
+  const seen = new Set();
+  const ordered = [...(items || [])].map((item, i) => [item, i])
+    .sort((a, b) => (Number(isIranQualified(b[0])) - Number(isIranQualified(a[0]))) || a[1] - b[1])
+    .map(([item]) => item);
+  for (const item of ordered) {
+    const id = itemId(item);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const t = item.type && CATALOG_TYPE_KEYS.includes(item.type)
+      ? item.type : configType(item);
     (groups[t] = groups[t] || []).push(item);
   }
   return groups;
@@ -396,8 +454,8 @@ export function formatTypeMessages(items, type, offset = 0, generatedAt = "") {
   const label = (CONFIG_TYPES.find(([k]) => k === type) || [type, type])[1];
   const all = groupByType(items)[type] || [];
   const chunk = all.slice(offset, offset + 50);
-  if (!chunk.length) return [`کانفیگ زنده‌ای از نوع ${label} در کاتالوگ روزانه نیست.`];
-  const messages = [`<b>کانفیگ‌های زنده ${escapeHtml(label)}</b> — ${offset + 1} تا ${offset + chunk.length} از ${all.length}` +
+  if (!chunk.length) return [`کانفیگی از نوع ${label} در کاتالوگ روزانه نیست.`];
+  const messages = [`<b>همه کانفیگ‌های ${escapeHtml(label)}</b> (✅ زنده تست‌شده اول) — ${offset + 1} تا ${offset + chunk.length} از ${all.length}` +
     (generatedAt ? `\nبه‌روزرسانی روزانه: <code>${escapeHtml(generatedAt)}</code>` : "")];
   for (let i = 0; i < chunk.length; i += CONFIG_CHUNK_SIZE) {
     messages.push(chunk.slice(i, i + CONFIG_CHUNK_SIZE)
@@ -434,41 +492,41 @@ export function subscriptionBody(items) {
 export function filterSubscriptionItems(items, { country = "", type = "" } = {}) {
   const seen = new Set(); const out = [];
   for (const item of items || []) {
-    if (!isIranQualified(item) || !item?.config) continue;
+    if (!item?.config) continue;
     if (country && String(item.country_code || "").toUpperCase() !== country) continue;
-    if (type && configType(item) !== type) continue;
+    if (type && (item.type || configType(item)) !== type) continue;
     const id = itemId(item);
     if (seen.has(id)) continue;
     seen.add(id); out.push(item);
   }
-  return out.sort((a, b) => {
-    const ra = aliveRank(a), rb = aliveRank(b);
-    for (let i = 0; i < ra.length; i += 1) if (ra[i] !== rb[i]) return ra[i] - rb[i];
-    return 0;
-  });
+  // Alive-tested first, then catalog order.
+  return out.map((item, i) => [item, i])
+    .sort((a, b) => (Number(isIranQualified(b[0])) - Number(isIranQualified(a[0]))) || a[1] - b[1])
+    .map(([item]) => item);
 }
 export async function handleSubscription(request, env, fetchImpl = fetch) {
   const url = new URL(request.url);
   const parts = url.pathname.split("/").filter(Boolean).slice(1)
     .map((x) => decodeURIComponent(x).toLowerCase());
-  let country = "", type = "", title = "Alive-All";
+  let country = "", type = "", title = "All-Configs";
   const typeKeys = new Set(CONFIG_TYPES.map(([k]) => k));
   if (parts.length === 1 && parts[0] === "all") {
     // all alive
   } else if (parts.length === 1 && /^[a-z]{2}$/.test(parts[0])) {
-    country = parts[0].toUpperCase(); title = `Alive-${country}`;
+    country = parts[0].toUpperCase(); title = `All-${country}`;
   } else if (parts.length === 2 && parts[0] === "type" && typeKeys.has(parts[1])) {
-    type = parts[1]; title = `Alive-${type}`;
+    type = parts[1]; title = `All-${type}`;
   } else if (parts.length === 2 && /^[a-z]{2}$/.test(parts[0]) && typeKeys.has(parts[1])) {
     country = parts[0].toUpperCase(); type = parts[1];
-    title = `Alive-${country}-${type}`;
+    title = `All-${country}-${type}`;
   } else {
     return new Response("Not found", { status: 404 });
   }
   try {
-    const payload = await fetchAliveCatalog(env, fetchImpl);
-    const items = filterSubscriptionItems(payload.items, { country, type })
-      .slice(0, 1000);
+    const payload = await fetchCatalog(env, fetchImpl);
+    const all = catalogAllItems(payload, { country, type });
+    const items = filterSubscriptionItems(all, { country, type })
+      .slice(0, country || type ? 20000 : 5000);
     return new Response(subscriptionBody(items), {
       headers: {
         "content-type": "text/plain; charset=utf-8",
@@ -1194,17 +1252,33 @@ export async function fetchSpeedPool(env, fetchImpl = fetch) {
            items: Array.isArray(top10?.items) ? top10.items : [] };
 }
 
-async function fetchByCountry(env, fetchImpl = fetch) {
-  // Embedded catalog in latest_top10.json is committed every scan
-  // and is the freshest; separate file is fallback.
-  const top10 = await fetchLatestTop10(env, fetchImpl);
-  if (top10.countries && Object.keys(top10.countries).length) {
-    return { generated_at: top10.generated_at,
-             counts: top10.country_counts || {},
-             countries: top10.countries };
+// Full catalog lives in latest_by_country.json (committed daily by
+// the workflow); it can be ~10MB+, so cache per isolate for 5 min.
+let catalogCache = { at: 0, payload: null };
+export async function fetchCatalog(env, fetchImpl = fetch) {
+  if (catalogCache.payload && Date.now() - catalogCache.at < 300000
+      && fetchImpl === fetch) {
+    return catalogCache.payload;
   }
-  return fetchGithubJson(
-    env, env.BY_COUNTRY_PATH || "latest_by_country.json", fetchImpl);
+  try {
+    const payload = await fetchGithubJson(
+      env, env.BY_COUNTRY_PATH || "latest_by_country.json", fetchImpl);
+    if (payload?.countries && Object.keys(payload.countries).length) {
+      if (fetchImpl === fetch) {
+        catalogCache = { at: Date.now(), payload };
+      }
+      return payload;
+    }
+  } catch { /* fall through to embedded alive catalog */ }
+  const top10 = await fetchLatestTop10(env, fetchImpl);
+  return { generated_at: top10.generated_at,
+           counts: top10.country_counts || {},
+           type_counts: top10.type_counts || {},
+           total: top10.catalog_total || 0,
+           countries: top10.countries || {} };
+}
+async function fetchByCountry(env, fetchImpl = fetch) {
+  return fetchCatalog(env, fetchImpl);
 }
 
 async function sendConfigMessages(env, chatId, messages, items, fetchImpl) {
@@ -1364,7 +1438,7 @@ async function sendCountries(env, chatId, fetchImpl) {
     const payload = await fetchByCountry(env, fetchImpl);
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "کشور موردنظرت رو انتخاب کن (عدد داخل پرانتز = تعداد کانفیگ زنده کاتالوگ روزانه):",
+      text: `کشور موردنظرت رو انتخاب کن (عدد اول = همه کانفیگ‌های اون کشور، ✅ = زنده تست‌شده؛ مجموع ${payload.total || Object.values(payload.counts || {}).reduce((a, b) => a + b, 0)} کانفیگ):`,
       reply_markup: countryKeyboard(payload),
     }, fetchImpl);
     return { ok: true, action: "countries" };
@@ -1381,7 +1455,7 @@ async function sendCountries(env, chatId, fetchImpl) {
 async function sendCountry(env, chatId, code, fetchImpl, offset = 0) {
   try {
     const payload = await fetchByCountry(env, fetchImpl);
-    const all = payload.countries?.[code]?.items || [];
+    const all = catalogEntryItems(payload.countries?.[code], code);
     const items = all.slice(offset, offset + 50);
     const messages = formatCountryMessages(payload, code, offset);
     if (offset === 0 && messages.length) {
@@ -1410,11 +1484,12 @@ async function sendCountry(env, chatId, code, fetchImpl, offset = 0) {
 
 async function sendTypes(env, chatId, fetchImpl) {
   try {
-    const payload = await fetchAliveCatalog(env, fetchImpl);
+    const payload = await fetchCatalog(env, fetchImpl);
+    const items = catalogAllItems(payload);
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "نوع کانفیگ رو انتخاب کن (عدد داخل پرانتز = تعداد زنده کاتالوگ روزانه):",
-      reply_markup: typeKeyboard(payload.items),
+      text: `نوع کانفیگ رو انتخاب کن (عدد داخل پرانتز = همه کانفیگ‌های اون نوع، ✅ زنده تست‌شده اول لیست؛ مجموع ${items.length}):`,
+      reply_markup: typeKeyboard(items),
     }, fetchImpl);
     return { ok: true, action: "types" };
   } catch (_error) {
@@ -1428,9 +1503,10 @@ async function sendTypes(env, chatId, fetchImpl) {
 
 async function sendType(env, chatId, type, fetchImpl, offset = 0) {
   try {
-    const payload = await fetchAliveCatalog(env, fetchImpl);
-    const all = groupByType(payload.items)[type] || [];
-    const messages = formatTypeMessages(payload.items, type, offset, payload.generated_at);
+    const payload = await fetchCatalog(env, fetchImpl);
+    const items = catalogAllItems(payload, { type });
+    const all = items;
+    const messages = formatTypeMessages(items, type, offset, payload.generated_at);
     if (offset === 0 && messages.length) {
       messages[0] += `\n🔗 لینک ساب این نوع (کپی کن توی برنامه‌ت):\n<code>${escapeHtml(subUrl(env, `type/${type}`))}</code>`;
     }
@@ -1637,6 +1713,55 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
 // Browser test targets from the whole speed pool (up to 500).
 // Only id/host/port/pattern/name/speed leave the Worker — never
 // config links or credentials.
+export function validTestHost(host) {
+  const h = String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h || h.length > 253 || h.includes("_")) return "";
+  if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|0\.|169\.254\.)/.test(h)) return "";
+  if (h === "localhost" || h.endsWith(".local")) return "";
+  // IPv4 / IPv6 literal
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
+    return h.split(".").every((p) => Number(p) <= 255) ? h : "";
+  }
+  if (h.includes(":")) return /^[0-9a-f:]+$/i.test(h) ? h : "";
+  // Domain: labels + alpha TLD. This rejects the old bug where a
+  // vmess:// base64 payload was treated as the hostname (leaking
+  // the whole config JSON to the browser and breaking the test).
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(h)) return "";
+  if (!/\.[a-z]{2,}$/.test(h)) return "";
+  return h;
+}
+
+export function parseConfigHostPort(item) {
+  // Scanner payloads carry the real server host/port; trust those
+  // first (URL parsing alone breaks vmess/ss links).
+  let host = validTestHost(item?.host);
+  let port = Number(item?.port);
+  if (host && port > 0 && port < 65536) return { host, port };
+  const raw = String(item?.config || "");
+  try {
+    if (raw.startsWith("vmess://")) {
+      const payload = raw.slice(8).split("#")[0];
+      const json = JSON.parse(atob(payload.replace(/-/g, "+")
+        .replace(/_/g, "/").padEnd(Math.ceil(payload.length / 4) * 4, "=")));
+      host = validTestHost(json.add);
+      port = Number(json.port);
+    } else {
+      const u = new URL(raw);
+      host = validTestHost(decodeURIComponent(u.hostname));
+      port = Number(u.port || 443);
+      if (!host && raw.startsWith("ss://")) {
+        // Legacy ss://base64(method:pass@host:port)
+        const body = raw.slice(5).split("#")[0].split("?")[0];
+        const decoded = atob(body.replace(/-/g, "+").replace(/_/g, "/")
+          .padEnd(Math.ceil(body.length / 4) * 4, "="));
+        const m = /@([^@:]+):(\d+)$/.exec(decoded);
+        if (m) { host = validTestHost(m[1]); port = Number(m[2]); }
+      }
+    }
+  } catch { return null; }
+  return host && port > 0 && port < 65536 ? { host, port } : null;
+}
+
 export function extractTestTargets(payload, limit = 500) {
   const rawItems = Array.isArray(payload?.items) ? payload.items : [];
   const items = [...rawItems].sort((a, b) => {
@@ -1648,25 +1773,20 @@ export function extractTestTargets(payload, limit = 500) {
   const seen = new Set();
   for (const item of items) {
     if (targets.length >= limit) break;
-    try {
-      const u = new URL(String(item.config || ""));
-      const host = u.hostname;
-      const port = Number(u.port || 443);
-      if (!host || !(port > 0 && port < 65536)) continue;
-      if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|0\.|169\.254\.)/.test(host)) continue;
-      if (host === "localhost" || host.endsWith(".local")) continue;
-      const id = itemId(item);
-      const hp = `${host.toLowerCase()}:${port}`;
-      if (seen.has(id) || seen.has(hp)) continue;
-      seen.add(id); seen.add(hp);
-      targets.push({ id, host, port,
-        pattern: FEEDBACK_PATTERNS.has(item.pattern) ? item.pattern : "unknown",
-        name: String(item.display_name || item.name || "کانفیگ").slice(0, 40),
-        country: String(item.country_code || item.country || "").slice(0, 8),
-        type: String(item.type || item.pattern || "").slice(0, 24),
-        speed_mbps: item.speed_mbps == null
-          ? null : Number(item.speed_mbps) });
-    } catch { /* skip unparseable */ }
+    const hpParsed = parseConfigHostPort(item);
+    if (!hpParsed) continue;
+    const { host, port } = hpParsed;
+    const id = itemId(item);
+    const hp = `${host}:${port}`;
+    if (seen.has(id) || seen.has(hp)) continue;
+    seen.add(id); seen.add(hp);
+    targets.push({ id, host, port,
+      pattern: FEEDBACK_PATTERNS.has(item.pattern) ? item.pattern : "unknown",
+      name: String(item.display_name || item.name || "کانفیگ").slice(0, 40),
+      country: String(item.country_code || item.country || "").slice(0, 8),
+      type: String(item.type || item.pattern || "").slice(0, 24),
+      speed_mbps: item.speed_mbps == null
+        ? null : Number(item.speed_mbps) });
   }
   return targets;
 }

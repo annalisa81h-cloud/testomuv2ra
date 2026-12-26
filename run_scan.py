@@ -29,6 +29,8 @@ Stdlib only.
 """
 import argparse
 import base64
+import bisect
+import socket
 import datetime
 import hashlib
 import html
@@ -53,7 +55,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-26-daily-guard-19"
+SCAN_VERSION = "2026-12-26-all-catalog-20"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -62,7 +64,7 @@ SCAN_VERSION = "2026-12-26-daily-guard-19"
 # from starving the stage-3 clean hunt.
 TCP_CONCURRENCY = 2000
 TCP_TIMEOUT = 0.8
-TCP_DEADLINE_SECONDS = 240  # fetch+parse+TCP done by ~4m
+TCP_DEADLINE_SECONDS = 300  # fetch+geo+parse+TCP done by ~5m
 TUNNEL_WORKERS = 120
 STAGE1_TUNNEL_TIMEOUT = 4
 STAGE3_TUNNEL_TIMEOUT = 10
@@ -3695,15 +3697,18 @@ def build_telegram_message(funnel, clean, risky=None, when="",
         except Exception:
             return fallback
     return (
-        "✅ کاتالوگ روزانه کانفیگ‌های زنده به‌روز شد\n"
+        "✅ کاتالوگ روزانه همه کانفیگ‌ها به‌روز شد\n"
         "همه کانفیگ‌ها: %d\n"
         "بعد حذف تکراری: %d (حذف‌شده: %d)\n"
-        "زنده (تونل کار می‌کند): %d\n"
+        "دسته‌بندی‌شده بر اساس کشور: %d کانفیگ در %d کشور\n"
+        "زنده تست‌شده (تونل کار می‌کند): %d\n"
         "تست سرعت: %d/%d قبول\n"
         "از دکمه «کشورها» بر اساس کشور بگیر.\n" % (
             n("raw_fetched_sources", n("raw_fetched")),
             n("deduped_count", n("after_dedup")),
             n("duplicates_removed"),
+            n("catalog_total", n("deduped_count")),
+            n("catalog_countries"),
             n("working"),
             n("speed_passed", n("speed_ok")), n("speed_tested")))
 
@@ -3958,6 +3963,279 @@ def build_latest_by_country_payload(items, generated_at=None,
     }
 
 
+# ---------------------------------------------------------------------------
+# Full catalog: ALL deduped configs by country + type (میلاد 2026-12-26:
+# categorized counts were too low; he wants every config, separated by
+# country). Tunnel-tested alive configs use their measured exit country;
+# the rest use server-IP allocation country from the five RIR delegated
+# stats files (free, no API limits), resolving domain hosts in parallel.
+# Alive-tested entries sort first and are flagged; the rest are honestly
+# marked untested. Storage is compact (joined links + flag/type strings)
+# inside latest_by_country.json, which the deployed workflow commits.
+# ---------------------------------------------------------------------------
+
+CATALOG_TYPE_KEYS = ("plain", "reality", "ws", "grpc", "xhttp",
+                     "trojan", "vmess", "ss", "hysteria2", "other")
+RIR_DELEGATED_URLS = (
+    "https://ftp.apnic.net/stats/apnic/delegated-apnic-latest",
+    "https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-latest",
+    "https://ftp.arin.net/pub/stats/arin/delegated-arin-extended-latest",
+    "https://ftp.lacnic.net/pub/stats/lacnic/delegated-lacnic-latest",
+    "https://ftp.afrinic.net/pub/stats/afrinic/delegated-afrinic-latest",
+)
+
+
+def config_type_key(cfg):
+    """Bot type bucket, mirroring worker.js configType()."""
+    proto = (cfg.protocol or "").lower()
+    transport = config_transport(cfg)
+    security = config_security(cfg)
+    pattern = config_pattern_class(cfg)
+    if proto in ("hysteria2", "hy2"):
+        return "hysteria2"
+    if proto == "ss":
+        return "ss"
+    if transport == "grpc":
+        return "grpc"
+    if transport in ("xhttp", "httpupgrade"):
+        return "xhttp"
+    if transport == "ws":
+        return "ws"
+    if security == "reality" or pattern.startswith("reality"):
+        return "reality"
+    if pattern.startswith("plain_"):
+        return "plain"
+    if proto == "trojan":
+        return "trojan"
+    if proto == "vmess":
+        return "vmess"
+    if transport == "tcp" and security == "tls":
+        return "plain"
+    return "other"
+
+
+def parse_rir_delegated(text):
+    """[(start_int, end_int, cc, version)] from delegated stats text."""
+    ranges = []
+    for line in (text or "").splitlines():
+        parts = line.split("|")
+        if len(parts) < 7 or parts[2] not in ("ipv4", "ipv6"):
+            continue
+        cc = parts[1].strip().upper()
+        if len(cc) != 2 or not cc.isalpha() or cc == "ZZ":
+            continue
+        try:
+            start = int(ipaddress.ip_address(parts[3].strip()))
+            value = int(parts[4])
+        except ValueError:
+            continue
+        if parts[2] == "ipv4":
+            end = start + max(value, 1) - 1
+            ranges.append((start, end, cc, 4))
+        else:
+            end = start + (1 << max(0, 128 - value)) - 1
+            ranges.append((start, end, cc, 6))
+    return ranges
+
+
+class IpCountryIndex:
+    """Bisect lookup over RIR allocation ranges."""
+
+    def __init__(self, ranges):
+        self.by_version = {}
+        for version in (4, 6):
+            rows = sorted(r for r in ranges if r[3] == version)
+            # Drop ranges fully contained in an earlier wider range is
+            # unnecessary: bisect on starts + walk back a few entries
+            # finds the narrowest containing range in practice.
+            self.by_version[version] = (
+                [r[0] for r in rows], rows)
+
+    def lookup(self, ip_text):
+        try:
+            addr = ipaddress.ip_address(str(ip_text).strip())
+        except ValueError:
+            return ""
+        starts, rows = self.by_version.get(addr.version, ([], []))
+        value = int(addr)
+        idx = bisect.bisect_right(starts, value) - 1
+        best = ""
+        best_span = None
+        # Allocations are mostly disjoint; a few nested ranges exist,
+        # so scan back a bounded window for the narrowest container.
+        for j in range(idx, max(-1, idx - 64), -1):
+            start, end, cc, _v = rows[j]
+            if start <= value <= end:
+                span = end - start
+                if best_span is None or span < best_span:
+                    best, best_span = cc, span
+        return best
+
+
+def fetch_ip_country_index(opener=None, timeout=20):
+    opener = opener or urllib.request.urlopen
+
+    def grab(url):
+        try:
+            with opener(url, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", "replace")
+        except Exception:
+            return ""
+
+    ranges = []
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        for text in pool.map(grab, RIR_DELEGATED_URLS):
+            ranges.extend(parse_rir_delegated(text))
+    return IpCountryIndex(ranges), len(ranges)
+
+
+def classify_config_countries(configs, state=None, deadline=None,
+                              index=None, resolver=None, log_fn=None):
+    """{id(cfg): cc} for every config via server host geo.
+
+    IP hosts: RIR allocation lookup. Domain hosts: parallel DNS
+    (cached in state geo_cache across runs), then lookup. Unknown
+    stays "" (-> "??" bucket), never guessed.
+    """
+    log_fn = log_fn or log
+    if index is None:
+        index, range_count = fetch_ip_country_index()
+        log_fn("Geo: %d RIR allocation ranges loaded" % range_count)
+    cache = {}
+    if isinstance(state, dict):
+        cache = {str(k).lower(): str(v).upper()
+                 for k, v in (state.get("geo_cache") or {}).items()
+                 if len(str(v)) == 2}
+    result = {}
+    domains = {}
+    for cfg in configs:
+        host = _domain_of(cfg.host)
+        if not host:
+            result[id(cfg)] = ""
+        elif _is_ip(host):
+            result[id(cfg)] = index.lookup(host)
+        elif host in cache:
+            result[id(cfg)] = cache[host]
+        else:
+            domains.setdefault(host, []).append(cfg)
+
+    def resolve(host):
+        try:
+            infos = (resolver or socket.getaddrinfo)(
+                host, None, proto=socket.IPPROTO_TCP)
+            for info in infos or []:
+                ip = info[4][0]
+                cc = index.lookup(ip)
+                if cc:
+                    return host, cc
+        except Exception:
+            pass
+        return host, ""
+
+    resolved = 0
+    if domains:
+        timeout = None
+        if deadline is not None:
+            timeout = max(1.0, deadline - time.time())
+        pool = ThreadPoolExecutor(max_workers=200)
+        try:
+            for host, cc in pool.map(resolve, list(domains),
+                                     timeout=timeout):
+                if cc:
+                    cache[host] = cc
+                    resolved += 1
+                for cfg in domains[host]:
+                    result[id(cfg)] = cc
+        except Exception:
+            for host, cfgs in domains.items():
+                for cfg in cfgs:
+                    result.setdefault(id(cfg), cache.get(host, ""))
+        finally:
+            pool.shutdown(wait=False)
+    if isinstance(state, dict):
+        state["geo_cache"] = dict(list(cache.items())[-30000:])
+    known = sum(1 for v in result.values() if v)
+    log_fn("Geo: country for %d/%d configs (%d domains resolved, "
+           "%d cached)" % (known, len(configs), resolved, len(cache)))
+    return result
+
+
+def build_all_catalog_payload(configs, results_by_cfg_id, geo_map,
+                              generated_at=None, funnel=None):
+    """Compact full catalog grouped by country.
+
+    Per country: links joined by newline (alive-tested first),
+    flags[i]: '2' tunnel-alive, '1' TCP-alive only, '0' untested/
+    dead; types[i]: index into CATALOG_TYPE_KEYS. Exit country wins
+    for tunnel-tested configs; server geo otherwise.
+    """
+    if generated_at is None:
+        generated_at = datetime.datetime.now(
+            datetime.timezone.utc).isoformat(timespec="seconds")
+    groups = {}
+    type_counts = {}
+    alive_total = 0
+    for cfg in configs:
+        res = results_by_cfg_id.get(id(cfg))
+        alive = bool(res is not None and getattr(res, "tunnel_ok", False))
+        tcp_ok = bool(res is not None and getattr(res, "tcp_ok", False))
+        if alive and getattr(res, "country", ""):
+            code = str(res.country).upper()
+            source = "exit"
+        else:
+            code = (geo_map.get(id(cfg)) or "??").upper()
+            source = "server" if code != "??" else "unknown"
+        flag_digit = "2" if alive else "1" if tcp_ok else "0"
+        type_key = config_type_key(cfg)
+        type_counts[type_key] = type_counts.get(type_key, 0) + 1
+        alive_total += 1 if alive else 0
+        groups.setdefault(code, []).append((
+            0 if alive else 1 if tcp_ok else 2,
+            pattern_tier(cfg),
+            getattr(cfg, "source_priority", 5),
+            cfg, flag_digit, type_key, source))
+    countries = {}
+    for code in sorted(groups, key=lambda c: -len(groups[c])):
+        rows = sorted(groups[code], key=lambda r: (r[0], r[1], r[2]))
+        _cc, name_fa, country_flag, _dn = country_display(
+            code if code != "??" else "", 1)
+        links, flags, types = [], [], []
+        for rank, (_s, _t, _p, cfg, flag_digit, type_key,
+                   _src) in enumerate(rows, 1):
+            label = "%s %s %d%s" % (
+                country_flag, name_fa, rank,
+                " ✅" if flag_digit == "2" else "")
+            links.append(core.rename_config_link(cfg.raw, label))
+            flags.append(flag_digit)
+            types.append(str(CATALOG_TYPE_KEYS.index(type_key)))
+        countries[code] = {
+            "code": code, "name_fa": name_fa, "flag": country_flag,
+            "count": len(rows),
+            "alive_count": sum(1 for r in rows if r[4] == "2"),
+            "tcp_count": sum(1 for r in rows if r[4] == "1"),
+            "links": "\n".join(links),
+            "flags": "".join(flags),
+            "types": "".join(types),
+        }
+    total = sum(c["count"] for c in countries.values())
+    return {
+        "version": 2,
+        "generated_at": generated_at,
+        "scan_version": SCAN_VERSION,
+        "criteria": "all_deduped_by_country_alive_first",
+        "country_source": "exit_ip_for_alive_server_geo_otherwise",
+        "total": total,
+        "alive_total": alive_total,
+        "type_keys": list(CATALOG_TYPE_KEYS),
+        "type_counts": type_counts,
+        "counts": {code: c["count"] for code, c in countries.items()},
+        "alive_counts": {code: c["alive_count"]
+                         for code, c in countries.items()},
+        "countries": countries,
+        "funnel": dict(funnel or {}),
+    }
+
+
 def format_latest_top10_text(payload):
     lines = [
         "۱۰ کانفیگ برتر — %s" % payload.get("generated_at", ""),
@@ -3984,7 +4262,7 @@ def format_latest_top10_text(payload):
 
 def write_latest_top10(top10, paths, generated_at=None, funnel=None,
                        selection_mode=None, qualified_pool=None,
-                       speed_pool_results=None):
+                       speed_pool_results=None, catalog_payload=None):
     """Write latest_top10.json/.txt to every path in `paths`.
 
     `paths` may contain directories or explicit .json paths. JSON
@@ -3993,17 +4271,23 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     payload = build_latest_top10_payload(
         top10, generated_at=generated_at, funnel=funnel,
         selection_mode=selection_mode)
-    by_country = build_latest_by_country_payload(
+    # Full catalog (ALL deduped configs by country) rides in
+    # latest_by_country.json, which the deployed workflow commits;
+    # top10 embeds only counts/meta so it stays small.
+    by_country = catalog_payload or build_latest_by_country_payload(
         qualified_pool if qualified_pool is not None else top10,
         generated_at=payload["generated_at"], funnel=funnel)
     payload["country_counts"] = by_country["counts"]
-    # Embedded copy: the workflow commits latest_top10.json every
-    # scan, so country lists work even before the workflow commit
-    # step is updated to also commit latest_by_country.json.
-    payload["countries"] = by_country["countries"]
+    payload["catalog_total"] = by_country.get("total", 0)
+    payload["catalog_alive_total"] = by_country.get("alive_total", 0)
+    payload["type_counts"] = by_country.get("type_counts", {})
+    payload["countries"] = {
+        code: {k: entry.get(k) for k in
+               ("code", "name_fa", "flag", "count", "alive_count")}
+        for code, entry in (by_country.get("countries") or {}).items()}
     json_text = json.dumps(payload, ensure_ascii=False, indent=2) + chr(10)
     by_country_text = json.dumps(
-        by_country, ensure_ascii=False, indent=2) + chr(10)
+        by_country, ensure_ascii=False, separators=(",", ":")) + chr(10)
     txt_text = format_latest_top10_text(payload)
     speed_pool = build_latest_speed_pool_payload(
         speed_pool_results if speed_pool_results is not None
@@ -4313,6 +4597,15 @@ def main(argv=None):
               "gp_unreachable": 0, "gp_unknown": 0,
               "state_new": 0, "state_improved": 0}
 
+    # Geo-classify ALL deduped configs by server country for the
+    # full catalog (exit country overrides for tunnel-tested alive).
+    geo_map = classify_config_countries(
+        configs, state=state, deadline=started + 210)
+    funnel["geo_known"] = sum(1 for v in geo_map.values() if v)
+    funnel["stage_seconds"] = {
+        "fetch": round(fetch_done_at - started, 1),
+        "geo": round(time.time() - fetch_done_at, 1)}
+
     # Stage 1a: TCP pre-check of ALL deduped configs. Hysteria2 is
     # UDP, so a TCP probe would wrongly kill it — pass it through.
     log("Stage 1 TCP check of ALL %d deduped configs" % len(configs))
@@ -4335,9 +4628,9 @@ def main(argv=None):
         results[id(cfg)] = res
         if ok:
             alive.append(res)
-    funnel["stage_seconds"] = {
-        "fetch": round(fetch_done_at - started, 1),
-        "tcp": round(time.time() - fetch_done_at, 1)}
+    funnel["stage_seconds"]["tcp"] = round(
+        time.time() - fetch_done_at
+        - funnel["stage_seconds"].get("geo", 0), 1)
     funnel["tcp_alive"] = len(alive)
     funnel["tcp_tested"] = len(tcp)
     funnel["dedup"] = len(configs)
@@ -4572,13 +4865,24 @@ def main(argv=None):
     export = core.export_results(all_results, output_dir, funnel=funnel)
     generated_at = datetime.datetime.now(
         datetime.timezone.utc).isoformat(timespec="seconds")
+    catalog = build_all_catalog_payload(
+        configs, results, geo_map,
+        generated_at=generated_at, funnel=funnel)
+    funnel["catalog_total"] = catalog["total"]
+    funnel["catalog_alive"] = catalog["alive_total"]
+    funnel["catalog_countries"] = len(catalog["countries"])
+    funnel["type_counts"] = catalog["type_counts"]
+    log("Catalog: %d configs in %d countries (%d alive-tested)"
+        % (catalog["total"], len(catalog["countries"]),
+           catalog["alive_total"]))
     latest_payload = write_latest_top10(
         top10,
         [BASE, output_dir],
         generated_at=generated_at, funnel=funnel,
         selection_mode=selection_mode,
         qualified_pool=usable,
-        speed_pool_results=usable)
+        speed_pool_results=usable,
+        catalog_payload=catalog)
     funnel["country_counts"] = latest_payload.get("country_counts", {})
     log("Country counts: %s" % (funnel["country_counts"],))
 

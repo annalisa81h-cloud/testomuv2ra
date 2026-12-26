@@ -10,6 +10,9 @@ import {
   inlineKeyboard,
   replyKeyboard,
   extractTestTargets,
+  parseConfigHostPort,
+  catalogAllItems,
+  catalogEntryItems,
   handleScheduled,
   proxyAgeText,
   isAllowed,
@@ -683,7 +686,7 @@ console.log("type filter tests passed");
       config: "vless://u@fi.example.com:443#fi" },
     { id: "a4", alive: false, country_code: "DE", config: "vless://u@dead:443#x" },
   ];
-  assert.equal(filterSubscriptionItems(items, { country: "DE" }).length, 2);
+  assert.equal(filterSubscriptionItems(items, { country: "DE" }).length, 3); // all, incl. untested
   assert.equal(filterSubscriptionItems(items, { type: "reality" }).length, 2);
   assert.equal(filterSubscriptionItems(items,
     { country: "DE", type: "reality" }).length, 1);
@@ -693,8 +696,15 @@ console.log("type filter tests passed");
   assert.equal(subUrl({}, "DE"),
     "https://iran-config-scanner-bot.annalisa81h.workers.dev/sub/DE");
   // Endpoint shape with mocked catalog (GitHub contents fetch).
-  const catalog = { generated_at: "2026-12-26T00:00:00Z", items,
-    alive_pool: items, countries: {} };
+  const catalog = { generated_at: "2026-12-26T00:00:00Z", total: 4,
+    type_keys: ["plain","reality","ws","grpc","xhttp","trojan","vmess","ss","hysteria2","other"],
+    countries: {
+      DE: { code: "DE", name_fa: "آلمان", flag: "🇩🇪", count: 3, alive_count: 2,
+        links: [items[0].config, items[1].config, items[3].config].join("\n"),
+        flags: "220", types: "129" },
+      FI: { code: "FI", name_fa: "فنلاند", flag: "🇫🇮", count: 1, alive_count: 1,
+        links: items[2].config, flags: "2", types: "1" },
+    } };
   const fetchMock = async () => new Response(JSON.stringify(catalog),
     { status: 200, headers: { "content-type": "application/json" } });
   const env = { GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t" };
@@ -702,7 +712,7 @@ console.log("type filter tests passed");
     new Request("https://x.workers.dev/sub/DE"), env, fetchMock);
   assert.equal(res.status, 200);
   assert.match(res.headers.get("content-type"), /text\/plain/);
-  assert.equal(res.headers.get("x-config-count"), "2");
+  assert.equal(res.headers.get("x-config-count"), "3");
   const body = Buffer.from(await res.text(), "base64").toString("utf8");
   assert.ok(body.includes("de.example.com") && !body.includes("fi.example.com"));
   const resType = await handleSubscription(
@@ -713,3 +723,30 @@ console.log("type filter tests passed");
   assert.equal(resBad.status, 404);
 }
 console.log("subscription tests passed");
+
+// --- vmess test-target host bug + full catalog helpers ---
+{
+  const vmessJson = Buffer.from(JSON.stringify(
+    { v: "2", ps: "x", add: "203.0.113.9", port: "8443",
+      id: "00000000-0000-0000-0000-000000000000", net: "tcp", tls: "tls" })
+  ).toString("base64");
+  const item = { id: "v1", alive: true, pattern: "tls_other",
+    config: `vmess://${vmessJson}#x`, display_name: "V" };
+  assert.deepEqual(parseConfigHostPort(item),
+    { host: "203.0.113.9", port: 8443 });
+  const targets = extractTestTargets({ items: [item,
+    { id: "bad", alive: true, pattern: "tls_other",
+      config: "vmess://!!!notbase64!!!", display_name: "B" }] });
+  assert.equal(targets.length, 1);
+  assert.equal(targets[0].host, "203.0.113.9");
+  assert.ok(!JSON.stringify(targets).includes("00000000"));
+  const payload = { countries: { DE: { code: "DE", name_fa: "آلمان",
+    flag: "🇩🇪", count: 2, alive_count: 1,
+    links: "vless://u@a.example.com:443#1\nvless://u@b.example.com:443#2",
+    flags: "02", types: "11" } } };
+  const all = catalogAllItems(payload);
+  assert.equal(all.length, 2);
+  assert.equal(all[0].alive, true); // alive first
+  assert.equal(catalogEntryItems(payload.countries.DE, "DE")[0].alive, false);
+}
+console.log("vmess/catalog tests passed");

@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""Hourly Iran-focused config scan for GitHub Actions.
+"""Daily Iran-focused config scan for GitHub Actions.
 
 The scan runs on a GitHub runner, not on the user's system and not
-on Muse's server. It fetches preset free sources, checks which
-configs actually open a tunnel, probes the finalists for
-reachability from Iranian networks (check-host datacenter nodes and
-Globalping eyeball/home probes), measures bounded download speed
-through each finalist tunnel, and publishes latest_top10.json/txt.
+on Muse's server. The workflow attempts four times an hour but
+the schedule guard dedupes full scans to roughly one per 20h
+(manual runs and SCAN_VERSION bumps always run). It fetches 126
+preset sources, builds the full country/type catalog, checks which
+configs actually open a tunnel, measures bounded download speed
+and sustained usability through finalist tunnels, and publishes
+latest_top10.json/txt, latest_by_country.json and subs/.
 
 Selection deliberately does NOT test Muse endpoints and does NOT
-apply a Muse launch-country gate. Ranking is: Iran reachability
-evidence first, then measured speed, then tunnel latency and the
-existing Iran-friendly source/transport score.
+apply a Muse launch-country gate. Iran probing inside the scan
+is budget-0 in main() (the Globalping/check-host code is dormant);
+ranking is plain TCP+TLS shape first, then measured quality/speed.
+Real Iran evidence comes from the bot's personal browser test.
 
-The hourly Telegram message only reports how many configs were
-stored and attaches a persistent bottom reply-keyboard button.
+The Telegram message reports stage counts and attaches a
+persistent bottom reply-keyboard.
 GitHub Actions cannot answer Telegram button presses by itself;
 telegram_webhook/worker.js is the small deployable handler that
 reads latest_top10.json from the private repo and sends the latest
@@ -59,7 +62,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-27-quality-rank-v2"
+SCAN_VERSION = "2026-12-27-round4-sources-ui"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -117,8 +120,12 @@ TELEGRAM_LIMIT = 4096
 # secondary signal: check-host's unpublished limit is strict from
 # shared GitHub runner IPs (often limit_exceeded after 2-3 rapid
 # creations), so creations are serial and widely spaced, at most
-# 20 host:port checks per hourly run, stopping immediately on a
-# limit response. Globalping runs first.
+# 40 host:port checks per run (the 6s create spacing inside the
+# 180s deadline caps that at ~30 in practice), stopping
+# immediately on a limit response. Globalping runs first.
+# NOTE: main() currently passes iran_max=0 (pivot: alive =
+# tunnel works, no Iran probing in the scan), so these budgets
+# are dormant ceilings, not current spend.
 IRAN_CHECK_MAX = 40
 IRAN_CHECK_BATCH_SIZE = 10
 IRAN_CHECK_WORKERS = 1
@@ -134,13 +141,16 @@ IRAN_CHECK_FALLBACK_NODES = (
 )
 UDP_PROTOCOLS = ("hysteria2", "tuic", "wireguard")
 # Iran eyeball/home-network probes via Globalping (no auth needed;
-# 250 tests/hour/IP unauthenticated, one test = one probe). Budget:
-# at most 30 candidates x 5 probes = 150 TCP tests, plus at
-# most 15 candidates x 3 TLS tests = 45, in an hourly run,
-# in batches of 10 and stopping once 10 qualify or on HTTP 429.
-# Iran has only a small probe pool, so concurrency/creation rate
-# are deliberately low. NOTE: per-location limit and the global
-# limit are mutually exclusive in the API; sending both is a 400.
+# 250 tests/hour/IP unauthenticated, one test = one probe). Dormant
+# budget ceiling if re-enabled in main(): 70 candidates x 3 probes
+# = 210 TCP tests + 12 x 3 TLS tests = 246 < 250/hr (eyeball->any
+# retries only fire on 422/no-probes, which spend no probe tests).
+# GLOBALPING_TOKEN, if set in the environment, only authenticates
+# requests; nothing raises these caps, and the workflow does not
+# pass the secret. Iran has only a small probe pool, so
+# concurrency/creation rate are deliberately low. NOTE:
+# per-location limit and the global limit are mutually exclusive
+# in the API; sending both is a 400.
 GLOBALPING_MAX = 70
 GLOBALPING_BATCH_SIZE = 25
 GLOBALPING_PROBES = 3  # 70x3 TCP + 12x3 TLS = 246 < 250/hr unauth
@@ -188,8 +198,10 @@ GLOBALPING_CREATE_DELAY = 0.4   # seconds between creations
 # Third Iran-evidence provider: check-host.one documented JSON API
 # (no key; ~20 checks/min and ~200/day per client). Its Iran
 # servers include eyeball and datacenter networks. Budget is tiny
-# (8 checks/run, hourly) to stay far under the daily cap; used to
-# rescue candidates Globalping/check-host left weak or unknown.
+# (12 checks/run; the scan is daily-guarded, so ~12/day, far under
+# the daily cap -- do not re-enable hourly at this cap: 12x24=288
+# would exceed it); used to rescue candidates Globalping/
+# check-host left weak or unknown. Dormant: main() passes cho_max=0.
 # Only host:port is sent, never config credentials.
 CHECKHOST_ONE_MAX = 12
 CHECKHOST_ONE_PROBES = 5
@@ -242,9 +254,9 @@ def _extra_source(name_prefix):
 
 
 # ---------------------------------------------------------------------------
-# Telegram channel sources (public web preview, latest 50 messages)
+# Telegram channel sources (public web preview, latest messages)
 # ---------------------------------------------------------------------------
-# Van asked for these channels' last 50 messages as config sources.
+# Van asked for these channels' latest messages as config sources.
 # They are read from the public preview at https://t.me/s/<channel>
 # (~20 messages per page, older pages via ?before=<msg_id>) — no
 # Telegram account or token needed. Fresh, Iran-focused channel
@@ -290,8 +302,18 @@ EXTRA_TELEGRAM_CHANNELS = (
     "configV2rayNG", "PrivateVPNs", "DirectVPN",
     "abc_vpn_configs", "CNTCafe", "EliV2ray", "freeland8",
 )
+# Depth vs fetch budget (round-4 audit): 33 channels paging
+# sequentially inside the 90s fetch deadline, 48 workers shared
+# with 92 subscriptions. Van's 3 primary channels keep 150
+# messages (~8 preview pages); the 30 extra channels get 100
+# (~5 pages) -- configs older than that are mostly stale, and
+# the saved pages keep subscription fetches from queueing
+# behind 30 deep channel crawls. Freshness scoring already
+# decays to 0 past position 60, so depth past ~100 mainly fed
+# the catalog/TCP stage, not the shown lists.
 TELEGRAM_MESSAGES_PER_CHANNEL = 150
-TELEGRAM_MAX_PAGES = 8       # ~20 messages/page -> 400 within ~20 pages
+TELEGRAM_EXTRA_MESSAGES_PER_CHANNEL = 100
+TELEGRAM_MAX_PAGES = 8       # ~20 messages/page -> 150 needs 8 pages
 TELEGRAM_FETCH_TIMEOUT = 8
 TELEGRAM_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -613,11 +635,33 @@ def _accepts_kw(fn, name):
         for p in params.values())
 
 
+def _fetch_failure_logged(lines):
+    """True when a source's captured fetch log shows a failure
+    (HTTP error, network error, disabled Telegram preview), as
+    opposed to a successful fetch that simply held no configs.
+    collect_links/fetch_telegram_channel report failures only
+    via their log callback, so health classification reads it."""
+    markers = ("fetch failed", "HTTP ", "no web-preview",
+               ": failed (")
+    return any(any(m in line for m in markers) for line in lines)
+
+
 def fetch_prioritized_links(collect_fn=None, log_fn=None,
-                            telegram_fn=None, deadline=None):
+                            telegram_fn=None, deadline=None,
+                            health_out=None):
     """Fetch every preset source; return
     [(link, label, priority, source_id)] in priority order.
-    Sources fetch in parallel, order preserved."""
+    Sources fetch in parallel, order preserved.
+
+    When health_out is a dict it is filled per source_id with
+    {label, priority, status, count}: status is "ok" (configs
+    fetched), "partial" (configs fetched but a later page/part
+    failed), "empty" (fetch succeeded, zero configs -- a dead
+    or emptied source), "failed" (fetch error, zero configs)
+    or "deadline" (not completed inside the fetch deadline;
+    inconclusive, never counted as dead). Without this, dead
+    sources were invisible: the funnel only ever listed
+    sources that produced at least one config."""
     collect_fn = collect_fn or core.collect_links
     telegram_fn = telegram_fn or fetch_telegram_channel
     log_fn = log_fn or log
@@ -625,36 +669,67 @@ def fetch_prioritized_links(collect_fn=None, log_fn=None,
 
     def fetch_one(entry):
         priority, label, url, _source_id_value = entry
+        captured = []
+
+        def capture(msg):
+            captured.append(str(msg))
+            log_fn(msg)
+
         if url is None:
-            return list(core.PRESET_CONFIGS)
+            return list(core.PRESET_CONFIGS), captured
         remaining = (deadline - time.time()
                      if deadline is not None else None)
         if remaining is not None and remaining <= 0:
-            return []
+            return [], captured
         if url.startswith("https://t.me/s/"):
             channel = url.rsplit("/", 1)[1]
-            kwargs = {"limit": 150 if priority <= 1 else 100,
-                      "log_fn": log_fn}
+            limit = (TELEGRAM_MESSAGES_PER_CHANNEL
+                     if channel in TELEGRAM_CHANNELS
+                     else TELEGRAM_EXTRA_MESSAGES_PER_CHANNEL)
+            kwargs = {"limit": limit, "log_fn": capture}
             if _accepts_kw(telegram_fn, "deadline"):
                 kwargs["deadline"] = deadline
             try:
-                return telegram_fn(channel, **kwargs)
+                return telegram_fn(channel, **kwargs), captured
             except Exception as exc:
-                log_fn("Telegram channel %s: failed (%s), skipping"
-                       % (channel, type(exc).__name__))
-                return []
-        kwargs = {"log": log_fn}
+                capture("Telegram channel %s: failed (%s), skipping"
+                        % (channel, type(exc).__name__))
+                return [], captured
+        kwargs = {"log": capture}
         if _accepts_kw(collect_fn, "timeout"):
             kwargs["timeout"] = (
                 FETCH_SOURCE_TIMEOUT if remaining is None
                 else max(0.1, min(FETCH_SOURCE_TIMEOUT, remaining)))
-        return collect_fn([url], **kwargs)
+        return collect_fn([url], **kwargs), captured
 
     fetched = [[] for _ in sources]
+    captured_logs = [[] for _ in sources]
     completed = [False] * len(sources)
+    failed = [False] * len(sources)
+
+    def record_health():
+        if health_out is None:
+            return
+        for i, (priority, label, _url, sid) in enumerate(sources):
+            count = len(fetched[i] or [])
+            if not completed[i]:
+                status = "deadline"
+            elif failed[i] or (count == 0 and _fetch_failure_logged(
+                    captured_logs[i])):
+                status = "failed"
+            elif count == 0:
+                status = "empty"
+            elif _fetch_failure_logged(captured_logs[i]):
+                status = "partial"
+            else:
+                status = "ok"
+            health_out[sid] = {"label": label, "priority": priority,
+                               "status": status, "count": count}
+
     if deadline is not None and time.time() >= deadline:
         log_fn("Fetch deadline hit; using 0/%d sources so far"
                % len(sources))
+        record_health()
         return []
     pool = ThreadPoolExecutor(max_workers=FETCH_WORKERS)
     try:
@@ -674,16 +749,21 @@ def fetch_prioritized_links(collect_fn=None, log_fn=None,
             timeout = max(0.0, deadline - time.time())
         try:
             for fut in as_completed(futures, timeout=timeout):
+                idx = futures[fut]
                 try:
-                    fetched[futures[fut]] = fut.result() or []
+                    links, captured = fut.result()
+                    fetched[idx] = links or []
+                    captured_logs[idx] = captured or []
                 except Exception:
-                    fetched[futures[fut]] = []
-                completed[futures[fut]] = True
+                    fetched[idx] = []
+                    failed[idx] = True
+                completed[idx] = True
         except Exception:
             log_fn("Fetch deadline hit; using %d/%d sources so far"
                    % (sum(completed), len(sources)))
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+    record_health()
     tagged = []
     for (priority, label, _url, source_id), links in zip(sources, fetched):
         for link in links or []:
@@ -830,15 +910,48 @@ def config_transport(cfg):
     return transport
 
 
-def _effective_sni(cfg):
-    """SNI the core actually presents (mirrors build_outbound):
-    explicit sni, else Trojan peer, else VMess host fallback."""
+def _explicit_sni(cfg):
+    """SNI spelled out in the link: sni=, Trojan peer=, or the
+    VMess host field build_outbound uses as SNI."""
     sni = _cfg_param(cfg, "sni")
     if not sni and cfg.protocol == "trojan":
         sni = _cfg_param(cfg, "peer")
     if not sni and cfg.protocol == "vmess":
         sni = _cfg_param(cfg, "host")
     return sni
+
+
+def _effective_sni(cfg):
+    """SNI the core actually presents (mirrors build_outbound):
+    explicit SNI, else -- for a domain server host -- the host
+    domain itself (implicit SNI; sing-box does the same), else
+    no SNI for a bare-IP host.
+
+    Round-3 verification (alive_pool 196 plain_ip + 4
+    plain_domain, plain tunnel-ok 472): no code path rewrites a
+    domain host to its resolved IP (geo/TCP resolution never
+    mutates cfg.host), so domain configs were not becoming
+    plain_ip after resolve. They were being lost earlier: a
+    domain TCP+TLS config with no explicit sni= was classified
+    tls_other/tier-2 even though it presents SNI=<its domain>
+    on the wire, and dedup preferred the IP copy of a server
+    (plain bonus) over that domain copy. Explicit-SNI domain
+    remains the proven shape; implicit-SNI domain is plain too
+    but ranks a quarter-tier below it (pattern_rank), since
+    some clients may not default SNI the same way."""
+    sni = _explicit_sni(cfg)
+    if sni:
+        return sni
+    host = _domain_of(cfg.host)
+    return host if host and not _is_ip(host) else ""
+
+
+def sni_is_implicit(cfg):
+    """Plain-domain shape relying on implicit (host-default) SNI
+    rather than an explicit matching sni= in the link."""
+    return bool(not _explicit_sni(cfg)
+                and _domain_of(cfg.host)
+                and not _is_ip(_domain_of(cfg.host)))
 
 
 def config_security(cfg):
@@ -957,10 +1070,12 @@ def is_ip_no_sni_tcp_tls(cfg):
 
 def is_plain_tcp_tls(cfg):
     """ONLY the two shapes that have actually worked on the user's
-    ISP. Plain TCP+TLS with a mismatched/absent SNI on a domain, an
-    IP presenting a borrowed SNI, or VMess-over-TLS are NOT plain
-    here: the 2026-12-26 list was mostly those lookalikes and only
-    1/10 worked, even though Iran eyeball probes passed them."""
+    ISP: domain TCP+TLS presenting its own domain as SNI
+    (explicit sni=, or implicit host-default SNI -- see
+    _effective_sni; implicit ranks below explicit), and bare-IP
+    TCP+TLS presenting no SNI. A mismatched/borrowed SNI is NOT
+    plain: the 2026-12-26 list was mostly those lookalikes and
+    only 1/10 worked, even though Iran eyeball probes passed."""
     return is_domain_tcp_tls(cfg) or is_ip_no_sni_tcp_tls(cfg)
 
 
@@ -1015,12 +1130,18 @@ def pattern_rank(cfg):
     fix it flooded the plain pool (461 of 480 alive plain in the
     2026-12-27 scan), crowding the proven shapes out of the
     top-10. VMess plain still fills below VLESS/Trojan plain and
-    above tier-2 SS/lookalikes. Caps/quotas keep using the
-    integer pattern_tier."""
+    above tier-2 SS/lookalikes. Implicit-SNI domain plain (no
+    sni= in the link; SNI defaults to the host domain) ranks a
+    quarter-tier below explicit-SNI domain plain, the proven
+    shape, but still above IP plain. Caps/quotas keep using
+    the integer pattern_tier."""
     tier = pattern_tier(cfg)
+    rank = float(tier)
+    if tier == 0 and sni_is_implicit(cfg):
+        rank += 0.25
     if tier < 2 and cfg.protocol == "vmess":
-        return tier + 0.5
-    return tier
+        rank += 0.5
+    return rank
 
 
 def fingerprint_bonus(cfg):
@@ -1065,6 +1186,10 @@ def iran_reachability_score(cfg):
             # Plain shape but unproven protocol (see pattern_rank):
             # below VLESS/Trojan plain, above tier-2 lookalikes.
             score -= 40
+        if pattern_tier(cfg) == 0 and sni_is_implicit(cfg):
+            # Implicit-SNI domain plain: same wire SNI in the
+            # tester, but explicit sni= is the proven shape.
+            score -= 15
         score += fingerprint_bonus(cfg)
         alpn = config_alpn(cfg)
         if {"h2", "http/1.1"}.issubset(alpn):
@@ -1213,8 +1338,8 @@ def select_stage1(alive, cap=STAGE1_CAP,
         if pattern_tier(res.config) < 2:
             take(res)
     if groups:
-        # Reserve at most half the cap for quotas; with 41 sources
-        # and cap=3000 this is 36/source, close to per_source_min.
+        # Reserve at most half the cap for quotas; with 126
+        # sources and cap=12000 the quota is per_source_min (40).
         quota = min(per_source_min,
                     max(1, cap // max(1, len(groups) * 2)))
         # Round-robin by quota depth. Groups are visited in the
@@ -1312,7 +1437,7 @@ def select_finalists(candidates, cap=FINALIST_CAP):
 
     Domain/SNI-match plain reserves up to 50% of the pool, all plain
     (incl. IP/no-SNI) up to 85%, round-robin by source within each
-    class so every one of the 41 sources that has plain working
+    class so every one of the 126 sources that has plain working
     configs is represented before non-plain fill. Unused reservations
     fill by overall order, so no slot is wasted when plain is scarce.
     Returned in finalist order (plain tiers first), so speed/probe
@@ -2663,8 +2788,7 @@ def evidence_score(res):
     return score
 
 
-def effective_speed(res):
-    """Sustained speed when measured, else burst speed."""
+def _raw_effective_speed(res):
     sustained = getattr(res, "sustained_mbps", -1)
     if sustained is not None and sustained >= 0:
         return float(sustained)
@@ -2672,8 +2796,90 @@ def effective_speed(res):
     return float(speed) if speed is not None and speed >= 0 else -1.0
 
 
+def effective_speed(res):
+    """Sustained speed when measured, else burst speed, sanity-
+    clamped to core.MAX_REPORTED_MBPS. Ranking/reporting must
+    never see the ~99Mbps payload-saturation artifact (or an
+    inf/nan from a near-zero elapsed time) as a precise rate:
+    above the cap every config is simply ">= cap" and delay /
+    quality decide between them."""
+    return core.clamp_reported_mbps(_raw_effective_speed(res))[0]
+
+
+def speed_is_capped(res):
+    """True when the effective speed hit the sanity cap (flagged
+    at measurement time, or a raw/legacy value above the cap)."""
+    if getattr(res, "sustained_mbps", -1) is not None \
+            and getattr(res, "sustained_mbps", -1) >= 0:
+        if getattr(res, "sustained_capped", False):
+            return True
+    elif getattr(res, "speed_capped", False):
+        return True
+    return core.clamp_reported_mbps(_raw_effective_speed(res))[1]
+
+
+def _reported_mbps(value):
+    """Payload-safe speed: clamped to the sanity cap, or None
+    when unmeasured. Synthetic/legacy results bypassing
+    measure_* must not leak ~99Mbps (or inf) into payloads."""
+    try:
+        raw = float(value)
+    except (TypeError, ValueError):
+        return None
+    if raw < 0:
+        return None
+    return round(core.clamp_reported_mbps(raw)[0], 3)
+
+
 def is_deep_tested(res):
+    """Deep test completed with a usability result (ranking
+    sense). Funnel counting uses _deep_stats instead: attempted
+    is the denominator there."""
     return getattr(res, "usability_status", "unknown") == "ok"
+
+
+def _deep_attempted(res):
+    return bool(getattr(res, "deep_attempted", False)
+                or getattr(res, "usability_status", "unknown")
+                in ("ok", "failed", "running"))
+
+
+def _deep_stats(pool):
+    """Consistent deep-test funnel counters from ONE population.
+
+    deep_tested = attempted (ok + failed + still-running/
+    abandoned at a stage deadline); every deep_*_ok/ge/weak
+    count is a subset of that same attempted set, so
+    deep_youtube_ok can never exceed deep_tested again (live
+    2026-12-27: 60 > 52, because youtube_ok was counted over
+    the whole pool -- including in-flight attempts whose
+    usability_status was not yet "ok" -- while deep_tested
+    counted only completed-ok)."""
+    attempted = [r for r in pool if _deep_attempted(r)]
+    ok = [r for r in attempted
+          if getattr(r, "usability_status", "unknown") == "ok"]
+    return {
+        "deep_tested": len(attempted),
+        "deep_ok": len(ok),
+        "deep_failed": sum(
+            1 for r in attempted
+            if getattr(r, "usability_status", "unknown") == "failed"),
+        "deep_running": sum(
+            1 for r in attempted
+            if getattr(r, "usability_status", "unknown")
+            not in ("ok", "failed")),
+        "deep_youtube_ok": sum(
+            1 for r in attempted if getattr(r, "youtube_ok", False)),
+        "deep_https_ok": sum(
+            1 for r in attempted if getattr(r, "https_ok", False)),
+        "deep_ge5": sum(
+            1 for r in ok
+            if effective_speed(r) >= PREFERRED_SPEED_MBPS),
+        "deep_ge2": sum(
+            1 for r in ok
+            if effective_speed(r) >= FLOOR_SPEED_MBPS),
+        "deep_weak": sum(1 for r in ok if is_proven_weak(r)),
+    }
 
 
 def quality_band(res):
@@ -3264,7 +3470,12 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         pattern_rank(r.config), -candidate_score(r),
         r.latency_ms if r.latency_ms >= 0 else 1e9))
     pool = []
-    for _rank in (0, 0.5, 1, 1.5, 2, 3, 4):
+    # Bucket by the ranks actually present (0, 0.25 implicit-SNI
+    # domain, 0.5 VMess domain, 0.75, 1, 1.5, 2, 3, 4): a fixed
+    # tuple silently dropped any config whose rank was not
+    # listed from the whole qualification pool.
+    for _rank in sorted({pattern_rank(r.config)
+                         for r in _selected_pool}):
         pool += _interleave(
             [r for r in _selected_pool
              if pattern_rank(r.config) == _rank])
@@ -3343,7 +3554,9 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         "exclusion_reasons": {}, "iran_probed": 0,
         "iran_top100_selected": 0, "iran_top100_tested": 0,
         "iran_passed": 0, "speed_passed": 0,
-        "deep_tested": 0, "deep_youtube_ok": 0, "deep_https_ok": 0,
+        "deep_tested": 0, "deep_ok": 0, "deep_failed": 0,
+        "deep_running": 0,
+        "deep_youtube_ok": 0, "deep_https_ok": 0,
         "deep_weak": 0,
         "deep_ge5": 0, "deep_ge2": 0,
     }
@@ -3467,24 +3680,13 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         batch = select_deep_candidates(pool, cap=DEEP_TEST_MAX)
         if batch and time_left():
             usability_fn(batch)
-        stats["deep_tested"] = sum(
-            1 for r in pool
-            if getattr(r, "usability_status", "unknown") == "ok")
-        stats["deep_youtube_ok"] = sum(
-            1 for r in pool if getattr(r, "youtube_ok", False))
-        stats["deep_https_ok"] = sum(
-            1 for r in pool if getattr(r, "https_ok", False))
-        stats["deep_ge5"] = sum(
-            1 for r in pool if effective_speed(r) >= PREFERRED_SPEED_MBPS
-            and getattr(r, "usability_status", "unknown") == "ok")
-        stats["deep_ge2"] = sum(
-            1 for r in pool if effective_speed(r) >= FLOOR_SPEED_MBPS
-            and getattr(r, "usability_status", "unknown") == "ok")
-        stats["deep_weak"] = sum(
-            1 for r in pool if is_deep_tested(r) and is_proven_weak(r))
-        log_fn("Deep usability: tested=%d youtube_ok=%d https_ok=%d "
+        stats.update(_deep_stats(pool))
+        log_fn("Deep usability: tested=%d ok=%d failed=%d "
+               "running=%d youtube_ok=%d https_ok=%d "
                "ge5=%d ge2=%d weak=%d"
-               % (stats["deep_tested"], stats["deep_youtube_ok"],
+               % (stats["deep_tested"], stats["deep_ok"],
+                  stats["deep_failed"], stats["deep_running"],
+                  stats["deep_youtube_ok"],
                   stats["deep_https_ok"], stats["deep_ge5"],
                   stats["deep_ge2"], stats["deep_weak"]))
 
@@ -3769,6 +3971,11 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         or has_strong_iran_evidence(r))
     stats["iran_passed"] = sum(
         1 for r in iran_top100 if has_strong_iran_evidence(r))
+    # Recompute deep counters at the end: attempts abandoned at
+    # the deep-stage deadline may have completed (in background
+    # workers) during later stages, and the funnel must reflect
+    # the final state, not the mid-phase snapshot.
+    stats.update(_deep_stats(pool))
     log_fn(
         "Qualification done: qualified=%d/%d plain=%d/%d "
         "pool=%d pool_plain=%d pool_sources=%d batches=%d "
@@ -3896,8 +4103,10 @@ def format_section(title, items, empty_text, limit=TOP_N,
             marks += " 🐌"
         if is_cloudflare_fronted(res.config):
             marks += " ☁️WS"
-        speed = (" — %.2f Mbps" % res.speed_mbps
-                 if getattr(res, "speed_mbps", -1) >= 0 else
+        speed = (" — %s%.2f Mbps" % (
+                     "≥" if speed_is_capped(res) else "",
+                     effective_speed(res))
+                 if effective_speed(res) >= 0 else
                  " — سرعت نامشخص")
         lines.append("%d. %s — %s %s — %.0fms%s%s%s" % (
             i, config_name(res), flag(res.country), res.country or "?",
@@ -3963,6 +4172,7 @@ def load_state(path):
         return value if isinstance(value, list) else []
     return {"version": 1, "configs": _dict("configs"),
             "source_stats": _dict("source_stats"),
+            "source_health": _dict("source_health"),
             "pool": _list("pool"),
             "evidence_cache": _dict("evidence_cache"),
             "geo_cache": _dict("geo_cache"),
@@ -4210,15 +4420,10 @@ def update_pool(state, qualified, now_ts=None):
             "source": source_label(res),
             "pattern": config_pattern_class(res.config),
             "tier": pattern_tier(res.config),
-            "speed_mbps": (round(_safe_float(res.speed_mbps), 3)
-                           if _safe_float(
-                               getattr(res, "speed_mbps", -1), -1.0) >= 0
-                           else None),
-            "sustained_mbps": (round(_safe_float(res.sustained_mbps), 3)
-                               if _safe_float(
-                                   getattr(res, "sustained_mbps", -1),
-                                   -1.0) >= 0
-                               else None),
+            "speed_mbps": _reported_mbps(
+                getattr(res, "speed_mbps", -1)),
+            "sustained_mbps": _reported_mbps(
+                getattr(res, "sustained_mbps", -1)),
             "youtube_ok": bool(getattr(res, "youtube_ok", False)),
             "https_ok": bool(getattr(res, "https_ok", False)),
             "evidence": {f: max(0, _safe_int(getattr(res, f, 0)))
@@ -4387,7 +4592,7 @@ def select_message_configs(clean, risky=None, use_state=False):
 
 def build_telegram_message(funnel, clean, risky=None, when="",
                            warp=None, use_state=False):
-    """Hourly notification with compact stage counts (میلاد asked
+    """Scan notification with compact stage counts (میلاد asked
     to be told each stage count). Configs stay behind the button."""
     usable = list(clean) + list(risky or [])
     sel = select_message_configs(usable, use_state=False)
@@ -4400,14 +4605,34 @@ def build_telegram_message(funnel, clean, risky=None, when="",
             return int(f.get(key, fallback) or 0)
         except Exception:
             return fallback
-    return (
+    health = f.get("source_health") or {}
+    health_line = ""
+    if health.get("configured"):
+        health_line = (
+            "منابع: %d از %d منبع کانفیگ دادن"
+            " (%d خالی، %d خراب، %d نرسیدن به مهلت)\n" % (
+                int(health.get("with_configs") or 0),
+                int(health.get("configured") or 0),
+                int(health.get("empty") or 0),
+                int(health.get("failed") or 0),
+                int(health.get("deadline") or 0)))
+    subs = f.get("subs") or {}
+    subs_line = ""
+    if subs.get("all") is not None:
+        subs_line = ("ساب گیت‌هاب: همه %d، زنده %d کانفیگ"
+                     " قابل وارد کردن\n" % (
+                         int(subs.get("all") or 0),
+                         int(subs.get("alive") or 0)))
+    return ((
         "✅ کاتالوگ روزانه همه کانفیگ‌ها به‌روز شد\n"
         "همه کانفیگ‌ها: %d\n"
+        + health_line +
         "بعد حذف تکراری: %d (حذف‌شده: %d)\n"
-        "دسته‌بندی‌شده بر اساس کشور: %d کانفیگ در %d کشور\n"
+        "کاتالوگ کامل بر اساس کشور: %d کانفیگ در %d کشور\n"
+        + subs_line +
         "زنده تست‌شده (تونل کار می‌کند): %d\n"
         "تست سرعت: %d/%d قبول\n"
-        "از دکمه «کشورها» بر اساس کشور بگیر.\n" % (
+        "از دکمه «کشورها» بر اساس کشور بگیر.\n") % (
             n("raw_fetched", n("raw_fetched_sources")),
             n("deduped_count", n("after_dedup")),
             n("duplicates_removed"),
@@ -4482,17 +4707,23 @@ def _payload_items(results, limit=TOP_N):
             "pattern": config_pattern_class(res.config),
             "latency_ms": (round(float(res.latency_ms), 1)
                            if res.latency_ms >= 0 else None),
-            "speed_mbps": (round(float(res.speed_mbps), 3)
-                           if getattr(res, "speed_mbps", -1) >= 0
-                           else None),
+            "speed_mbps": _reported_mbps(
+                getattr(res, "speed_mbps", -1)),
+            "speed_capped": bool(
+                getattr(res, "speed_capped", False)
+                or core.clamp_reported_mbps(
+                    getattr(res, "speed_mbps", -1))[1]),
             "speed_bytes": int(getattr(res, "speed_bytes", 0) or 0),
             "speed_seconds": (round(float(res.speed_seconds), 3)
                               if getattr(res, "speed_seconds", 0)
                               else None),
             "speed_status": getattr(res, "speed_status", "unknown"),
-            "sustained_mbps": (round(float(res.sustained_mbps), 3)
-                               if getattr(res, "sustained_mbps", -1) >= 0
-                               else None),
+            "sustained_mbps": _reported_mbps(
+                getattr(res, "sustained_mbps", -1)),
+            "sustained_capped": bool(
+                getattr(res, "sustained_capped", False)
+                or core.clamp_reported_mbps(
+                    getattr(res, "sustained_mbps", -1))[1]),
             "youtube_ok": bool(getattr(res, "youtube_ok", False)),
             "https_ok": bool(getattr(res, "https_ok", False)),
             "usability_status": getattr(
@@ -5117,11 +5348,30 @@ def format_latest_top10_text(payload):
         "",
     ]
     for item in payload.get("items", []):
-        speed = ("سرعت دانلود %.2f Mbps" % item["speed_mbps"]
-                 if item.get("speed_mbps") is not None
-                 else "سرعت دانلود نامشخص")
+        # Effective speed, sustained preferred -- the same figure
+        # the bot shows. Previously this printed the burst
+        # speed_mbps with a capped flag from either field, so a
+        # sustained 5Mbps config with a capped burst read
+        # ">=50.00 Mbps" here and 5.00 in the bot.
+        sustained = item.get("sustained_mbps")
+        burst = item.get("speed_mbps")
+        value = sustained if sustained is not None else burst
+        capped = (item.get("sustained_capped")
+                  if sustained is not None
+                  else item.get("speed_capped"))
+        if value is None:
+            speed = "سرعت دانلود نامشخص"
+        elif float(value) <= 0:
+            speed = "سرعت دانلود عملاً صفر (دانلود کامل نشد)"
+        else:
+            speed = ("سرعت دانلود %s%s%.2f Mbps" % (
+                "پایدار " if sustained is not None
+                else "(تست کوتاه) ",
+                "≥" if capped else "",
+                min(float(value), core.MAX_REPORTED_MBPS)))
         latency = ("پینگ اسکنر %.0fms" % item["latency_ms"]
                    if item.get("latency_ms") is not None
+                   and float(item["latency_ms"]) >= 0
                    else "پینگ اسکنر نامشخص")
         lines.append("%d. %s — %s — %s — %s" % (
             item["rank"], item["name"], item["iran_status"],
@@ -5948,25 +6198,36 @@ def parallel(items, fn, workers, deadline):
 
 
 def build_source_stats(tagged, configs, alive, selected, working,
-                       finalists, top10):
-    """Per-source funnel counts for logs/summary (not Telegram)."""
+                       finalists, top10, health=None):
+    """Per-source funnel counts for logs/summary (not Telegram).
+
+    Every configured source is seeded, even one that fetched
+    zero configs: previously a dead/emptied source simply never
+    appeared in the funnel, so 126 configured sources could
+    silently shrink with no trace. `health` (from
+    fetch_prioritized_links) stamps each row's fetch status."""
     stats = {}
-    labels = {}
 
     def entry(sid, label=""):
         if sid not in stats:
             stats[sid] = {"source": label or sid, "fetched": 0,
                           "after_dedup": 0, "tcp_alive": 0,
                           "tunnel_selected": 0, "working": 0,
-                          "finalist": 0, "top10": 0}
+                          "finalist": 0, "top10": 0,
+                          "status": "unknown"}
         if label:
             stats[sid]["source"] = label
         return stats[sid]
 
+    for _priority, label, _url, sid in ordered_preset_sources():
+        entry(sid, label)
+    for sid, row in (health or {}).items():
+        if isinstance(row, dict):
+            entry(sid, row.get("label") or "")["status"] = (
+                row.get("status") or "unknown")
     for item in tagged or []:
         label = item[1] if len(item) > 1 else ""
         sid = item[3] if len(item) > 3 else label
-        labels[sid] = label
         entry(sid, label)["fetched"] += 1
     for cfg in configs or []:
         sid = getattr(cfg, "source_id", "") or getattr(
@@ -5982,16 +6243,117 @@ def build_source_stats(tagged, configs, alive, selected, working,
     return stats
 
 
+def source_health_summary(health, streaks=None):
+    """Compact funnel summary of configured-source health:
+    counts by fetch status plus the empty/failed source labels
+    (dead-source candidates). `streaks` maps source_id ->
+    consecutive empty/failed scans (see record_source_health);
+    sources at >=3 are listed separately as prune candidates
+    for manual removal from the configured lists -- fetching
+    is never auto-disabled, a source can come back."""
+    health = health or {}
+    streaks = streaks or {}
+    summary = {"configured": len(ordered_preset_sources()),
+               "reported": len(health), "ok": 0, "partial": 0,
+               "empty": 0, "failed": 0, "deadline": 0,
+               "with_configs": 0, "empty_sources": [],
+               "failed_sources": [], "deadline_sources": [],
+               "prune_candidates": []}
+    for sid, row in health.items():
+        if not isinstance(row, dict):
+            continue
+        status = row.get("status") or "unknown"
+        label = row.get("label") or sid
+        if status in summary:
+            summary[status] += 1
+        if (row.get("count") or 0) > 0:
+            summary["with_configs"] += 1
+        if status in ("empty", "failed", "deadline"):
+            summary[status + "_sources"].append(label)
+        if status in ("empty", "failed") and (
+                streaks.get(sid, 0) >= 3):
+            summary["prune_candidates"].append(label)
+    for key in ("empty_sources", "failed_sources",
+                "deadline_sources", "prune_candidates"):
+        summary[key] = sorted(summary[key])
+    return summary
+
+
+def record_source_health(state, health, now_ts=None):
+    """Persist per-source empty/failed streaks in state and
+    return {source_id: streak}. Entries for sources no longer
+    configured, or not seen for 30 days, are pruned so state
+    cannot accumulate dead-source history forever. A deadline
+    miss is inconclusive: it neither extends nor resets a
+    streak. Aggregate labels/status only, no URLs."""
+    now_ts = time.time() if now_ts is None else now_ts
+    configured = {sid for _p, _l, _u, sid
+                  in ordered_preset_sources()}
+    stored = state.get("source_health")
+    if not isinstance(stored, dict):
+        stored = {}
+    kept = {}
+    for sid, row in stored.items():
+        if sid not in configured or not isinstance(row, dict):
+            continue
+        if _safe_float(row.get("last_seen")) < now_ts - 30 * 86400:
+            continue
+        kept[sid] = row
+    streaks = {}
+    for sid, row in (health or {}).items():
+        if sid not in configured or not isinstance(row, dict):
+            continue
+        status = row.get("status") or "unknown"
+        prev = kept.get(sid) or {}
+        streak = max(0, _safe_int(prev.get("empty_streak")))
+        if status in ("empty", "failed"):
+            streak += 1
+        elif status in ("ok", "partial"):
+            streak = 0
+        kept[sid] = {"label": row.get("label") or sid,
+                     "status": status,
+                     "count": max(0, _safe_int(row.get("count"))),
+                     "empty_streak": streak,
+                     "last_seen": now_ts}
+        streaks[sid] = streak
+    state["source_health"] = kept
+    return streaks
+
+
 def log_source_stats(stats, log_fn=None):
     log_fn = log_fn or log
+    empty, failed, deadline = [], [], []
     for sid in sorted(stats):
         row = stats[sid]
+        status = row.get("status") or "unknown"
+        if status == "empty":
+            empty.append(row["source"])
+        elif status == "failed":
+            failed.append(row["source"])
+        elif status == "deadline":
+            deadline.append(row["source"])
         log_fn(
-            "Source %s [%s]: fetched=%d dedup=%d tcp_alive=%d "
-            "tunnel_selected=%d working=%d finalist=%d top10=%d"
-            % (row["source"], sid, row["fetched"], row["after_dedup"],
-               row["tcp_alive"], row["tunnel_selected"], row["working"],
+            "Source %s [%s]: status=%s fetched=%d dedup=%d "
+            "tcp_alive=%d tunnel_selected=%d working=%d "
+            "finalist=%d top10=%d"
+            % (row["source"], sid, status, row["fetched"],
+               row["after_dedup"], row["tcp_alive"],
+               row["tunnel_selected"], row["working"],
                row["finalist"], row["top10"]))
+    configured = {sid for _p, _l, _u, sid
+                  in ordered_preset_sources()}
+    log_fn("Source health: %d configured, %d with configs, "
+           "%d empty, %d failed, %d deadline-missed"
+           % (len(configured),
+              sum(1 for sid, r in stats.items()
+                  if sid in configured and r["fetched"] > 0),
+              len(empty), len(failed), len(deadline)))
+    for name, labels in (("empty", empty), ("failed", failed),
+                         ("deadline", deadline)):
+        if labels:
+            log_fn("Sources %s (%d): %s"
+                   % (name, len(labels),
+                      ", ".join(sorted(labels)[:40])))
 
 
 def schedule_guard_skip(latest_path, guard_minutes, now=None):
@@ -5999,8 +6361,8 @@ def schedule_guard_skip(latest_path, guard_minutes, now=None):
     current SCAN_VERSION already completed within guard_minutes.
     GitHub schedules are delayed/dropped at minute 0, so the
     workflow attempts several off-peak times per hour and this
-    guard makes the actual scan+Telegram message ~hourly, also
-    deduping any leftover cron-job.org dispatch. A version change
+    guard (20h floor in code) makes the actual scan+Telegram
+    message roughly daily, also deduping cron-job.org dispatch. A version change
     or a missing/stale latest file always runs."""
     if not guard_minutes or guard_minutes <= 0:
         return False
@@ -6168,14 +6530,19 @@ def main(argv=None):
     state = load_state(args.state_file)
     pool_links = pool_tagged_links(state)
     log("Rolling pool: %d qualified configs carried over" % len(pool_links))
+    source_health = {}
     tagged = pool_links + fetch_prioritized_links(
-        deadline=started + FETCH_DEADLINE_SECONDS)
+        deadline=started + FETCH_DEADLINE_SECONDS,
+        health_out=source_health)
+    health_streaks = record_source_health(state, source_health)
     fetch_done_at = time.time()
     configs, stats = prepare_prioritized(tagged, max_per_host_port=3)
     funnel = {"fetched": stats["fetched"],
               "raw_fetched": stats["fetched"],
               "raw_fetched_sources": max(0, stats["fetched"] - len(pool_links)),
               "sources": len(ordered_preset_sources()),
+              "source_health": source_health_summary(
+                  source_health, health_streaks),
               "parsed": stats["parsed"],
               "after_dedup": len(configs),
               "duplicates_removed": stats["removed"],
@@ -6241,6 +6608,22 @@ def main(argv=None):
     selected = select_stage1(alive)
     funnel["plain_selected"] = sum(
         1 for r in selected if pattern_tier(r.config) < 2)
+    # Split plain by shape at every stage (round-3: alive_pool
+    # was 196 plain_ip + 4 plain_domain with no way to tell
+    # whether domain plain was scarce in sources, lost at TCP,
+    # selection, or tunnel test). Implicit-SNI domain counted
+    # separately from explicit-SNI domain.
+    for _stage, _items in (
+            ("total", configs),
+            ("tcp_alive", [r.config for r in alive]),
+            ("selected", [r.config for r in selected])):
+        funnel["plain_domain_" + _stage] = sum(
+            1 for c in _items if pattern_tier(c) == 0)
+        funnel["plain_domain_implicit_" + _stage] = sum(
+            1 for c in _items
+            if pattern_tier(c) == 0 and sni_is_implicit(c))
+        funnel["plain_ip_" + _stage] = sum(
+            1 for c in _items if pattern_tier(c) == 1)
     log("Stage 1: %d TCP alive of %d checked, tunnel-testing %d "
         "prioritised (%d Iran-source configs in reserved slots; "
         "Reality/Trojan/TLS:443 first, Cloudflare-WS last)"
@@ -6267,6 +6650,14 @@ def main(argv=None):
     funnel["tunnel_ok"] = len(working)
     funnel["plain_tunnel_ok"] = sum(
         1 for r in working if pattern_tier(r.config) < 2)
+    funnel["plain_domain_tunnel_ok"] = sum(
+        1 for r in working if pattern_tier(r.config) == 0)
+    funnel["plain_domain_implicit_tunnel_ok"] = sum(
+        1 for r in working
+        if pattern_tier(r.config) == 0
+        and sni_is_implicit(r.config))
+    funnel["plain_ip_tunnel_ok"] = sum(
+        1 for r in working if pattern_tier(r.config) == 1)
     _by_pattern = {}
     for r in working:
         _p = config_pattern_class(r.config)
@@ -6437,7 +6828,8 @@ def main(argv=None):
     funnel["iran_top100_tested"] = qualification.get("iran_top100_tested", 0)
     funnel["iran_passed"] = qualification.get("iran_passed", 0)
     funnel["speed_passed"] = qualification.get("speed_passed", qualification["speed_ok"])
-    for _k in ("deep_tested", "deep_youtube_ok", "deep_https_ok",
+    for _k in ("deep_tested", "deep_ok", "deep_failed",
+               "deep_running", "deep_youtube_ok", "deep_https_ok",
                "deep_ge5", "deep_ge2", "deep_weak"):
         funnel[_k] = qualification.get(_k, 0)
     funnel["speed_tested"] = qualification["speed_tested"]
@@ -6492,7 +6884,8 @@ def main(argv=None):
     funnel["qualified"] = qualified_count
     funnel["selection_mode"] = selection_mode
     funnel["source_stats"] = build_source_stats(
-        tagged, configs, alive, selected, working, finalists, top10)
+        tagged, configs, alive, selected, working, finalists, top10,
+        health=source_health)
     log_source_stats(funnel["source_stats"])
     log("Strict selection: %d qualified, stored %d (%s)"
         % (qualified_count, len(top10), selection_mode))
@@ -6553,7 +6946,17 @@ def main(argv=None):
             and not funnel["subs_published"]):
         log("GitHub subs publish FAILED; previous subs remain live")
     funnel["country_counts"] = latest_payload.get("country_counts", {})
-    log("Country counts: %s" % (funnel["country_counts"],))
+    # Counts vs deliverable subs: country/type counts are the
+    # full catalog, while GitHub subs and the bot lists are
+    # built from the embedded slice (<=300/country, then
+    # sanitized/deduped/capped). Record all three levels so a
+    # count mismatch is attributable instead of looking like
+    # lost configs.
+    funnel["catalog_embedded_total"] = latest_payload.get(
+        "embedded_total")
+    log("Country counts (full catalog): %s" % (funnel["country_counts"],))
+    log("Deliverable counts: embedded=%s subs=%s"
+        % (funnel["catalog_embedded_total"], funnel["subs"]))
 
     try:
         from zoneinfo import ZoneInfo

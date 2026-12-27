@@ -1,4 +1,4 @@
-// Telegram bottom-button webhook for the hourly Iran config scanner.
+// Telegram bottom-button webhook for the daily Iran config scanner.
 //
 // Deploy as a Cloudflare Worker. Required secrets:
 //   TELEGRAM_BOT_TOKEN
@@ -19,12 +19,12 @@
 //     another bot are ignored; set this if the bot is renamed)
 // If both ALLOWED_* vars are empty/unset, anyone who opens the bot
 // (owner + friends) can use /start and the button. If either is
-// set, only listed chat/user IDs are allowed. The hourly scan
+// set, only listed chat/user IDs are allowed. The scan
 // notification is separate: GitHub sends it only to the owner's
 // TELEGRAM_CHAT_ID secret. Webhook secret validation always applies
 // when TELEGRAM_WEBHOOK_SECRET is set.
 //
-// GitHub Actions sends a count-only hourly notification with a
+// GitHub Actions sends a stage-count scan notification with a
 // persistent bottom reply keyboard, but Actions cannot receive
 // Telegram updates. This Worker is the always-on piece that reads
 // latest_top10.json from the private repo and sends the latest stored
@@ -52,27 +52,40 @@ export const PROXY_CHANNELS = ["lazzzyturtle", "iMTProto", "iRoProxy",
   // candidate pool when the proven channels post too few proxies.
   "IranProxyPlus", "mtproxy_lists", "MTproxy22_v2ray", "axproxy",
   "meliproxyy"];
-// Field results: most working proxies came from lazzzyturtle, so it
-// dominates candidate order (weight 6 of ~15) and gets a ranking
-// bonus; the two other proven channels get weight 2, newer channels
-// weight 1 so they add pool depth without displacing proven ones.
-// "__previous" is the stored list being re-probed: already-confirmed
-// proxies are the cheapest source of a full list next refresh.
-export const PROXY_CHANNEL_WEIGHTS = { lazzzyturtle: 6, iMTProto: 2,
-  iRoProxy: 2, __previous: 4 };
+// Field results: most working proxies came from lazzzyturtle, and
+// already-confirmed previous/reserve proxies are the cheapest
+// source of a full list, so those two dominate candidate order.
+// The old weights (6/4 vs nine weight-1 channels) diluted them to
+// 5 of the first 12 candidates; at 20/20 they are ~9 of 12, with
+// the proven channels (3) and newer channels (1) still represented
+// for pool depth/diversity. "__previous" is the stored list +
+// reserve being re-probed.
+export const PROXY_CHANNEL_WEIGHTS = { lazzzyturtle: 20, iMTProto: 3,
+  iRoProxy: 3, __previous: 20 };
 export const PROXY_CANDIDATE_LIMIT = 140;
 // Globalping counts one "test" per probe: unauthenticated budget is
-// 250 tests/hour per IP (500 with a free account token). The old
-// strategy (5 probes x up to 60 candidates + retries + 5-probe
-// retest + TLS) could demand ~500 tests in one refresh, so most
-// measurements came back unavailable (field: tested 36, passing 2,
-// unavailable 31). Now: 3 probes/measurement (2/3 majority, same as
-// the Python scanner) and a hard per-refresh budget with headroom
-// for the shared Cloudflare egress IP / a second refresh same hour.
-export const PROXY_PROBES = 3;
-export const PROXY_BUDGET_UNAUTH = 210;
-export const PROXY_BUDGET_TOKEN = 420;
-export const PROXY_WAVE = 6;  // concurrent measurements (scarce IR probes)
+// 250 tests/hour per IP (500 with a free account token). Live
+// 2026-12-27 10:01Z: candidates 140, tested 64, passing 0,
+// unavailable 64, probe_spent 210/210, reserve 0. Reconstruction:
+// 48 round-1 candidates + 6 eyeball retries + 16 "still short"
+// fresh candidates = 70 measurements x 3 probes. Every measurement
+// was unavailable (no probe evidence at all, not TCP failures), so
+// the IR probe pool -- eyeball first, then any-IR -- was dry, yet
+// the refresh kept feeding it candidates until the whole budget
+// was gone (retest/TLS spent nothing: nothing passed). Fixes:
+//  * 2 probes/measurement first pass (2/2 passes; 1/2 is borderline
+//    and only confirmed if the list is short; winners still get a
+//    2-probe retest, so a served proxy has 4-probe evidence);
+//  * waves of 3 concurrent measurements (6 probes demanded at
+//    once, not 18) so a scarce pool is not stampeded;
+//  * early abort when the unavailable rate stays high (see
+//    testProxiesFromIran), preserving the rest of the budget;
+//  * per-refresh cap at 60% of the hourly budget, leaving room
+//    for the shared Cloudflare egress IP / a retry the same hour.
+export const PROXY_PROBES = 2;
+export const PROXY_BUDGET_UNAUTH = 150;
+export const PROXY_BUDGET_TOKEN = 300;
+export const PROXY_WAVE = 3;  // concurrent measurements (scarce IR probes)
 // Proxies are precomputed by the Worker's cron trigger (hourly;
 // a full list younger than 5.5h is skipped, a thin list retries
 // next hour when the Globalping budget resets) and stored in a
@@ -255,7 +268,7 @@ export function formatTop10Messages(payload) {
     ? "\n⚠️ هیچ کانفیگ کاملاً تأییدشده‌ای پیدا نشد؛ این‌ها گزینه‌های جایگزین با وضعیت نامشخص‌اند."
     : "";
   const messages = [
-    `🏆 <b>${items.length} کانفیگ برتر</b> (✅ زنده تست‌شده اول، ساده‌ها جلوتر)\nآخرین اسکن: <code>${escapeHtml(generated)}</code>${fallbackNote}`,
+    `🏆 <b>${items.length} کانفیگ برتر</b> (✅ زنده تست‌شده و ساده‌ها اول، بعد کیفیت/سرعت دانلود اسکنر؛ پینگ اینترنت تو نیست)\nآخرین اسکن: <code>${escapeHtml(generated)}</code>${fallbackNote}`,
   ];
   for (const chunk of chunkEntries(items.map((item, i) => formatConfigEntry(item, i)))) {
     messages.push(chunk.join("\n\n"));
@@ -290,11 +303,37 @@ function finiteNumberOrNull(value) {
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
 }
+// Sanity cap mirroring scanner_core.MAX_REPORTED_MBPS: the
+// bounded payload saturates on fast datacenter tunnels and
+// reported ~99Mbps artifacts. Above the cap a config is simply
+// ">= cap"; old payloads carrying 99 are clamped here too.
+export const MAX_REPORTED_MBPS = 50;
 export function effectiveSpeed(item) {
   const sustained = finiteNumberOrNull(item?.sustained_mbps);
-  if (sustained !== null && sustained >= 0) return sustained;
+  if (sustained !== null && sustained >= 0) {
+    return Math.min(sustained, MAX_REPORTED_MBPS);
+  }
   const speed = finiteNumberOrNull(item?.speed_mbps);
-  return speed !== null && speed >= 0 ? speed : -1;
+  return speed !== null && speed >= 0
+    ? Math.min(speed, MAX_REPORTED_MBPS) : -1;
+}
+export function speedIsCapped(item) {
+  // The capped flag must belong to the figure actually shown
+  // (sustained preferred, mirroring run_scan.speed_is_capped):
+  // a capped burst must not turn a sustained 5Mbps into
+  // ">=5.00 Mbps", and vice versa.
+  const sustained = finiteNumberOrNull(item?.sustained_mbps);
+  if (sustained !== null && sustained >= 0) {
+    return Boolean(item?.sustained_capped)
+      || sustained > MAX_REPORTED_MBPS;
+  }
+  if (item?.speed_capped) return true;
+  const speed = finiteNumberOrNull(item?.speed_mbps);
+  return speed !== null && speed > MAX_REPORTED_MBPS;
+}
+export function speedIsSustained(item) {
+  const sustained = finiteNumberOrNull(item?.sustained_mbps);
+  return sustained !== null && sustained >= 0;
 }
 export function qualityBand(item) {
   const qb = finiteNumberOrNull(item?.quality_band);
@@ -382,8 +421,14 @@ function speedText(item) {
     : item?.usability_status === "ok" ? " — ▶️ یوتیوب ❌" : "";
   // Labelled: this is measured download speed through the tunnel
   // on the scanner, NOT ping and NOT the user's own speed.
-  return (speed < 0 ? "سرعت دانلود نامشخص"
-    : `سرعت دانلود ${speed.toFixed(2)} Mbps`) + yt;
+  // Sustained (deep download) and burst (short test) are named
+  // differently: a 1MB burst presented as plain "download speed"
+  // read as sustained throughput it never proved. A measured
+  // 0 means the deep download delivered nothing, not a rate.
+  if (speed < 0) return "سرعت دانلود نامشخص" + yt;
+  if (speed === 0) return "سرعت دانلود عملاً صفر (دانلود کامل نشد)" + yt;
+  return `سرعت دانلود ${speedIsSustained(item) ? "پایدار " : "(تست کوتاه) "}` +
+    `${speedIsCapped(item) ? "≥" : ""}${speed.toFixed(2)} Mbps` + yt;
 }
 function pingText(ms) {
   const n = finiteNumberOrNull(ms);
@@ -419,9 +464,16 @@ export function formatConfigEntry(item, index, myMs = null,
   // compare it with their own test ping and read it as speed.
   // Catalog rows carry neither metric: omit both instead of
   // printing "?ms — سرعت نامشخص" on every untested config.
-  const hasLatency = finiteNumberOrNull(item?.latency_ms) != null;
+  const latencyMs = finiteNumberOrNull(item?.latency_ms);
+  const delayMs = finiteNumberOrNull(item?.delay_ms);
   const metrics = [
-    ...(hasLatency ? [`پینگ اسکنر ${pingText(item.latency_ms)}`] : []),
+    // Negative latency is the scanner's "unmeasured" sentinel,
+    // never a ping; delay_ms (real generate_204/TTFB delay) is
+    // a different measurement and is labelled as such.
+    ...(latencyMs != null && latencyMs >= 0
+      ? [`پینگ اسکنر ${pingText(latencyMs)}`]
+      : delayMs != null && delayMs >= 0
+        ? [`تأخیر واقعی اسکنر ${pingText(delayMs)}`] : []),
     ...(effectiveSpeed(item) >= 0 || item?.youtube_ok
         || item?.usability_status === "ok" ? [speedText(item)] : []),
   ].join(" — ");
@@ -459,7 +511,7 @@ export function formatTop50Messages(payload) {
   }
   const qualified = items.length;
   const messages = [
-    `🏆 <b>${items.length} کانفیگ زنده</b> (ساده‌ها و سرعت دانلود بالاتر اول؛ پینگ اینترنت تو نیست)` +
+    `🏆 <b>${items.length} کانفیگ زنده</b> (ساده‌ها اول، بعد کیفیت/سرعت دانلود اسکنر؛ پینگ اینترنت تو نیست)` +
     (items.length < 50
       ? `\nفعلاً ${items.length} کانفیگ زنده در کاتالوگ روزانه هست.`
       : "") + `\n` +
@@ -872,6 +924,64 @@ export function subscriptionLines(items, limit = Infinity) {
     if(lines.length>=limit)break;
   }
   return lines;
+}
+// Exact line count of the GitHub sub for these items: sanitized,
+// exact-deduped, at most maxPerServer credentials per server
+// host:port (run_scan.subscription_lines). Counting merely
+// sanitizable configs overstated every country/type sub: ten
+// credentials on one server import as two lines, not ten.
+function subLineCounter(maxPerServer) {
+  const seen = new Set(); const perServer = new Map(); let count = 0;
+  return {
+    add(item) {
+      const cfg = sanitizeConfigForSub(item?.config);
+      if (!cfg || seen.has(cfg)) return;
+      if (maxPerServer) {
+        let key = "";
+        if (cfg.startsWith("vmess://")) {
+          try {
+            const j = JSON.parse(
+              b64DecodeText(cfg.slice(8).split("#")[0]));
+            key = `${String(j.add || "").toLowerCase()}:${j.port}`;
+          } catch { key = ""; }
+        } else {
+          try {
+            const u = new URL(cfg);
+            key = `${u.hostname.toLowerCase()}:${u.port}`;
+          } catch { key = ""; }
+        }
+        if (key) {
+          if ((perServer.get(key) || 0) >= maxPerServer) return;
+          perServer.set(key, (perServer.get(key) || 0) + 1);
+        }
+      }
+      seen.add(cfg); count += 1;
+    },
+    get count() { return count; },
+  };
+}
+export function subscriptionLineCount(items, maxPerServer = 2) {
+  const counter = subLineCounter(maxPerServer);
+  for (const item of items || []) counter.add(item);
+  return counter.count;
+}
+// One pass for a country's total + per-type sub counts (the
+// per-type subs dedup/cap independently, like their files).
+export function subscriptionCountsByType(items, typeOf,
+    maxPerServer = 2) {
+  const total = subLineCounter(maxPerServer);
+  const byType = new Map();
+  for (const item of items || []) {
+    total.add(item);
+    const type = typeOf(item);
+    if (!byType.has(type)) byType.set(type, subLineCounter(maxPerServer));
+    byType.get(type).add(item);
+  }
+  const counts = {};
+  for (const [type, counter] of byType) {
+    if (counter.count) counts[type] = counter.count;
+  }
+  return { total: total.count, byType: counts };
 }
 export function subscriptionBody(items, limit = Infinity) {
   // One config per line inside the base64 payload, LF endings, trailing LF.
@@ -1287,10 +1397,10 @@ function globalpingBody(proxy, tls = false, eyeball = true) {
 }
 
 export function proxyMajority(tcp) {
-  // Majority of Iran probes with at least 2 successes: 2/3, 2/2
-  // (probe pool returned fewer than requested) and 3/5 pass;
-  // 1/x, 2/4 and 2/5 do not. The old >=3-success rule dropped
-  // every proxy when only 2 Iran probes answered.
+  // Majority of Iran probes with at least 2 successes: 2/2 (the
+  // 2-probe first pass), 2/3 and 3/5 pass; 1/x, 2/4 and 2/5 do
+  // not. A 1/2 first pass is borderline, not a pass: it is only
+  // confirmed by a second measurement when the list is short.
   return Boolean(tcp && tcp.tested >= 2 && tcp.ok >= 2
     && tcp.ok * 2 > tcp.tested);
 }
@@ -1326,35 +1436,88 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
     if (reason) diagnostics[reason] = (diagnostics[reason] || 0) + 1;
   };
   const tested = [];
-  const passCount = () => tested.filter((p) => proxyMajority(p.tcp)).length;
+  // A pass is a first-pass majority (2/2), or a borderline first
+  // pass (1/1, 1/2) whose confirmation measurement brings the
+  // combined evidence to a majority with >=2 successes (2/3, 3/4).
+  const isPassing = (p) => proxyMajority(p.tcp)
+    || Boolean(p.confirmed && p.tcp?.tested && p.tcp2?.tested
+      && p.tcp.ok + p.tcp2.ok >= 2
+      && (p.tcp.ok + p.tcp2.ok) * 2 > p.tcp.tested + p.tcp2.tested);
+  const passCount = () => tested.filter(isPassing).length;
   const affordable = (reserve = 0) =>
     Math.max(0, Math.floor((budget - spent) / PROXY_PROBES) - reserve);
+  // Probe-pool health, per scope: "unavailable" means the
+  // measurement returned no probe evidence at all (no_probes /
+  // timeout / empty / http error), which says nothing about the
+  // proxy. Feeding more candidates into a dry pool only burns
+  // the hourly budget (live: 64/64 unavailable, 210/210 spent).
+  let attempts = 0;
+  let unavailableAttempts = 0;
+  let consecutiveUnavailable = 0;
+  const scopeAttempts = { eyeball: 0, any: 0 };
+  const scopeUnavailable = { eyeball: 0, any: 0 };
+  let aborted = false;
+  const unavailableRate = () =>
+    attempts ? unavailableAttempts / attempts : 0;
+  const checkPoolDead = () => {
+    if (aborted || scope !== "any") return;
+    const a = scopeAttempts.any;
+    const dead = (a >= 9 && scopeUnavailable.any / a >= 0.75)
+      || consecutiveUnavailable >= 9;
+    if (dead) {
+      aborted = true;
+      diagnostics.early_abort = 1;
+    }
+  };
+  // Previous winners first, then lazzzyturtle, then the other
+  // proven channels; stable within a tier (tested order).
+  const priority = (p) => p.previous ? 0
+    : p.channel === "lazzzyturtle" ? 1
+    : PROXY_CHANNEL_WEIGHTS[p.channel] ? 2 : 3;
+  const byPriority = (list) => list
+    .map((p, i) => [p, i])
+    .sort((a, b) => priority(a[0]) - priority(b[0]) || a[1] - b[1])
+    .map(([p]) => p);
 
   async function probeBatch(batch, { tls = false, retest = false } = {}) {
     const eyeball = scope === "eyeball";
+    const batchScope = scope;
+    let batchOk = 0;
     await Promise.all(batch.map(async (proxy, j) => {
       if (staggerMs) await sleep(j * staggerMs);
       spent += PROXY_PROBES;
+      attempts += 1;
+      scopeAttempts[batchScope] += 1;
       const result = await globalpingMeasurement(fetchImpl,
         globalpingBody(proxy, tls, eyeball),
         Math.min(deadline, Date.now() + 40000), token, pollMs);
-      if (!tls && !retest) proxy.probedScope = scope;
+      if (!tls && !retest) proxy.probedScope = batchScope;
       if (result?.tested) {
+        batchOk += 1;
         if (tls) proxy.tls = result;
         else if (retest) proxy.tcp2 = result;
-        else { proxy.tcp = result; proxy.iranScope = scope; }
+        else { proxy.tcp = result; proxy.iranScope = batchScope; }
       } else {
         note(result?.error || "empty");
+        unavailableAttempts += 1;
+        scopeUnavailable[batchScope] += 1;
         if (tls) proxy.tls = null;
         else if (retest) proxy.tcp2 = null;
         else proxy.tcp = null;
       }
     }));
+    // Batch-level streak (parallel completion order is not
+    // evidence): a wave with any probe evidence resets it.
+    consecutiveUnavailable = batchOk
+      ? 0 : consecutiveUnavailable + batch.length;
+    diagnostics.probe_attempts = attempts;
+    diagnostics.unavailable_attempts = unavailableAttempts;
+    checkPoolDead();
   }
   async function probeWaves(list, { tls = false, retest = false,
                                      reserve = 0 } = {}) {
     for (let i = 0; i < list.length && Date.now() < deadline; i += PROXY_WAVE) {
-      if (diagnostics.rate_limited) break;
+      if (diagnostics.rate_limited || aborted) break;
       const batch = list.slice(i, i + PROXY_WAVE)
         .slice(0, affordable(reserve));
       if (!batch.length) break;
@@ -1375,7 +1538,7 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
   let cursor = 0;
   const round1Cap = token ? 72 : 48;
   while (cursor < queue.length && tested.length < round1Cap
-      && passCount() < 12 && !diagnostics.rate_limited
+      && passCount() < 12 && !diagnostics.rate_limited && !aborted
       && Date.now() < deadline && affordable(16) > 0) {
     const batch = queue.slice(cursor, cursor + PROXY_WAVE)
       .slice(0, affordable(16));
@@ -1384,44 +1547,64 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
     await probeBatch(batch);
     // Eyeball pool dry (most measurements unavailable, not merely
     // failing): switch remaining probes to any Iran probe instead
-    // of burning the whole budget on no_probes/timeouts, then
-    // retrying everything a second time.
+    // of burning the whole budget on no_probes/timeouts. Retry
+    // only that wave (the best previous/lazzzyturtle candidates)
+    // as the any-scope canary; checkPoolDead then aborts the
+    // refresh if any-IR is dry too, preserving the budget.
     if (scope === "eyeball" && !diagnostics.rate_limited
-        && tested.length >= PROXY_WAVE) {
-      const unavailable = tested.filter((p) => !p.tcp).length;
-      if (unavailable / tested.length >= 0.5 && passCount() < 6) {
+        && scopeAttempts.eyeball >= PROXY_WAVE) {
+      const rate = scopeUnavailable.eyeball / scopeAttempts.eyeball;
+      if (rate >= 0.5 && passCount() < 10) {
         scope = "any";
         diagnostics.scope_switched = 1;
-        // Immediately retry that wave on the any-scope: it held
-        // the best (lazzzyturtle/previous) candidates.
-        const retry = tested.filter((p) => !p.tcp)
-          .slice(0, affordable(16));
+        const retry = byPriority(tested.filter((p) => !p.tcp))
+          .slice(0, Math.min(PROXY_WAVE, affordable(16)));
         if (retry.length) await probeBatch(retry);
       }
     }
   }
   // Retry eyeball-unavailable candidates once on any Iran probe
-  // (probe-unavailable is not "filtered"), best channels first
-  // (tested order already is). Skipped for candidates already
-  // probed on the any-scope after a switch.
-  if (!diagnostics.rate_limited && passCount() < 12) {
-    // Only eyeball-probed unknowns gain evidence from an
-    // any-scope retry; re-probing any-scope unknowns burned
-    // budget that fresh candidates needed when the list was thin.
-    const unknown = tested.filter(
-      (p) => !p.tcp && p.probedScope !== "any")
-      .slice(0, token ? 20 : 10);
+  // (probe-unavailable is not "filtered"), previous/lazzzyturtle
+  // first, capped at 6: unknown retries are the lowest-yield
+  // spend (the old cap of 10-20 re-probed mostly other channels).
+  // Skipped for candidates already probed on the any-scope, and
+  // entirely once the pool is declared dead.
+  if (!diagnostics.rate_limited && !aborted && passCount() < 10) {
+    const unknown = byPriority(tested.filter(
+      (p) => !p.tcp && p.probedScope !== "any")).slice(0, 6);
     if (unknown.length && scope === "eyeball") {
       scope = "any";
       diagnostics.scope_switched = 1;
     }
-    await probeWaves(unknown, { reserve: 10 });
+    await probeWaves(unknown, { reserve: 12 });
   }
-  // Still short: spend remaining budget (minus a retest reserve
-  // sized to current winners) on fresh candidates, not retests.
-  while (cursor < queue.length && passCount() < 12
-      && !diagnostics.rate_limited && Date.now() < deadline) {
-    const reserve = Math.min(12, passCount());
+  // Borderline first passes (1/1, 1/2) get one confirmation
+  // measurement only when the list is short, previous/
+  // lazzzyturtle first, capped at 8. Confirmed proxies already
+  // have two measurements, so the retest round skips them.
+  let confirmedCount = 0;
+  const confirmBorderline = async () => {
+    if (diagnostics.rate_limited || aborted || passCount() >= 10
+        || confirmedCount >= 8) return;
+    const borderline = byPriority(tested.filter((p) =>
+      !p.confirmed && p.tcp?.tested && p.tcp.ok >= 1
+      && !proxyMajority(p.tcp))).slice(0, 8 - confirmedCount);
+    confirmedCount += borderline.length;
+    for (const p of borderline) p.confirmed = true;
+    await probeWaves(borderline, { retest: true, reserve: 10 });
+  };
+  await confirmBorderline();
+  // Still short: extend screening to fresh candidates only while
+  // the probe pool is demonstrably healthy (unavailable rate
+  // <50%). The old loop spent the entire remaining budget here
+  // regardless -- in the live failure that was the last 16
+  // candidates into a dead pool. Bounded by the per-refresh cap
+  // and a retest reserve sized to current winners.
+  const extensionCap = token ? 96 : 72;
+  while (cursor < queue.length && tested.length < extensionCap
+      && passCount() < 12 && !diagnostics.rate_limited && !aborted
+      && unavailableRate() < 0.5 && Date.now() < deadline) {
+    const reserve = Math.min(12, passCount() + 2);
     if (affordable(reserve) <= 0) break;
     const batch = queue.slice(cursor, cursor + PROXY_WAVE)
       .slice(0, affordable(reserve));
@@ -1429,20 +1612,35 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
     tested.push(...batch);
     await probeBatch(batch);
   }
-  let passing = tested.filter((p) => proxyMajority(p.tcp));
+  // Borderlines found during extension get the same one
+  // confirmation chance, still only when short.
+  await confirmBorderline();
+  let passing = tested.filter(isPassing);
   for (const p of passing) p.score = proxyScore(p);
   passing.sort((a, b) => b.score - a.score
     || (a.tcp.latency ?? 9999) - (b.tcp.latency ?? 9999));
   // Round 2: retest top candidates with fresh probes; only a
   // majority-again (or an unavailable/insufficient retest, which
   // keeps the round-1 evidence) stays. 2/2 retest passes.
-  await probeWaves(passing.slice(0, 14), { retest: true, reserve: 4 });
-  passing = passing.filter((p) => !p.tcp2?.tested
-    || p.tcp2.tested < 2 || proxyMajority(p.tcp2));
-  // Fake-TLS (ee) proxies: TLS/SNI handshake evidence with any
-  // leftover budget, top 6.
-  await probeWaves(passing.filter((p) => p.sni).slice(0, 6),
-                   { tls: true });
+  // Borderline-confirmed proxies already have two measurements
+  // and are not retested a third time. If the pool was declared
+  // dead, retest/TLS would only burn preserved budget for
+  // unavailable results that change nothing, so both are skipped
+  // and the first-pass evidence stands.
+  if (!aborted) {
+    await probeWaves(
+      passing.filter((p) => !p.confirmed).slice(0, 12),
+      { retest: true, reserve: 3 });
+    passing = passing.filter((p) => p.confirmed || !p.tcp2?.tested
+      || p.tcp2.tested < 2 || proxyMajority(p.tcp2));
+  }
+  // Fake-TLS (ee) proxies: TLS/SNI handshake evidence is a score
+  // bonus only, never a gate, so it is the first spend cut: top
+  // 4, only with leftover budget and a healthy pool.
+  if (!aborted && unavailableRate() < 0.5) {
+    await probeWaves(passing.filter((p) => p.sni).slice(0, 4),
+                     { tls: true });
+  }
   for (const p of passing) p.score = proxyScore(p);
   passing.sort((a, b) => b.score - a.score
     || (Math.min(a.tcp.latency ?? 9999, a.tcp2?.latency ?? 9999)
@@ -1475,6 +1673,7 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
   return { selected: selected.slice(0, 10), tested: tested.length,
            passing: passing.length,
            rateLimited: Boolean(diagnostics.rate_limited),
+           aborted,
            unavailable: tested.filter((p) => !p.tcp).length,
            diagnostics, spent, budget, scope };
 }
@@ -1721,6 +1920,7 @@ export function sanitizeProxyAttempt(raw) {
     diagnostics: counts(raw.diagnostics),
     probe_spent: num(raw.probe_spent),
     probe_budget: num(raw.probe_budget),
+    probe_aborted: Boolean(raw.probe_aborted),
     scope: ["eyeball", "any"].includes(raw.scope) ? raw.scope : null,
     rate_limited: Boolean(raw.rate_limited),
     fresh_count: num(raw.fresh_count),
@@ -1740,6 +1940,7 @@ export function proxyAttemptFromPayload(payload, outcome, extra = {}) {
     diagnostics: payload?.diagnostics,
     probe_spent: payload?.probe_spent,
     probe_budget: payload?.probe_budget,
+    probe_aborted: payload?.probe_aborted,
     scope: payload?.scope,
     rate_limited: payload?.rateLimited,
     fresh_count: payload?.fresh_count
@@ -1774,9 +1975,11 @@ async function refreshProxiesOnce(fetchImpl = fetch, opts = {}) {
   // likeliest passes and keep a thin list recoverable.
   const previousCandidates = [];
   const prevSeen = new Set();
-  const reserveFresh = (opts.reserve || []).filter((item) =>
-    Date.now() - (Date.parse(item?.seen_at || "") || 0)
-      <= PROXY_RESERVE_CANDIDATE_MS);
+  const reserveFresh = (opts.reserve || []).filter((item) => {
+    const at = Date.parse(item?.seen_at || item?.confirmed_at || "");
+    return !Number.isFinite(at)
+      || Date.now() - at <= PROXY_RESERVE_CANDIDATE_MS;
+  });
   for (const item of [...(opts.previous?.items || []),
                       ...reserveFresh]) {
     const parsed = extractProxyLinks(item?.link || "",
@@ -1788,8 +1991,17 @@ async function refreshProxiesOnce(fetchImpl = fetch, opts = {}) {
     previousCandidates.push({ ...parsed, previous: true });
     if (previousCandidates.length >= 20) break;
   }
+  // A fresh channel post of a previous/reserve endpoint must not
+  // displace the previous copy in candidate dedup (losing the
+  // previous flag/priority) or be probed as a second candidate.
+  const freshEntries = entries.map((entry) => ({
+    ...entry,
+    items: (entry.items || []).filter((item) =>
+      !prevSeen.has(`${String(item.server).toLowerCase()}:${item.port}`)),
+  }));
   const candidates = balancedProxyCandidates([
-    { channel: "__previous", items: previousCandidates }, ...entries]);
+    { channel: "__previous", items: previousCandidates },
+    ...freshEntries]);
   const result = candidates.length
     ? await testProxiesFromIran(candidates, fetchImpl, opts)
     : { selected: [], tested: 0, passing: 0, rateLimited: false,
@@ -1810,6 +2022,7 @@ async function refreshProxiesOnce(fetchImpl = fetch, opts = {}) {
     candidates: candidates.length,
     scope: result.scope || null,
     probe_spent: result.spent || 0, probe_budget: result.budget || 0,
+    probe_aborted: Boolean(result.aborted),
   };
   return mergeProxyPayloads(fresh, opts.previous, Date.now(),
                             opts.reserve || []);
@@ -1870,6 +2083,52 @@ export class ProxyStore {
     await this.state.storage.put("proxy_reserve", reserve);
     return reserve;
   }
+  // Seed/top up the reserve from the currently stored list.
+  // A list stored before the reserve existed (or only ever kept
+  // through kept_previous_empty refreshes, which never called
+  // updateReserve) left reserve at 0 forever (live 2026-12-27),
+  // so carry recovery and reserve re-probing had nothing to work
+  // with. Existing reserve entries keep their seen_at; seeded
+  // items use their confirmation time (confirmed_at, else the
+  // stored list's generated_at) so the 48h/7d windows stay
+  // honest. Idempotent; called on reserve/status reads and on
+  // the kept-previous PUT path.
+  async seedReserveFromStored() {
+    const stored = await this.state.storage.get("latest");
+    const existing = (await this.state.storage.get(
+      "proxy_reserve")) || [];
+    if (!stored?.items?.length) return existing;
+    const now = Date.now();
+    const byKey = new Map();
+    for (const item of existing) {
+      if (item?.link) byKey.set(proxyItemKey(item), item);
+    }
+    let changed = false;
+    for (const item of stored.items) {
+      if (!item?.link) continue;
+      const key = proxyItemKey(item);
+      if (byKey.has(key)) continue;
+      const seenAt = item.confirmed_at || stored.generated_at
+        || new Date(now).toISOString();
+      byKey.set(key, { link: item.link, channel: item.channel,
+        iranScope: item.iranScope, tcp: item.tcp || null,
+        tcp2: item.tcp2 || null, tls: item.tls || null,
+        seen_at: seenAt });
+      changed = true;
+    }
+    if (!changed) return existing;
+    const reserve = [...byKey.values()]
+      .filter((i) => {
+        const at = Date.parse(i.seen_at || "");
+        return !Number.isFinite(at)
+          || now - at <= PROXY_RESERVE_CANDIDATE_MS;
+      })
+      .sort((a, b) => (Date.parse(b.seen_at) || 0)
+                      - (Date.parse(a.seen_at) || 0))
+      .slice(0, PROXY_RESERVE_MAX);
+    await this.state.storage.put("proxy_reserve", reserve);
+    return reserve;
+  }
   async handle(request) {
     const path = new URL(request.url).pathname;
     if (request.method === "POST" && path.endsWith("/attempt")) {
@@ -1880,8 +2139,7 @@ export class ProxyStore {
       return Response.json({ ok: Boolean(attempt), attempt });
     }
     if (path.endsWith("/reserve")) {
-      const items = (await this.state.storage.get(
-        "proxy_reserve")) || [];
+      const items = await this.seedReserveFromStored();
       return Response.json({ ok: true, items });
     }
     if (request.method === "PUT" && path.endsWith("/latest")) {
@@ -1900,6 +2158,7 @@ export class ProxyStore {
       // Empty merge (no fresh winners, incl. a payload of only
       // expired carried items) keeps the stored list untouched.
       if (existing?.items?.length && !merged.items.length) {
+        await this.seedReserveFromStored();
         if (hasDiagnostics) {
           await this.recordAttempt(proxyAttemptFromPayload(
             payload, "kept_previous_empty",
@@ -2094,6 +2353,7 @@ export class ProxyStore {
     }
     if (path.endsWith("/status")) {
       const payload = await this.state.storage.get("latest");
+      const reserve = await this.seedReserveFromStored();
       const feedback = (await this.state.storage.get("feedback")) || {};
       const channels = {};
       for (const item of payload?.items || []) {
@@ -2114,14 +2374,14 @@ export class ProxyStore {
         proxy_carried_count: payload?.carried_count ?? null,
         proxy_probe_spent: payload?.probe_spent ?? null,
         proxy_probe_budget: payload?.probe_budget ?? null,
+        proxy_probe_aborted: payload?.probe_aborted ?? null,
         proxy_candidates: payload?.candidates ?? null,
         proxy_channel_fetch: payload?.channel_fetch || {},
         proxy_last_attempt: sanitizeProxyAttempt(
           await this.state.storage.get("proxy_last_attempt")),
         proxy_last_refresh: sanitizeProxyAttempt(
           await this.state.storage.get("proxy_last_refresh")),
-        proxy_reserve_count: ((await this.state.storage.get(
-          "proxy_reserve")) || []).length,
+        proxy_reserve_count: reserve.length,
         feedback,
         browser_agg: (await this.state.storage.get("browser_agg")) || {},
       });
@@ -2318,28 +2578,59 @@ export function publicStatus(storeStatus) {
   const browserByPattern = {};
   for (const [key, agg] of Object.entries(storeStatus?.browser_agg || {})) {
     const pattern = key.split("|")[0];
+    if (!FEEDBACK_PATTERNS.has(pattern)) continue;
     const cur = browserByPattern[pattern] || { n: 0, ok: 0 };
-    cur.n += agg.n || 0; cur.ok += agg.ok || 0;
+    cur.n += Math.max(0, Number(agg.n) || 0);
+    cur.ok += Math.max(0, Number(agg.ok) || 0);
     browserByPattern[pattern] = cur;
   }
+  // Never pass DO objects through raw: a stored payload that
+  // somehow carried a host/link/secret in a count map would
+  // otherwise be republished on this unauthenticated endpoint.
+  // Reuse the attempt sanitizer for the count-shaped fields and
+  // rebuild feedback as pattern/channel -> {ok, bad} counts only.
+  const attempt = sanitizeProxyAttempt({
+    outcome: "stored",
+    diagnostics: storeStatus?.proxy_diagnostics,
+    channel_counts: storeStatus?.proxy_channel_counts,
+    channel_fetch: storeStatus?.proxy_channel_fetch });
+  const channels = {};
+  for (const [ch, n] of Object.entries(
+      storeStatus?.proxy_channels || {})) {
+    if (PROXY_CHANNELS.includes(ch)) {
+      channels[ch] = Math.max(0, Math.round(Number(n) || 0));
+    }
+  }
+  const feedback = {};
+  for (const [key, counts] of Object.entries(
+      storeStatus?.feedback || {})) {
+    if (!/^(config|proxy):[a-z0-9_]{1,40}$/i.test(key)) continue;
+    feedback[key] = {
+      ok: Math.max(0, Math.round(Number(counts?.ok) || 0)),
+      bad: Math.max(0, Math.round(Number(counts?.bad) || 0)) };
+  }
+  const generatedAt = Date.parse(storeStatus?.proxy_generated_at || "");
   return {
     ok: Boolean(storeStatus),
     store_available: Boolean(storeStatus),
-    proxy_count: storeStatus?.proxy_count || 0,
-    proxy_generated_at: storeStatus?.proxy_generated_at || null,
-    proxy_channels: storeStatus?.proxy_channels || {},
+    proxy_count: Math.max(0,
+      Math.round(Number(storeStatus?.proxy_count) || 0)),
+    proxy_generated_at: Number.isFinite(generatedAt)
+      ? new Date(generatedAt).toISOString() : null,
+    proxy_channels: channels,
     proxy_tested: storeStatus?.proxy_tested ?? null,
     proxy_passing: storeStatus?.proxy_passing ?? null,
     proxy_unavailable: storeStatus?.proxy_unavailable ?? null,
     proxy_rate_limited: storeStatus?.proxy_rate_limited ?? null,
-    proxy_diagnostics: storeStatus?.proxy_diagnostics || {},
-    proxy_channel_counts: storeStatus?.proxy_channel_counts || {},
+    proxy_diagnostics: attempt?.diagnostics || {},
+    proxy_channel_counts: attempt?.channel_counts || {},
     proxy_fresh_count: storeStatus?.proxy_fresh_count ?? null,
     proxy_carried_count: storeStatus?.proxy_carried_count ?? null,
     proxy_probe_spent: storeStatus?.proxy_probe_spent ?? null,
     proxy_probe_budget: storeStatus?.proxy_probe_budget ?? null,
+    proxy_probe_aborted: storeStatus?.proxy_probe_aborted ?? null,
     proxy_candidates: storeStatus?.proxy_candidates ?? null,
-    proxy_channel_fetch: storeStatus?.proxy_channel_fetch || {},
+    proxy_channel_fetch: attempt?.channel_fetch || {},
     // Last attempt + last real refresh, aggregate only: this is
     // how a thin/stale list is diagnosed from outside (found
     // none vs rate-limited vs channels throttled vs never ran).
@@ -2348,7 +2639,7 @@ export function publicStatus(storeStatus) {
     proxy_last_refresh: sanitizeProxyAttempt(
       storeStatus?.proxy_last_refresh),
     proxy_reserve_count: storeStatus?.proxy_reserve_count ?? null,
-    feedback: storeStatus?.feedback || {},
+    feedback,
     browser_by_pattern: browserByPattern,
   };
 }
@@ -2367,7 +2658,17 @@ export function formatStatusMessage(top10, storeStatus, now = Date.now()) {
     const tc = top10.type_counts || {};
     const typeLine = CONFIG_TYPES.filter(([k]) => tc[k])
       .map(([k, label]) => `${label}: ${num(tc[k])}`).join(" | ");
-    if (typeLine) lines.push(`🧩 ${typeLine}`);
+    // type_counts/catalog_total are the FULL catalog; the bot
+    // lists and GitHub subs carry the embedded, sanitized,
+    // deduped slice, so say which is which instead of letting
+    // the two totals look like lost configs.
+    if (typeLine) lines.push(`🧩 کاتالوگ کامل: ${typeLine}`);
+    if (top10.subs && top10.subs.all != null) {
+      lines.push(`🔗 ساب گیت‌هاب: همه ${num(top10.subs.all)}، ` +
+        `زنده ${num(top10.subs.alive)} کانفیگ قابل وارد کردن` +
+        (top10.subs.kept_previous
+          ? " (ساب قبلی نگه داشته شد؛ اسکن جدید خیلی کوچیک بود)" : ""));
+    }
   } else {
     lines.push("⚠️ کانفیگ‌ها: آخرین اسکن در دسترس نیست؛ بعد از اسکن بعدی دوباره /status رو بزن.");
   }
@@ -2708,18 +3009,43 @@ export async function fetchCatalog(env, fetchImpl = fetch) {
     if (Array.isArray(list)) poolItems.push(...list);
   }
   const countries = {};
-  const seenCfg = new Set();
+  // Dedup by sanitized config identity, not the raw string:
+  // the same config rides the embedded country slice and the
+  // alive/speed/top10 pools under different display names
+  // (#fragment, vmess ps), so exact-string dedup counted it
+  // 2-4 times and country/type totals exceeded every sub.
+  const seenCfg = new Map();
   for (const item of poolItems) {
     const cfg = String(item?.config || "").trim();
-    if (!cfg || seenCfg.has(cfg)) continue;
-    seenCfg.add(cfg);
+    if (!cfg) continue;
+    const key = sanitizeConfigForSub(cfg) || cfg.split("#")[0];
+    const existing = seenCfg.get(key);
+    if (existing) {
+      // Keep the embedded row (authoritative type/country) but
+      // upgrade its evidence from a pool copy of the same
+      // config: alive flag and quality band must not be lost
+      // just because the catalog copy was TCP-only/untested.
+      if (item.alive === true && !existing.alive) {
+        existing.alive = true;
+        existing.tcp_only = false;
+      }
+      if (existing.quality_band == null
+          && item.quality_band != null) {
+        existing.quality_band = item.quality_band;
+      }
+      continue;
+    }
     const code = /^[A-Z]{2}$/.test(String(item.country_code || ""))
       ? item.country_code : "??";
     const entry = countries[code] || (countries[code] = {
       code, name_fa: item.country_name_fa || code,
       flag: item.country_flag || "", count: 0, alive_count: 0, items: [] });
-    entry.items.push({ ...item, alive: item.alive !== false,
-      type: item.type || configType(item), country_code: code });
+    const stored = { ...item, alive: item.alive !== false,
+      type: item.type || configType(item), country_code: code };
+    entry.items.push(stored);
+    seenCfg.set(key, stored);
+  }
+  for (const entry of Object.values(countries)) {
     entry.count = entry.items.length;
     entry.alive_count = entry.items.filter((i) => i.alive).length;
   }
@@ -2973,16 +3299,16 @@ async function sendCountry(env, chatId, code, fetchImpl, offset = 0, userId = nu
       // Only advertise sub links that would import non-empty:
       // a country whose configs all fail sanitizing has an
       // empty GitHub sub file, and linking it reads as a bug.
-      const importable = all.filter(
-        (it) => sanitizeConfigForSub(it.config));
-      if (importable.length) {
-        messages[0] += `\n🔗 لینک ساب این کشور (${importable.length} کانفیگ قابل وارد کردن):\n<code>${escapeHtml(subUrl(env, code))}</code>`;
+      // Advertised counts are the sub's actual line counts
+      // (sanitized + deduped + per-server cap), not the raw
+      // catalog count for the country.
+      const subCounts = subscriptionCountsByType(all, (it) =>
+        it.type && CATALOG_TYPE_KEYS.includes(it.type)
+          ? it.type : configType(it));
+      if (subCounts.total) {
+        messages[0] += `\n🔗 لینک ساب این کشور (${subCounts.total} کانفیگ قابل وارد کردن):\n<code>${escapeHtml(subUrl(env, code))}</code>`;
       }
-      const typeCounts = {};
-      for (const it of importable) {
-        const t = it.type && CATALOG_TYPE_KEYS.includes(it.type) ? it.type : configType(it);
-        typeCounts[t] = (typeCounts[t] || 0) + 1;
-      }
+      const typeCounts = subCounts.byType;
       const combined = CONFIG_TYPES.filter(([k]) => typeCounts[k])
         .map(([k, label]) => `${label} (${typeCounts[k]}):\n<code>${escapeHtml(subUrl(env, `${code}/${k}`))}</code>`);
       if (combined.length)
@@ -3016,7 +3342,7 @@ async function sendTypes(env, chatId, fetchImpl, userId = null) {
     await telegram(env, "sendMessage", {
       chat_id: chatId,
       text: keyboard.inline_keyboard.length
-        ? `نوع کانفیگ رو انتخاب کن (عدد داخل پرانتز = همه کانفیگ‌های اون نوع، ✅ زنده تست‌شده اول لیست؛ مجموع ${items.length}):`
+        ? `نوع کانفیگ رو انتخاب کن (عدد داخل پرانتز = کانفیگ‌های لیست اون نوع، ✅ زنده تست‌شده اول؛ مجموع ${items.length}؛ ساب هر نوع نسخهٔ بدون‌تکراری و قابل‌واردکردنه و تعدادش کمتره):`
         : "کاتالوگ روزانه هنوز آماده نیست؛ بعداً دوباره امتحان کن.",
       reply_markup: keyboard.inline_keyboard.length
         ? keyboard : await replyKeyboardForUser(env, userId, chatId),
@@ -3345,7 +3671,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "❓ راهنما\n\n📶 تست از اینترنت من — VPN رو خاموش کن، بعد تست بگیر\n🏆 ۵۰ تای برتر اینترنت من — قبول‌شده‌های تست تو + ساب شخصی\n⭐ ۱۰ کانفیگ برتر / 🔥 ۵۰ کانفیگ — آماده، بدون تست شخصی\n🌍 کشورها — کانفیگ و ساب هر کشور\n🧩 نوع کانفیگ — ساب Reality/TCP/WS و…\n🔌 پروکسی — پروکسی تلگرام تست‌شده از ایران\n📊 وضعیت اسکنر — آخرین اسکن و تعداد کانفیگ‌ها\n\n💡 لینک ساب رو کپی کن توی برنامه‌ت؛ زیر هر لیست هم با ✅/❌ بگو کار کرد یا نه تا لیست‌ها بهتر بشن.",
+      text: "❓ راهنما\n\n📶 تست از اینترنت من — VPN رو خاموش کن، بعد تست بگیر\n🏆 ۵۰ تای برتر اینترنت من — قبول‌شده‌های تست تو + ساب شخصی\n⭐ ۱۰ کانفیگ برتر / 🔥 ۵۰ کانفیگ — آماده، بدون تست شخصی\n🌍 کشورها — کانفیگ و ساب هر کشور\n🧩 نوع کانفیگ — ساب Reality/TCP/WS و…\n🔌 پروکسی — پروکسی تلگرام تست‌شده از ایران\n📊 وضعیت اسکنر — آخرین اسکن و تعداد کانفیگ‌ها\n\n▶️ <b>تلگرام میاد ولی یوتیوب نه؟</b> توی v2rayNG: تنظیمات ← Routing رو روی «Bypass LAN and mainland» نذار؛ حالت Global یا Bypass LAN. Sniffing روشن، Allow insecure فقط اگه کانفیگ لازم داشت. DNS رو 8.8.8.8 بذار. کانفیگ‌های دارای برچسب «▶️ یوتیوب ✅» توی لیست ۱۰/۵۰ برتر تست یوتیوب رو رد کردن؛ اونا رو اول امتحان کن.\n\n💡 لینک ساب رو کپی کن توی برنامه‌ت؛ زیر هر لیست هم با ✅/❌ بگو کار کرد یا نه تا لیست‌ها بهتر بشن.",
       reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: true, action: "help" };
@@ -3606,6 +3932,11 @@ export function configPattern(item) {
   if (!sni && proto === "trojan") sni = param("peer");
   if (!sni && proto === "vmess") sni = param("host");
   const hostDomain = domainOf(host);
+  // Implicit SNI (mirrors run_scan._effective_sni): no explicit
+  // SNI + domain host => SNI defaults to the host domain, so
+  // domain TCP+TLS without sni= is plain_domain_sni, while a
+  // bare-IP host presents no SNI (plain_ip_no_sni).
+  if (!sni && hostDomain && !isIp(hostDomain)) sni = hostDomain;
   const sniDomain = domainOf(sni);
   const plainSecurityOk = proto === "trojan"
     ? ["", "tls"].includes(security)
@@ -3929,7 +4260,7 @@ details{margin:2px 0}summary{cursor:pointer;color:var(--acc);font-size:13px}
 📱 تا تموم شدن تست، همین صفحه رو باز نگه دار و صفحه گوشی رو خاموش نکن.</div>
 <div class="card"><div id="exit" class="muted">در حال بررسی خروجی اینترنت تو…</div>
 <div id="count" class="muted"></div></div>
-<button id="start" disabled>🚀 شروع تست</button>
+<button id="start">🚀 شروع تست</button>
 <div class="stats" id="stats" hidden>
 <div class="stat"><b class="num" id="stDone">۰</b><span>تست‌شده</span></div>
 <div class="stat"><b class="num ok" id="stOk">۰</b><span>موفق ✅</span></div>
@@ -3971,8 +4302,21 @@ function getInitData(){
  try{if(window.Telegram&&window.Telegram.WebApp&&window.Telegram.WebApp.initData)return window.Telegram.WebApp.initData;}catch(e){}
  try{var h=new URLSearchParams(location.hash.replace(/^#/,''));return h.get('tgWebAppData')||'';}catch(e){return '';}
 }
+function fetchT(url,opts,ms){
+ var c=new AbortController();var to=setTimeout(function(){c.abort();},ms||12000);
+ opts=opts||{};opts.signal=c.signal;
+ return fetch(url,opts).finally(function(){clearTimeout(to);});
+}
 async function loadBatch(){
- var res=await fetch(API+'/api/test-batch?offset=0&limit=300',{cache:'no-store'});
+ var res=null,lastErr=null;
+ for(var i=0;i<3&&!res;i++){
+  try{res=await fetchT(API+'/api/test-batch?offset=0&limit=300',{cache:'no-store'},12000);
+   if(!res.ok)throw new Error('batch '+res.status);}
+  catch(e){lastErr=e;res=null;
+   $('exit').innerHTML='⏳ اتصال به سرور تست کند است؛ دوباره تلاش می‌کنم ('+(i+1)+' از ۳)…';
+   if(i<2)await sleepMs(1000*(i+1));}
+ }
+ if(!res)throw lastErr||new Error('batch');
  if(!res.ok)throw new Error('batch '+res.status);
  batch=await res.json();
  if(!batch.targets||!batch.targets.length)throw new Error('empty');
@@ -4100,12 +4444,12 @@ async function report(reports,isRetry,reportId){
   // demote twice and delete a passed config).
   for(var attempt=0;attempt<3;attempt++){
    try{
-    var httpRes=await fetch(API+'/api/test-report',{method:'POST',
+    var httpRes=await fetchT(API+'/api/test-report',{method:'POST',
      headers:{'content-type':'application/json'},
      body:JSON.stringify({initData:initData,token:sessionToken,report_id:reportId||'',reports:reports.map(function(r){
       return {id:r.id,ref:r.ref,pattern:r.pattern,outcome:r.outcome,ms:r.ms,
        evidence:r.evidence,jitter:r.jitter,loss:r.loss,
-       successes:r.successes,refined:!!r.refined};})})});
+       successes:r.successes,refined:!!r.refined};})})},15000);
     if(!httpRes.ok)throw new Error('report '+httpRes.status);
     var res=await httpRes.json();
     if(res.auth_note)authNote=res.auth_note;
@@ -4154,7 +4498,7 @@ async function report(reports,isRetry,reportId){
  try{
   var prefetch=null;
   function fetchBatch(off){
-   var p=fetch(API+'/api/test-batch?offset='+off+'&limit=300',{cache:'no-store'})
+   var p=fetchT(API+'/api/test-batch?offset='+off+'&limit=300',{cache:'no-store'},15000)
     .then(function(res){return res.json();});
    p.catch(function(){}); // awaited next round; no unhandled rejection if scan stops early
    return p;

@@ -140,7 +140,11 @@ class IranTop10Tests(unittest.TestCase):
         first = payload["items"][0]
         self.assertEqual(first["rank"], 1)
         self.assertEqual(first["iran_status"], "alive")
-        self.assertEqual(first["speed_mbps"], 100)
+        # Sanity cap: a raw 100Mbps payload-saturation artifact
+        # is reported as the cap, flagged capped (round-3).
+        self.assertEqual(first["speed_mbps"],
+                         core.MAX_REPORTED_MBPS)
+        self.assertTrue(first["speed_capped"])
         self.assertTrue(first["config"].startswith("vless://"))
         self.assertEqual(first["name"], "🇹🇷 ترکیه 1")
         self.assertEqual(first["display_name"], "🇹🇷 ترکیه 1")
@@ -798,10 +802,10 @@ class IranTop10Tests(unittest.TestCase):
                                  iran="home", speed=50)
         ip_borrowed.config.params["sni"] = "www.example.com"
         cases.append(ip_borrowed)
-        domain_no_sni = make_plain("look-domain", iran="home",
-                                   speed=50)
-        del domain_no_sni.config.params["sni"]
-        cases.append(domain_no_sni)
+        domain_mismatch = make_plain("look-domain", iran="home",
+                                     speed=50)
+        domain_mismatch.config.params["sni"] = "www.other.example"
+        cases.append(domain_mismatch)
         for r in cases:
             self.assertFalse(run_scan.is_plain_tcp_tls(r.config),
                              r.config.name)
@@ -2547,6 +2551,419 @@ class QualityRankingTests(unittest.TestCase):
         self.assertEqual(len(kept), 2)
         kept = core.dedup_by_exit_ip(items, prefer_first=True)
         self.assertEqual(len(kept), 1)
+
+
+class Round3Tests(unittest.TestCase):
+    """2026-12-27 live latest_top10 (pre-fix): speeds ~99Mbps,
+    deep_youtube_ok=60 > deep_tested=52, alive_pool 196
+    plain_ip + 4 plain_domain of 472 plain tunnel-ok."""
+
+    def test_deep_stats_one_population(self):
+        ok = make_plain("deep-ok", speed=10)
+        ok.usability_status = "ok"; ok.youtube_ok = True
+        ok.https_ok = True; ok.sustained_mbps = 10
+        running = make_plain("deep-running", speed=10)
+        # In flight at the stage deadline: YouTube already
+        # answered, usability not yet settled. This exact state
+        # produced deep_youtube_ok > deep_tested live.
+        running.usability_status = "running"
+        running.deep_attempted = True
+        running.youtube_ok = True; running.https_ok = True
+        failed = make_plain("deep-failed", speed=10)
+        failed.usability_status = "failed"
+        failed.deep_attempted = True
+        stale = make_plain("deep-stale", speed=10)
+        stale.youtube_ok = True  # never attempted this run
+        stats = run_scan._deep_stats([ok, running, failed, stale])
+        self.assertEqual(stats["deep_tested"], 3)
+        self.assertEqual(
+            (stats["deep_ok"], stats["deep_failed"],
+             stats["deep_running"]), (1, 1, 1))
+        self.assertEqual(stats["deep_youtube_ok"], 2)
+        self.assertEqual(stats["deep_https_ok"], 2)
+        for key in ("deep_youtube_ok", "deep_https_ok",
+                    "deep_ge5", "deep_ge2", "deep_weak"):
+            self.assertLessEqual(stats[key], stats["deep_tested"],
+                                 key)
+
+    def test_qualify_deep_counters_consistent_with_running(self):
+        cands = []
+        for i in range(6):
+            r = make_plain(f"r3-deep-{i}", speed=-1,
+                           host=f"r3d{i}.example.com")
+            r.speed_status = "unknown"
+            r.exit_ip = f"192.0.2.{100 + i}"
+            cands.append(r)
+
+        def speed_fn(batch, retry=False):
+            for r in batch:
+                r.speed_status = "ok"; r.speed_mbps = 10
+
+        def usability_fn(batch):
+            for i, r in enumerate(batch):
+                r.deep_attempted = True
+                r.youtube_ok = True
+                if i < 4:
+                    r.usability_status = "ok"
+                    r.sustained_mbps = 6
+                else:  # abandoned at deadline, still running
+                    r.usability_status = "running"
+
+        _t, stats = run_scan.qualify_candidates(
+            cands, speed_fn, lambda b: {}, lambda b: {},
+            usability_fn=usability_fn, target=3,
+            globalping_max=0, iran_max=0,
+            log_fn=lambda *_: None)
+        self.assertEqual(stats["deep_tested"], 6)
+        self.assertEqual(stats["deep_youtube_ok"], 6)
+        self.assertEqual(stats["deep_running"], 2)
+        self.assertLessEqual(stats["deep_youtube_ok"],
+                             stats["deep_tested"])
+
+    def test_measure_usability_failure_states(self):
+        tester = core.TunnelTester("unused")
+        tester._stop_core = lambda proc, tmp: None
+
+        def boom(cfg):
+            raise RuntimeError("core exited")
+        tester._start_core = boom
+        res = make_plain("deep-boom", speed=10)
+        tester.measure_usability(res)
+        self.assertTrue(res.deep_attempted)
+        self.assertEqual(res.usability_status, "failed")
+
+    def test_speed_sanity_clamp_and_label(self):
+        self.assertEqual(core.clamp_reported_mbps(99.4),
+                         (core.MAX_REPORTED_MBPS, True))
+        self.assertEqual(core.clamp_reported_mbps(float("inf")),
+                         (core.MAX_REPORTED_MBPS, True))
+        self.assertEqual(core.clamp_reported_mbps(float("nan")),
+                         (core.MAX_REPORTED_MBPS, True))
+        self.assertEqual(core.clamp_reported_mbps(12.5),
+                         (12.5, False))
+        self.assertEqual(core.clamp_reported_mbps(-1), (-1.0, False))
+
+        tester = core.TunnelTester("unused")
+        tester._start_core = lambda cfg: (None, 1080, None)
+        tester._stop_core = lambda proc, tmp: None
+        orig_get = core.http_get_via_socks_full
+        orig_dl = core.http_download_via_socks
+        core.http_get_via_socks_full = lambda *a, **k: (204, {}, b"")
+        # Whole 10MB payload in 0.84s: the ~99Mbps artifact.
+        core.http_download_via_socks = lambda *a, **k: {
+            "status": 200, "bytes": 10 * 1024 * 1024,
+            "seconds": 0.84, "mbps": 99.9, "ttfb_ms": 100.0,
+            "timed_out": False}
+        try:
+            res = make_plain("deep-fast", speed=99.9)
+            tester.measure_usability(res)
+            burst = make_plain("burst-fast", speed=-1)
+            tester.measure_speed(burst, max_bytes=1024 * 1024)
+        finally:
+            core.http_get_via_socks_full = orig_get
+            core.http_download_via_socks = orig_dl
+        self.assertEqual(res.sustained_mbps,
+                         core.MAX_REPORTED_MBPS)
+        self.assertTrue(res.sustained_capped)
+        self.assertEqual(res.speed_mbps, core.MAX_REPORTED_MBPS)
+        self.assertTrue(res.speed_capped)
+        self.assertEqual(burst.speed_mbps,
+                         core.MAX_REPORTED_MBPS)
+        self.assertTrue(burst.speed_capped)
+        self.assertEqual(run_scan.effective_speed(res),
+                         core.MAX_REPORTED_MBPS)
+        self.assertTrue(run_scan.speed_is_capped(res))
+        payload = run_scan.build_latest_top10_payload([res])
+        item = payload["items"][0]
+        self.assertEqual(item["sustained_mbps"],
+                         core.MAX_REPORTED_MBPS)
+        self.assertTrue(item["sustained_capped"])
+        self.assertIn("≥50.00 Mbps",
+                      run_scan.format_latest_top10_text(payload))
+
+    def test_implicit_sni_domain_is_plain_domain(self):
+        # No sni= in the link: the core presents SNI=<domain>
+        # (build_outbound), so this is plain_domain on the wire,
+        # not a tier-2 lookalike and never plain_ip.
+        cfg = core.parse_config(
+            "vless://00000000-0000-0000-0000-000000000000"
+            "@node.example.com:443?security=tls&type=tcp#implicit")
+        self.assertTrue(run_scan.is_domain_tcp_tls(cfg))
+        self.assertFalse(run_scan.is_ip_no_sni_tcp_tls(cfg))
+        self.assertEqual(run_scan.config_pattern_class(cfg),
+                         "plain_domain_sni")
+        self.assertEqual(run_scan.pattern_tier(cfg), 0)
+        self.assertTrue(run_scan.sni_is_implicit(cfg))
+        self.assertEqual(run_scan.pattern_rank(cfg), 0.25)
+        self.assertEqual(
+            core.build_outbound(cfg)["tls"]["server_name"],
+            "node.example.com")
+        # Trojan without sni/peer and VMess domain without
+        # sni/host are the same implicit shape.
+        trojan = core.parse_config(
+            "trojan://secret@node2.example.com:8443?type=tcp#t")
+        self.assertTrue(run_scan.is_domain_tcp_tls(trojan))
+        data = {"v": "2", "ps": "x", "add": "node3.example.com",
+                "port": "443",
+                "id": "00000000-0000-0000-0000-000000000000",
+                "aid": "0", "net": "tcp", "type": "none",
+                "host": "", "path": "", "tls": "tls", "sni": ""}
+        vmess = core.parse_config(
+            "vmess://" + base64.b64encode(
+                json.dumps(data).encode()).decode())
+        self.assertTrue(run_scan.is_domain_tcp_tls(vmess))
+        self.assertEqual(run_scan.pattern_rank(vmess), 0.75)
+        # Explicit SNI still ranks above implicit, implicit
+        # above bare-IP plain; mismatched SNI stays non-plain.
+        explicit = core.parse_config(
+            "vless://00000000-0000-0000-0000-000000000000"
+            "@node.example.com:443?security=tls&type=tcp"
+            "&sni=node.example.com#explicit")
+        self.assertEqual(run_scan.pattern_rank(explicit), 0)
+        self.assertGreater(
+            run_scan.iran_reachability_score(explicit),
+            run_scan.iran_reachability_score(cfg))
+        ip_plain = core.parse_config(
+            "vless://00000000-0000-0000-0000-000000000000"
+            "@203.0.113.9:443?security=tls&type=tcp"
+            "&host=node.example.com#ip")
+        # host= is not SNI for a bare IP: still plain_ip.
+        self.assertTrue(run_scan.is_ip_no_sni_tcp_tls(ip_plain))
+        self.assertLess(run_scan.pattern_rank(cfg),
+                        run_scan.pattern_rank(ip_plain))
+        mismatch = core.parse_config(
+            "vless://00000000-0000-0000-0000-000000000000"
+            "@node.example.com:443?security=tls&type=tcp"
+            "&sni=www.other.example#mismatch")
+        self.assertFalse(run_scan.is_plain_tcp_tls(mismatch))
+
+    def test_dedup_keeps_implicit_domain_plain_copy(self):
+        # Same host:port, per-host cap 1: the implicit-SNI plain
+        # copy must win over Reality copies (it previously got
+        # no plain bonus in dedup quality scoring).
+        links = [
+            "vless://11111111-1111-4111-8111-111111111111"
+            "@node.example.com:443?security=reality&type=tcp"
+            "&sni=www.example.com&pbk=abc#reality",
+            "vless://22222222-2222-4222-8222-222222222222"
+            "@node.example.com:443?security=tls&type=tcp#implicit",
+        ]
+        configs = [core.parse_config(link) for link in links]
+        kept = core.dedup_configs(configs, max_per_host_port=1)
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(run_scan.is_domain_tcp_tls(kept[0]))
+
+    def test_qualify_pool_includes_implicit_rank(self):
+        # pattern_rank 0.25 must not fall out of the qualify
+        # pool bucketing (fixed rank tuple dropped unknown
+        # ranks from the whole pool).
+        cands = []
+        for i in range(4):
+            r = make_plain(f"r3-imp-{i}", speed=-1,
+                           host=f"imp{i}.example.com")
+            del r.config.params["sni"]
+            r.speed_status = "unknown"
+            r.exit_ip = f"192.0.2.{120 + i}"
+            cands.append(r)
+        seen = []
+
+        def speed_fn(batch, retry=False):
+            seen.extend(r.config.name for r in batch)
+            for r in batch:
+                r.speed_status = "ok"; r.speed_mbps = 10
+
+        _t, stats = run_scan.qualify_candidates(
+            cands, speed_fn, lambda b: {}, lambda b: {},
+            target=2, globalping_max=0, iran_max=0,
+            log_fn=lambda *_: None)
+        self.assertEqual(sorted(seen),
+                         [f"r3-imp-{i}" for i in range(4)])
+        self.assertEqual(stats["pool_plain"], 4)
+
+    def test_alive_pool_domain_plain_above_ip_flood(self):
+        explicit = make_plain("alive-explicit", speed=5)
+        implicit = make_plain("alive-implicit", speed=5)
+        del implicit.config.params["sni"]
+        ips = []
+        for i in range(20):
+            r = make_plain(f"alive-ip-{i}", domain=False,
+                           speed=99, host=f"203.0.113.{10 + i}")
+            r.exit_ip = f"198.51.100.{10 + i}"
+            r.ip_asn = f"AS{65600 + i} Example"
+            ips.append(r)
+        explicit.exit_ip = "198.51.100.1"
+        implicit.exit_ip = "198.51.100.2"
+        pool = run_scan.select_alive_pool(
+            ips + [implicit, explicit], limit=10)
+        self.assertEqual([r.config.name for r in pool[:2]],
+                         ["alive-explicit", "alive-implicit"])
+
+
+class Round4SourcesUiTests(unittest.TestCase):
+    """2026-12-27 round-4: source health/dead-source reporting,
+    Telegram depth vs fetch budget, honest speed labels,
+    catalog counts vs deliverable subs. Synthetic only."""
+
+    def test_fetch_health_classifies_every_source(self):
+        health = {}
+        limits = {}
+
+        def collect_fn(urls, log=None, timeout=None):
+            url = urls[0]
+            if "Pawdroid" in url:
+                log("  fetch failed: URLError")
+                return []
+            if "aiboboxx" in url:
+                log("  -> 0 config(s)")
+                return []
+            return ["vless://u@h.example.com:443#x"]
+
+        def telegram_fn(channel, limit=None, log_fn=None,
+                        deadline=None):
+            limits[channel] = limit
+            if channel == "foxrayiran":
+                log_fn("Telegram channel foxrayiran: HTTP 404, "
+                       "skipping")
+                return []
+            if channel == "DailyV2RY":
+                log_fn("Telegram channel DailyV2RY: HTTP 429, "
+                       "skipping (rate-limited)")
+                return ["vless://u@h.example.com:443#x"]
+            return ["vless://u@h.example.com:443#x"]
+
+        run_scan.fetch_prioritized_links(
+            collect_fn=collect_fn, telegram_fn=telegram_fn,
+            log_fn=lambda _m: None,
+            deadline=run_scan.time.time() + 600,
+            health_out=health)
+        self.assertEqual(len(health), 126)
+        by_label = {row["label"]: row["status"]
+                    for row in health.values()}
+        self.assertEqual(by_label["Pawdroid"], "failed")
+        self.assertEqual(by_label["aiboboxx"], "empty")
+        self.assertEqual(by_label["TG:foxrayiran"], "failed")
+        self.assertEqual(by_label["TG:DailyV2RY"], "partial")
+        self.assertEqual(by_label["CNT-Cafe"], "ok")
+        self.assertEqual(by_label["Van-direct"], "ok")
+        summary = run_scan.source_health_summary(health)
+        self.assertEqual(summary["configured"], 126)
+        self.assertEqual(summary["empty"], 1)
+        self.assertEqual(summary["failed"], 2)
+        self.assertEqual(summary["partial"], 1)
+        self.assertEqual(summary["with_configs"], 123)
+        self.assertIn("aiboboxx", summary["empty_sources"])
+        # Depth: primary channels 150, extra channels 100.
+        for channel in run_scan.TELEGRAM_CHANNELS:
+            self.assertEqual(limits[channel], 150)
+        for channel in run_scan.EXTRA_TELEGRAM_CHANNELS:
+            self.assertEqual(limits[channel], 100)
+
+    def test_fetch_health_deadline_is_inconclusive(self):
+        health = {}
+        out = run_scan.fetch_prioritized_links(
+            collect_fn=lambda *a, **k: [],
+            telegram_fn=lambda *a, **k: [],
+            log_fn=lambda _m: None,
+            deadline=run_scan.time.time() - 1,
+            health_out=health)
+        self.assertEqual(out, [])
+        self.assertEqual(len(health), 126)
+        self.assertTrue(all(row["status"] == "deadline"
+                            for row in health.values()))
+
+    def test_source_stats_seed_dead_sources(self):
+        health = {}
+        run_scan.fetch_prioritized_links(
+            collect_fn=lambda urls, log=None, timeout=None: [],
+            telegram_fn=lambda *a, **k: [],
+            log_fn=lambda _m: None,
+            deadline=run_scan.time.time() + 600,
+            health_out=health)
+        stats = run_scan.build_source_stats(
+            [], [], [], [], [], [], [], health=health)
+        # All 126 configured sources appear even with zero
+        # fetched configs; dead ones are not silently absent.
+        self.assertEqual(len(stats), 126)
+        statuses = [row["status"] for row in stats.values()]
+        self.assertEqual(statuses.count("empty"), 125)
+        self.assertEqual(statuses.count("ok"), 1)  # Van-direct
+        lines = []
+        run_scan.log_source_stats(stats, log_fn=lines.append)
+        self.assertTrue(any("Source health: 126 configured, "
+                            "0 with configs, 125 empty" in line
+                            for line in lines))
+
+    def test_source_health_streaks_and_pruning(self):
+        sources = run_scan.ordered_preset_sources()
+        sid = sources[0][3]
+        label = sources[0][1]
+        state = {"source_health": {
+            "gone:old/source": {"label": "gone", "status": "empty",
+                                "empty_streak": 9,
+                                "last_seen": 1000.0},
+            sid: {"label": label, "status": "empty",
+                  "empty_streak": 2, "last_seen": 1000.0}}}
+        now = 1000.0 + 86400
+        health = {sid: {"label": label, "status": "failed",
+                        "count": 0}}
+        streaks = run_scan.record_source_health(state, health,
+                                                now_ts=now)
+        self.assertEqual(streaks[sid], 3)
+        self.assertNotIn("gone:old/source",
+                         state["source_health"])
+        summary = run_scan.source_health_summary(health, streaks)
+        self.assertEqual(summary["prune_candidates"], [label])
+        # Deadline miss neither extends nor resets the streak;
+        # a successful fetch resets it.
+        streaks = run_scan.record_source_health(
+            state, {sid: {"label": label, "status": "deadline",
+                          "count": 0}}, now_ts=now + 86400)
+        self.assertEqual(streaks[sid], 3)
+        streaks = run_scan.record_source_health(
+            state, {sid: {"label": label, "status": "ok",
+                          "count": 5}}, now_ts=now + 2 * 86400)
+        self.assertEqual(streaks[sid], 0)
+        # Stale entries (>30d) are pruned.
+        run_scan.record_source_health(state, {},
+                                      now_ts=now + 40 * 86400)
+        self.assertEqual(state["source_health"], {})
+
+    def test_top10_text_sustained_speed_and_labels(self):
+        payload = {"generated_at": "t", "items": [
+            {"rank": 1, "name": "a", "iran_status": "alive",
+             "latency_ms": 90, "speed_mbps": 50.0,
+             "speed_capped": True, "sustained_mbps": 5.0,
+             "sustained_capped": False, "config": "vless://a"},
+            {"rank": 2, "name": "b", "iran_status": "alive",
+             "latency_ms": -1, "speed_mbps": 42.0,
+             "speed_capped": False, "sustained_mbps": None,
+             "config": "vless://b"},
+            {"rank": 3, "name": "c", "iran_status": "alive",
+             "latency_ms": None, "speed_mbps": 0.0,
+             "sustained_mbps": 0.0, "config": "vless://c"}]}
+        text = run_scan.format_latest_top10_text(payload)
+        # Sustained figure wins; capped burst does not leak.
+        self.assertIn("سرعت دانلود پایدار 5.00 Mbps", text)
+        self.assertNotIn("≥50.00", text)
+        self.assertIn("سرعت دانلود (تست کوتاه) 42.00 Mbps", text)
+        self.assertIn("پینگ اسکنر نامشخص", text)
+        self.assertNotIn("-1ms", text)
+        self.assertIn("عملاً صفر", text)
+
+    def test_telegram_message_health_and_subs_counts(self):
+        funnel = {"raw_fetched": 1000, "deduped_count": 800,
+                  "duplicates_removed": 200, "catalog_total": 800,
+                  "catalog_countries": 40, "working": 100,
+                  "speed_ok": 50, "speed_tested": 60,
+                  "source_health": {"configured": 126,
+                                    "with_configs": 110,
+                                    "empty": 9, "failed": 4,
+                                    "deadline": 3},
+                  "subs": {"all": 700, "alive": 90}}
+        msg = run_scan.build_telegram_message(funnel, [])
+        self.assertIn("منابع: 110 از 126", msg)
+        self.assertIn("کاتالوگ کامل بر اساس کشور: 800", msg)
+        self.assertIn("ساب گیت‌هاب: همه 700، زنده 90", msg)
 
 
 if __name__ == "__main__":

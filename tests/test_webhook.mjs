@@ -41,6 +41,8 @@ import {
   formatTypeMessages,
   subscriptionBody,
   subscriptionLines,
+  subscriptionLineCount,
+  subscriptionCountsByType,
   subscriptionResponse,
   sanitizeConfigForSub,
   filterSubscriptionItems,
@@ -79,6 +81,9 @@ import {
   formatConfigEntry,
   qualityBand,
   recommendationTier,
+  effectiveSpeed,
+  speedIsCapped,
+  MAX_REPORTED_MBPS,
 } from "../telegram_webhook/worker.js";
 import { createHmac } from "node:crypto";
 
@@ -532,6 +537,20 @@ console.log("precomputed proxy tests passed");
   assert.equal(pub.proxy_count, 10);
   assert.deepEqual(pub.browser_by_pattern.ss, { n: 5, ok: 3 });
   assert.equal(JSON.stringify(pub).includes("12345"), false);
+  // Count-shaped DO fields are rebuilt, never passed through raw:
+  // a poisoned stored payload cannot republish hosts/secrets.
+  const poisoned = publicStatus({
+    proxy_diagnostics: { no_probes: 2, "evil.example.com": "secret-x" },
+    proxy_channels: { lazzzyturtle: 3, "evil.example.com": 9 },
+    proxy_channel_fetch: { lazzzyturtle: { count: 5, pages_ok: 2,
+      note: "secret-x" } },
+    feedback: { "config:ss": { ok: 1, bad: 0, note: "secret-x" },
+      "config:evil.example.com": { ok: 9, bad: 9 } },
+    browser_agg: { "evil.example.com|1": { n: 9, ok: 9 } } });
+  assert.equal(JSON.stringify(poisoned).includes("secret-x"), false);
+  assert.equal(JSON.stringify(poisoned).includes("evil"), false);
+  assert.deepEqual(poisoned.proxy_diagnostics, { no_probes: 2 });
+  assert.deepEqual(poisoned.feedback, { "config:ss": { ok: 1, bad: 0 } });
 }
 console.log("countries/feedback/status tests passed");
 
@@ -581,7 +600,7 @@ console.log("test-target tests passed");
   assert.match(msgs[0], /4 کانفیگ زنده/);
   assert.match(msgs[0], /کاتالوگ روزانه/);
   assert.match(msgs[1], /✅ زنده/);
-  assert.match(msgs[1], /🇩🇪 آلمان DE — پینگ اسکنر 88ms — سرعت دانلود 42\.00 Mbps/);
+  assert.match(msgs[1], /🇩🇪 آلمان DE — پینگ اسکنر 88ms — سرعت دانلود \(تست کوتاه\) 42\.00 Mbps/);
   assert.match(msgs[1], /<code>vless:\/\/uuid-8@/);
   assert.doesNotMatch(msgs.join(" "), /uuid-0@/);
   assert.equal((msgs[1].match(/<code>/g) || []).length, 4);
@@ -1849,7 +1868,8 @@ console.log("qa2 store/sub regressions passed");
       status: "finished", stats: { rcv: 0 }, timings: [] } })) });
 
   // Budget: 90 all-failing candidates never exceed the unauth
-  // Globalping budget, and every measurement asks for 3 probes.
+  // per-refresh cap, and every measurement asks for 2 probes
+  // (2-probe first pass; winners get a 2-probe retest).
   {
     let posts = 0; const limits = [];
     const fetchFn = async (url, options = {}) => {
@@ -1866,8 +1886,9 @@ console.log("qa2 store/sub regressions passed");
     const r = await testProxiesFromIran(mkCand(90), fetchFn,
       { pollMs: 0, staggerMs: 0 });
     assert.ok(r.spent <= PROXY_BUDGET_UNAUTH, `spent ${r.spent}`);
-    assert.equal(r.spent, posts * 3);
-    assert.ok(limits.every((x) => x === 3));
+    assert.equal(r.spent, posts * 2);
+    assert.ok(limits.every((x) => x === 2));
+    assert.ok(r.tested <= 72, `tested ${r.tested}`);
     assert.equal(r.passing, 0);
     assert.equal(r.unavailable, 0);
   }
@@ -1886,10 +1907,10 @@ console.log("qa2 store/sub regressions passed");
     const r = await testProxiesFromIran(mkCand(30), fetchFn,
       { pollMs: 0, staggerMs: 0, token: "test-token" });
     assert.equal(r.scope, "any");
-    assert.ok(r.diagnostics.no_probes >= 6);
+    assert.equal(r.diagnostics.no_probes, 3); // one eyeball wave
     assert.ok(r.selected.length >= 10, `selected ${r.selected.length}`);
     assert.equal(r.unavailable, 0);
-    assert.ok(r.spent <= 420);
+    assert.ok(r.spent <= 300);
   }
   // Poll 429 does not discard the measurement; token header sent.
   {
@@ -1922,7 +1943,7 @@ console.log("qa2 store/sub regressions passed");
     const r = await testProxiesFromIran(mkCand(30), fetchFn,
       { pollMs: 0, staggerMs: 0 });
     assert.equal(r.rateLimited, true);
-    assert.ok(posts <= 6, `posts ${posts}`);
+    assert.ok(posts <= 3, `posts ${posts}`); // one wave of 3
   }
   // Duplicate endpoints in the candidate list probe only once.
   {
@@ -1979,6 +2000,170 @@ console.log("qa2 store/sub regressions passed");
   }
 }
 console.log("qa3 proxy quantity/reliability tests passed");
+
+// --- Probe economy: live 2026-12-27 10:01Z (140 candidates,
+// 64 tested, 0 passing, 64 unavailable, 210/210 spent, reserve 0) ---
+{
+  const mkCand = (n, channel = "lazzzyturtle") =>
+    Array.from({ length: n }, (_, i) => ({
+      channel, server: `h${i}.example`, port: 443,
+      secret: "55".repeat(16), secretType: "plain", sni: "",
+      link: `https://t.me/proxy?server=h${i}.example&port=443&secret=${"55".repeat(16)}`,
+    }));
+  const ok2 = { status: "finished", results: [0, 1].map(() => ({
+    result: { status: "finished", stats: { rcv: 2 },
+              timings: [{ rtt: 70 }] } })) };
+
+  // Both pools dry: eyeball wave -> any-scope canary -> abort
+  // (9 consecutive unavailable / >=75% of >=9 any-scope
+  // attempts), preserving most of the budget instead of
+  // testing 64 candidates and spending 210/210.
+  {
+    let posts = 0;
+    const fetchFn = async (url, options = {}) => {
+      if (options.method === "POST") { posts += 1;
+        return { ok: true, status: 201,
+          json: async () => ({ id: "m", probesCount: 0 }) }; }
+      return { ok: true, status: 200, json: async () => ok2 };
+    };
+    const r = await testProxiesFromIran(mkCand(140), fetchFn,
+      { pollMs: 0, staggerMs: 0 });
+    assert.equal(r.aborted, true);
+    assert.equal(r.scope, "any");
+    assert.equal(r.tested, 6);
+    assert.equal(r.passing, 0);
+    assert.equal(r.unavailable, 6);
+    assert.equal(posts, 9);
+    assert.equal(r.spent, 18);
+    assert.equal(r.budget, PROXY_BUDGET_UNAUTH);
+    assert.equal(r.diagnostics.early_abort, 1);
+    assert.equal(r.diagnostics.scope_switched, 1);
+    assert.equal(r.diagnostics.no_probes, 9);
+    assert.equal(r.diagnostics.probe_attempts, 9);
+    assert.equal(r.diagnostics.unavailable_attempts, 9);
+  }
+  // Mostly-dry any pool with one pass: abort still fires, the
+  // pass is kept, and no retest/TLS budget is burned on it.
+  {
+    let posts = 0;
+    const fetchFn = async (url, options = {}) => {
+      if (options.method === "POST") { posts += 1;
+        const body = JSON.parse(options.body);
+        const eyeball = Boolean(body.locations[0].tags);
+        const alive = !eyeball && body.target === "h0.example";
+        return { ok: true, status: 201, json: async () => ({
+          id: "m", probesCount: alive ? 2 : 0 }) }; }
+      return { ok: true, status: 200, json: async () => ok2 };
+    };
+    const r = await testProxiesFromIran(mkCand(60), fetchFn,
+      { pollMs: 0, staggerMs: 0 });
+    assert.equal(r.aborted, true);
+    assert.equal(r.passing, 1);
+    assert.equal(r.selected.length, 1);
+    assert.equal(r.selected[0].tcp2, null); // retest skipped
+    assert.equal(posts, 12);
+    assert.equal(r.spent, 24);
+  }
+  // Borderline 1/2 first pass: confirmed once (combined 3/4)
+  // when the list is short, capped, and not retested again.
+  {
+    let posts = 0; const seen = new Map();
+    const mixed = { status: "finished", results: [
+      { result: { status: "finished", stats: { rcv: 2 },
+                  timings: [{ rtt: 70 }] } },
+      { result: { status: "finished", stats: { rcv: 0 },
+                  timings: [] } }] };
+    const fetchFn = async (url, options = {}) => {
+      if (options.method === "POST") { posts += 1;
+        const target = JSON.parse(options.body).target;
+        const n = (seen.get(target) || 0) + 1;
+        seen.set(target, n);
+        return { ok: true, status: 201, json: async () => ({
+          id: `${target}-${n}`, probesCount: 2 }) }; }
+      const n = Number(String(url).split("-").pop());
+      return { ok: true, status: 200,
+        json: async () => (n === 1 ? mixed : ok2) };
+    };
+    const r = await testProxiesFromIran(mkCand(12), fetchFn,
+      { pollMs: 0, staggerMs: 0 });
+    assert.equal(r.aborted, false);
+    assert.equal(r.passing, 8); // confirmation cap
+    assert.equal(r.selected.length, 8);
+    assert.equal(posts, 20); // 12 screen + 8 confirm, no retest
+    assert.equal(r.spent, 40);
+    assert.equal(r.selected[0].tcp.ok, 1);
+    assert.equal(r.selected[0].tcp2.ok, 2);
+  }
+  // Candidate order: previous winners + lazzzyturtle dominate
+  // the first waves (was 5 of the first 12, now 9).
+  {
+    const mk = (channel, n, prefix = "") =>
+      Array.from({ length: n }, (_, i) => ({
+        channel, server: `${prefix}${channel}${i}.example`,
+        port: 443, secret: "55".repeat(16) }));
+    const entries = [
+      { channel: "__previous",
+        items: mk("lazzzyturtle", 10, "prev")
+          .map((x) => ({ ...x, previous: true })) },
+      ...PROXY_CHANNELS.map((ch) => ({ channel: ch,
+                                       items: mk(ch, 40) }))];
+    const cand = balancedProxyCandidates(entries, 140);
+    const first12 = cand.slice(0, 12);
+    assert.ok(first12.filter((c) => c.previous
+      || c.channel === "lazzzyturtle").length >= 9);
+    assert.equal(cand.slice(0, 24).filter((c) => c.previous).length, 9);
+    assert.equal(cand.slice(0, 48).filter((c) => c.previous).length, 10);
+  }
+  // Reserve seeding: a stored list with no reserve (pre-reserve
+  // store / only kept-previous refreshes) seeds the reserve on
+  // read, with honest seen_at; ancient lists do not seed.
+  {
+    const item = (i) => ({ channel: "lazzzyturtle",
+      link: `https://t.me/proxy?server=s${i}.example&port=443&secret=${"77".repeat(16)}`,
+      tcp: { ok: 2, tested: 2, latency: 50 } });
+    const generated = new Date(Date.now() - 2 * 3600e3).toISOString();
+    const storage = new Map([["latest", {
+      generated_at: generated,
+      items: Array.from({ length: 10 }, (_, i) => item(i)) }]]);
+    const store = new ProxyStore({ storage: {
+      get: async (k) => storage.get(k),
+      put: async (k, v) => storage.set(k, v) } });
+    const reserve = await (await store.fetch(
+      new Request("https://x/reserve"))).json();
+    assert.equal(reserve.items.length, 10);
+    assert.equal(reserve.items[0].seen_at, generated);
+    const status = await (await store.fetch(
+      new Request("https://x/status"))).json();
+    assert.equal(status.proxy_reserve_count, 10);
+    // Kept-previous PUT keeps the seeded reserve; idempotent.
+    const put = await store.fetch(new Request("https://x/latest", {
+      method: "PUT", body: JSON.stringify({ items: [],
+        tested: 6, passing: 0, unavailable: 6,
+        probe_spent: 18, probe_budget: 150, probe_aborted: true,
+        diagnostics: { early_abort: 1, no_probes: 9 } }) }));
+    assert.equal((await put.json()).kept_previous, true);
+    assert.equal(storage.get("proxy_reserve").length, 10);
+    assert.equal(storage.get("proxy_last_refresh").probe_aborted, true);
+    assert.equal(storage.get("proxy_last_refresh").probe_spent, 18);
+    const again = await (await store.fetch(
+      new Request("https://x/reserve"))).json();
+    assert.equal(again.items.length, 10);
+    assert.equal(again.items[0].seen_at, generated);
+    const oldStorage = new Map([["latest", {
+      generated_at: new Date(Date.now() - 8 * 24 * 3600e3).toISOString(),
+      items: [item(0)] }]]);
+    const oldStore = new ProxyStore({ storage: {
+      get: async (k) => oldStorage.get(k),
+      put: async (k, v) => oldStorage.set(k, v) } });
+    const oldReserve = await (await oldStore.fetch(
+      new Request("https://x/reserve"))).json();
+    assert.equal(oldReserve.items.length, 0);
+  }
+  assert.equal(sanitizeProxyAttempt({
+    outcome: "kept_previous_empty", probe_aborted: true,
+    probe_spent: 18, probe_budget: 150 }).probe_aborted, true);
+}
+console.log("probe economy tests passed");
 
 // --- configPattern: real pattern from the link, not type guess ---
 {
@@ -2319,7 +2504,7 @@ console.log("personal-test quality scoring tests passed");
   const entry = formatConfigEntry({ display_name: "x", alive: true,
     latency_ms: 90, speed_mbps: 5, config: "vless://x" }, 0, 55);
   assert.match(entry, /پینگ اسکنر 90ms/);
-  assert.match(entry, /سرعت دانلود 5\.00 Mbps/);
+  assert.match(entry, /سرعت دانلود \(تست کوتاه\) 5\.00 Mbps/);
   const catalogEntry = formatConfigEntry({ display_name: "y",
     catalog: true, config: "vless://y" }, 0);
   assert.doesNotMatch(catalogEntry, /\?ms|سرعت دانلود نامشخص/);
@@ -2476,3 +2661,118 @@ console.log("proxy diagnostics/reserve/ordering tests passed");
   assert.doesNotMatch(stub, /probeOnce|fast_reject|fetch\(/);
 }
 console.log("qa round2 ranking/catalog/report/proxy tests passed");
+
+// Round-3: ~99Mbps payload-saturation artifacts are clamped to
+// the sanity cap and labelled ">=", including legacy payloads
+// that still carry the raw capped value.
+{
+  assert.equal(MAX_REPORTED_MBPS, 50);
+  assert.equal(effectiveSpeed({ sustained_mbps: 99.4 }), 50);
+  assert.equal(effectiveSpeed({ speed_mbps: 99.4 }), 50);
+  assert.equal(effectiveSpeed({ sustained_mbps: 12.5 }), 12.5);
+  assert.equal(speedIsCapped({ sustained_mbps: 99.4 }), true);
+  assert.equal(speedIsCapped({ sustained_mbps: 50,
+    sustained_capped: true }), true);
+  assert.equal(speedIsCapped({ sustained_mbps: 12.5 }), false);
+  const entry = formatConfigEntry({
+    display_name: "fast", alive: true, latency_ms: 100,
+    sustained_mbps: 99.4, youtube_ok: true,
+    usability_status: "ok",
+    config: "vless://u@fast.example.com:443#fast" }, 1);
+  assert.match(entry, /≥50\.00 Mbps/);
+  assert.doesNotMatch(entry, /99\.40/);
+}
+console.log("round3 speed cap tests passed");
+
+// Round-3: implicit-SNI domain TCP+TLS (no sni= in link) is
+// plain_domain_sni in the Worker mirror too; bare IP stays
+// plain_ip_no_sni and mismatched SNI stays tls_other.
+{
+  assert.equal(configPattern({ config:
+    "vless://u@node.example.com:443?security=tls&type=tcp#x" }),
+    "plain_domain_sni");
+  assert.equal(configPattern({ config:
+    "trojan://secret@node.example.com:8443?type=tcp#x" }),
+    "plain_domain_sni");
+  assert.equal(configPattern({ config:
+    "vless://u@203.0.113.9:443?security=tls&type=tcp#x" }),
+    "plain_ip_no_sni");
+  assert.equal(configPattern({ config:
+    "vless://u@node.example.com:443?security=tls&type=tcp" +
+    "&sni=www.other.example#x" }), "tls_other");
+}
+console.log("round3 implicit SNI pattern tests passed");
+
+// Round-4: honest speed/ping labels, sub counts that match the
+// actual sub lines, catalog-fallback dedup, status counts.
+{
+  // Capped flag belongs to the shown figure (sustained first).
+  assert.equal(speedIsCapped({ sustained_mbps: 5,
+    sustained_capped: false, speed_mbps: 50,
+    speed_capped: true }), false);
+  assert.equal(speedIsCapped({ sustained_mbps: 50,
+    sustained_capped: true, speed_mbps: 5 }), true);
+  const sustained = formatConfigEntry({ display_name: "s",
+    alive: true, latency_ms: 90, sustained_mbps: 5,
+    speed_mbps: 50, speed_capped: true, youtube_ok: true,
+    usability_status: "ok", config: "vless://s" }, 0);
+  assert.match(sustained, /سرعت دانلود پایدار 5\.00 Mbps/);
+  assert.doesNotMatch(sustained, /≥/);
+  const burst = formatConfigEntry({ display_name: "b",
+    alive: true, latency_ms: -1, delay_ms: 320,
+    speed_mbps: 42, config: "vless://b" }, 0);
+  assert.match(burst, /سرعت دانلود \(تست کوتاه\) 42\.00 Mbps/);
+  assert.match(burst, /تأخیر واقعی اسکنر 320ms/);
+  assert.doesNotMatch(burst, /-1ms|پینگ اسکنر/);
+  const zero = formatConfigEntry({ display_name: "z",
+    alive: true, sustained_mbps: 0, youtube_ok: true,
+    usability_status: "ok", config: "vless://z" }, 0);
+  assert.match(zero, /عملاً صفر/);
+  assert.doesNotMatch(zero, /0\.00 Mbps/);
+
+  // Sub line count: dedup + per-server cap, like the GitHub sub.
+  const u = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+  const sameServer = [1, 2, 3, 4].map((n) => ({ config:
+    `vless://${u(n)}@same.example.com:443?security=tls&type=tcp&sni=same.example.com#x${n}` }));
+  assert.equal(subscriptionLineCount(sameServer), 2);
+  assert.equal(subscriptionLineCount(
+    [...sameServer, sameServer[0],
+     { config: "vless://broken" }]), 2);
+  assert.equal(subscriptionLineCount(sameServer, 1), 1);
+  const byType = subscriptionCountsByType(
+    sameServer.map((it) => ({ ...it, type: "plain" })),
+    (it) => it.type);
+  assert.deepEqual(byType, { total: 2, byType: { plain: 2 } });
+
+  // Catalog fallback: same config in embedded slice (TCP-only)
+  // and alive pool (alive, different name) counts once, alive.
+  const cfg = `vless://${u(7)}@de.example.com:443?security=tls&type=tcp&sni=de.example.com`;
+  const top10 = { generated_at: "g",
+    countries: { DE: { code: "DE", name_fa: "آلمان", flag: "🇩🇪",
+      count: 4000, alive_count: 0, links: `${cfg}#آلمان 1`,
+      flags: "1", types: "0", qualities: "9" } },
+    alive_pool: [{ id: "d1", alive: true, country_code: "DE",
+      quality_band: 1, config: `${cfg}#آلمان برتر` }],
+    qualified_pool: [], speed_pool: [], items: [] };
+  const fetchMock = async (url) => String(url).includes("latest_by_country")
+    ? new Response("nf", { status: 404 })
+    : new Response(JSON.stringify(top10), { status: 200 });
+  const envG = { GITHUB_OWNER: "o4", GITHUB_REPO: "r4",
+    GITHUB_TOKEN: "t" };
+  const cat = await fetchCatalog(envG, fetchMock);
+  assert.equal(cat.total, 1);
+  assert.equal(cat.countries.DE.count, 1);
+  assert.equal(cat.countries.DE.alive_count, 1);
+  assert.equal(cat.countries.DE.items[0].quality_band, 1);
+  assert.equal(cat.type_counts.plain, 1);
+
+  // Status separates full-catalog counts from sub counts.
+  const status = formatStatusMessage(
+    { generated_at: "g", items: [1], catalog_total: 80000,
+      catalog_alive_total: 900, type_counts: { plain: 5000 },
+      subs: { all: 11000, alive: 180 } }, null);
+  assert.match(status, /کاتالوگ کامل: 80000/);
+  assert.match(status, /🧩 کاتالوگ کامل: TCP\+TLS ساده: 5000/);
+  assert.match(status, /ساب گیت‌هاب: همه 11000، زنده 180/);
+}
+console.log("round4 sources/ui tests passed");

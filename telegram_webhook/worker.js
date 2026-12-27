@@ -381,8 +381,15 @@ export function isVerifiedPersonal(entry, item = null) {
     finiteNumberOrNull(entry?.speed_mbps) ?? -1);
   const band = Math.min(qualityBand(src),
     finiteNumberOrNull(entry?.quality_band) ?? 9);
+  // Plain-IP configs present no SNI, so a browser TLS probe to
+  // the bare IP can never resolve (cert mismatch) -- repeated
+  // "answered" + scanner tunnel/YouTube proof is their strong
+  // signal. Every other shape needs resolved TLS.
+  const browserStrong = entry?.evidence === "tls"
+    || (entry?.evidence === "answered"
+      && (entry?.pattern || item?.pattern) === "plain_ip_no_sni");
   return Boolean(alive && yt && speed >= 2 && band <= 1
-    && entry?.evidence === "tls" && entry?.refined
+    && browserStrong && entry?.refined
     && (Number(entry?.successes) || 0) >= 3
     && (Number(entry?.loss) || 0) <= 0.34
     && storedScore(entry) <= 1100);
@@ -4115,14 +4122,17 @@ export function extractCatalogTestTargets(payload, aliveById = null) {
   // front, then plain, then other verified/alive shapes.
   const capable = (row) => scannerVerified(row.item)
     && row.pattern === "plain_domain_sni" ? 0
+    : scannerVerified(row.item)
+      && row.pattern === "plain_ip_no_sni" ? 1
     : row.pattern === "plain_domain_sni" && isIranQualified(row.item)
-      && qualityBand(row.item) < 3 ? 1
-    : row.pattern === "plain_domain_sni" && !isIranQualified(row.item) ? 2
-    : scannerVerified(row.item) ? 3
-    : row.pattern === "plain_domain_sni" ? 4
-    : row.pattern === "plain_ip_no_sni" ? 5
-    : isIranQualified(row.item) && row.item.youtube_ok ? 6
-    : isIranQualified(row.item) ? 7 : 8;
+      && qualityBand(row.item) < 3 ? 2
+    : row.pattern === "plain_domain_sni" && !isIranQualified(row.item) ? 3
+    : scannerVerified(row.item) ? 4
+    : row.pattern === "plain_domain_sni" ? 5
+    : row.pattern === "plain_ip_no_sni" && isIranQualified(row.item) ? 6
+    : row.pattern === "plain_ip_no_sni" ? 7
+    : isIranQualified(row.item) && row.item.youtube_ok ? 8
+    : isIranQualified(row.item) ? 9 : 10;
   rows.sort((a, b) =>
     (capable(a) - capable(b)) ||
     (a.rank - b.rank) ||
@@ -4510,7 +4520,9 @@ async function probeTarget(t){
  return applyScore(r,false);
 }
 function isVerifiedLocal(r){
- return !!(r.scanner_verified&&r.evidence==='tls'&&r.refined
+ var strong=r.evidence==='tls'
+  ||(r.evidence==='answered'&&r.pattern==='plain_ip_no_sni');
+ return !!(r.scanner_verified&&strong&&r.refined
   &&r.successes>=3&&r.loss<=0.34&&r.score<=1100);}
 function personalSort(a,b){
  var va=isVerifiedLocal(a)?0:1,vb=isVerifiedLocal(b)?0:1;
@@ -4731,8 +4743,8 @@ async function report(reports,isRetry,reportId){
    // A target that fails refinement is demoted here and in
    // the store (refined failure report), not kept as a pass.
    var top=okList.slice().sort(function(a,b){
-    var ca=a.scanner_verified&&a.evidence==='tls'?0:a.scanner_verified?1:a.evidence==='tls'?2:3;
-    var cb=b.scanner_verified&&b.evidence==='tls'?0:b.scanner_verified?1:b.evidence==='tls'?2:3;
+    var ca=a.scanner_verified&&(a.evidence==='tls'||a.pattern==='plain_ip_no_sni')?0:a.scanner_verified?1:a.evidence==='tls'?2:3;
+    var cb=b.scanner_verified&&(b.evidence==='tls'||b.pattern==='plain_ip_no_sni')?0:b.scanner_verified?1:b.evidence==='tls'?2:3;
     return ca-cb||personalSort(a,b);}).slice(0,60);
    $('start').textContent='⏳ سنجش دقیق‌تر…';
    $('phaseNote').textContent='مرحلهٔ ۲ از ۲: سنجش پایداری '+fa(top.length)+' تای برتر — هر کدوم دو بار دیگه تست می‌شه؛ ناپایدارها از لیست قبول‌شده حذف می‌شن.';

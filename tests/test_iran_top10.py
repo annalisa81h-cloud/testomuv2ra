@@ -371,7 +371,7 @@ class IranTop10Tests(unittest.TestCase):
             b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n"
             b"Connection: close\r\n\r\n" + body)
         fake = FakeSocket(payload)
-        times = iter([100.0, 100.5])
+        times = iter([100.0, 100.2, 100.5])  # start, TTFB, end
         measured = core.http_download_via_socks(
             1080, "speed.example", "/__down?bytes=4096",
             use_tls=False, max_bytes=4096,
@@ -382,6 +382,8 @@ class IranTop10Tests(unittest.TestCase):
         self.assertAlmostEqual(measured["seconds"], 0.5)
         self.assertAlmostEqual(
             measured["mbps"], 4096 * 8 / 0.5 / 1_000_000)
+        self.assertAlmostEqual(measured["ttfb_ms"], 200.0)
+        self.assertFalse(measured["timed_out"])
 
     def test_batched_qualification_continues_until_ten(self):
         candidates = []
@@ -1352,8 +1354,15 @@ class RuntimeBudgetTests(unittest.TestCase):
         self.assertLessEqual(run_scan.DEADLINE_SECONDS, 12 * 60)
         self.assertLessEqual(run_scan.STAGE1_DEADLINE_SECONDS, 9 * 60)
         self.assertLessEqual(run_scan.FETCH_DEADLINE_SECONDS, 90)
-        self.assertLessEqual(run_scan.SPEED_PHASE_MAX, 300)
-        self.assertLessEqual(run_scan.DEEP_TEST_MAX, 80)
+        # Expanded, time-boxed speed/deep pools (see stage
+        # budget test): caps alone do not set duration.
+        self.assertLessEqual(run_scan.SPEED_PHASE_MAX, 600)
+        self.assertLessEqual(run_scan.DEEP_TEST_MAX, 200)
+        self.assertGreaterEqual(run_scan.DEEP_TEST_MAX, 150)
+        self.assertGreaterEqual(run_scan.SPEED_MAX_BYTES,
+                                1024 * 1024)
+        self.assertGreaterEqual(run_scan.DEEP_TEST_BYTES,
+                                8 * 1024 * 1024)
         self.assertGreaterEqual(run_scan.STAGE1_CAP, 10000)
 
 
@@ -2036,16 +2045,21 @@ class Sources126QaTests(unittest.TestCase):
         self.assertEqual(run_scan.FETCH_WORKERS, 48)
         self.assertLessEqual(run_scan.FETCH_SOURCE_TIMEOUT, 20)
         self.assertEqual(run_scan.TCP_DEADLINE_SECONDS, 300)
-        self.assertEqual(run_scan.STAGE1_DEADLINE_SECONDS, 540)
+        self.assertEqual(run_scan.STAGE1_DEADLINE_SECONDS, 480)
         self.assertEqual(run_scan.DEADLINE_SECONDS, 660)
-        # Tunnel window after a full TCP stage, speed+deep+save
-        # window after a full tunnel stage.
+        # Tunnel window after a full TCP stage; speed+deep+save
+        # window after a full tunnel stage (speed to +540, deep
+        # reserve 75s to +615, save reserve 45s to +660).
         self.assertGreaterEqual(
             run_scan.STAGE1_DEADLINE_SECONDS
-            - run_scan.TCP_DEADLINE_SECONDS, 240)
+            - run_scan.TCP_DEADLINE_SECONDS, 180)
         self.assertGreaterEqual(
             run_scan.DEADLINE_SECONDS
-            - run_scan.STAGE1_DEADLINE_SECONDS, 120)
+            - run_scan.STAGE1_DEADLINE_SECONDS, 180)
+        self.assertEqual(
+            run_scan.DEADLINE_SECONDS
+            - run_scan.IRAN_RESERVE_SECONDS
+            - run_scan.DEEP_RESERVE_SECONDS, 540)
 
     def test_speed_skipped_is_not_failed(self):
         cands = [make_plain("skip-%d" % i, speed=-1)
@@ -2084,7 +2098,10 @@ class GithubSubTest(unittest.TestCase):
         self.assertNotIn("اسم", lines[0])
         # Every sub is built: all/alive, country, all 10 types and
         # all 10 country+type combos (empty ones included).
-        self.assertEqual(len(files), 2 * (2 + 1 + 10 + 10))
+        self.assertEqual(len(files), 2 * (2 + 1 + 10 + 10) + 1)
+        index = json.loads(files["subs/index.json"])
+        self.assertEqual(index["all"], 1)
+        self.assertIn("subs/type/reality.txt", index["empty"])
         self.assertIn("subs/all.txt", files)
         self.assertIn("subs/alive.txt", files)
         for t in run_scan.CATALOG_TYPE_KEYS:
@@ -2108,6 +2125,428 @@ class GithubSubTest(unittest.TestCase):
             self.assertEqual(written["subs/country/DE"], 1)
             for rel in files:
                 self.assertTrue(os.path.exists(os.path.join(tmp, rel)))
+
+    def test_subs_anti_shrink_keeps_previous(self):
+        u = "11111111-1111-4111-8111-111111111111"
+        def payload(n):
+            return {"countries": {"DE": {
+                "links": "\n".join(
+                    "vless://%s@h%d.example.com:443?type=tcp"
+                    "&security=tls&sni=h%d.example.com#x" % (u, i, i)
+                    for i in range(n)),
+                "flags": "2" * n, "types": "0" * n}},
+                "alive_pool": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            written = run_scan.write_github_sub_files(payload(200), tmp)
+            self.assertGreaterEqual(written["subs/all.txt"], 100)
+            kept = run_scan.write_github_sub_files(payload(2), tmp)
+            self.assertEqual(kept.get("_kept_previous"), 1)
+            self.assertGreaterEqual(
+                run_scan._sub_file_count(
+                    os.path.join(tmp, "subs/all")), 100)
+            forced = run_scan.write_github_sub_files(
+                payload(2), tmp, allow_shrink=True)
+            self.assertNotIn("_kept_previous", forced)
+            self.assertLess(forced["subs/all.txt"], 100)
+
+    def test_subs_tcp_only_before_untested(self):
+        u = "11111111-1111-4111-8111-111111111111"
+        payload = {"countries": {"DE": {
+            "links": "\n".join([
+                "vless://%s@untested.example.com:443?type=tcp"
+                "&security=tls&sni=untested.example.com#x" % u,
+                "vless://%s@tcp.example.com:443?type=tcp"
+                "&security=tls&sni=tcp.example.com#x" % u,
+                "vless://%s@alive.example.com:443?type=tcp"
+                "&security=tls&sni=alive.example.com#x" % u]),
+            "flags": "012", "types": "000"}},
+            "alive_pool": []}
+        files = run_scan.build_github_sub_files(payload)
+        lines = base64.b64decode(
+            files["subs/all.txt"]).decode().splitlines()
+        hosts = [line.split("@")[1].split(":")[0] for line in lines]
+        self.assertEqual(hosts, ["alive.example.com",
+                                 "tcp.example.com",
+                                 "untested.example.com"])
+
+
+
+class QualityRankingTests(unittest.TestCase):
+    """2026-12-27 quality ranking: sustained throughput, real
+    delay, YouTube/HTTPS, weak filtering, shared-server penalty.
+    Synthetic data only."""
+
+    def _distinct(self, res, idx):
+        res.exit_ip = "192.0.2.%d" % (idx + 1)
+        res.ip_asn = "AS%d Example" % (65100 + idx)
+        return res
+
+    def _strong_ss(self, name, idx=0, speed=20):
+        res = make_result(name, speed=speed, protocol="ss",
+                          host="%s.example.com" % name)
+        res.config.params = {}
+        res.sustained_mbps = speed
+        res.youtube_ok = True
+        res.https_ok = True
+        res.usability_status = "ok"
+        res.delay_ms = 200
+        return self._distinct(res, idx)
+
+    def test_weak_plain_sinks_below_strong_nonplain(self):
+        weak_plain = self._distinct(
+            make_plain("weak-plain", speed=0.8), 1)
+        strong = self._strong_ss("strong-ss", idx=2)
+        self.assertEqual(run_scan.quality_band(weak_plain), 3)
+        self.assertTrue(run_scan.is_proven_weak(weak_plain))
+        top, _h, _m, _n = run_scan.select_alive_top(
+            [weak_plain, strong], limit=2)
+        self.assertEqual([r.config.name for r in top],
+                         ["strong-ss", "weak-plain"])
+        # Weak filtered from top10 when alternatives exist.
+        plains = [self._distinct(
+            make_plain("good-%d" % i, speed=10 + i), 10 + i)
+            for i in range(10)]
+        top, _h, _m, _n = run_scan.select_alive_top(
+            plains + [weak_plain], limit=10)
+        self.assertNotIn("weak-plain",
+                         [r.config.name for r in top])
+        # ...but weak still fills when it is all there is.
+        top, _h, _m, _n = run_scan.select_alive_top(
+            [weak_plain], limit=10)
+        self.assertEqual(len(top), 1)
+
+    def test_telegram_and_previous_do_not_outweigh_speed(self):
+        tg_slow = self._distinct(make_plain(
+            "tg-slow", speed=2.1, source_label="TG:Chan"), 1)
+        fast = self._distinct(make_plain("fast", speed=50), 2)
+        top, _h, _m, _n = run_scan.select_alive_top(
+            [tg_slow, fast], limit=2)
+        self.assertEqual(top[0].config.name, "fast")
+        prev_strong = self._distinct(
+            make_plain("prev-strong", speed=50), 3)
+        prev_strong.is_previous = True
+        fresh_weak = self._distinct(
+            make_plain("fresh-weak", speed=2.1), 4)
+        top, _h, _m, _n = run_scan.select_alive_top(
+            [fresh_weak, prev_strong], limit=2)
+        self.assertEqual(top[0].config.name, "prev-strong")
+
+    def test_quality_band_youtube_https_and_failed(self):
+        yt_blocked = make_plain("yt-blocked", speed=20)
+        yt_blocked.sustained_mbps = 20
+        yt_blocked.youtube_ok = False
+        yt_blocked.https_ok = True
+        yt_blocked.usability_status = "ok"
+        self.assertEqual(run_scan.quality_band(yt_blocked), 1)
+        both_dead = make_plain("both-dead", speed=20)
+        both_dead.sustained_mbps = 20
+        both_dead.youtube_ok = False
+        both_dead.https_ok = False
+        both_dead.usability_status = "ok"
+        self.assertEqual(run_scan.quality_band(both_dead), 3)
+        failed = make_plain("speed-failed", speed=-1)
+        self.assertEqual(run_scan.quality_band(failed), 3)
+        deep_failed = make_plain("deep-failed", speed=30)
+        deep_failed.usability_status = "failed"
+        self.assertEqual(run_scan.quality_band(deep_failed), 3)
+
+    def test_real_delay_penalised_in_quality_score(self):
+        low = self._distinct(make_plain("low-delay", speed=10), 1)
+        low.delay_ms = 120
+        high = self._distinct(make_plain("high-delay", speed=10), 2)
+        high.delay_ms = 1800
+        top, _h, _m, _n = run_scan.select_alive_top(
+            [high, low], limit=2)
+        self.assertEqual(top[0].config.name, "low-delay")
+
+    def test_shared_server_penalty_and_alive_pool_dedupe(self):
+        shared = []
+        for i in range(8):
+            r = make_plain("shared-%d" % i, speed=20,
+                           host="shared.example.com")
+            r.exit_ip = "192.0.2.50"
+            r.ip_asn = "AS65999 Shared"
+            r.config.credential = "cred-%d" % i
+            shared.append(r)
+        distinct = self._distinct(make_plain("distinct", speed=20), 3)
+        run_scan.annotate_shared_penalty(shared + [distinct])
+        self.assertGreater(shared[0].shared_penalty,
+                           distinct.shared_penalty)
+        pool = run_scan.select_alive_pool(shared + [distinct],
+                                          limit=10)
+        hosts = [(r.config.host, r.config.port) for r in pool]
+        # One distinct + backfill only as needed for quantity.
+        self.assertEqual(pool[0].config.name, "distinct")
+        self.assertEqual(len(pool), 9)
+        self.assertGreaterEqual(len(set(hosts)), 2)
+
+    def test_alive_pool_excludes_weak_when_alternatives(self):
+        good = [self._distinct(make_plain("g%d" % i, speed=10), i)
+                for i in range(10)]
+        weak = [self._distinct(make_plain("w%d" % i, speed=0.5),
+                               20 + i) for i in range(5)]
+        pool = run_scan.select_alive_pool(good + weak, limit=10)
+        self.assertEqual(len(pool), 10)
+        self.assertTrue(all(not run_scan.is_proven_weak(r)
+                            for r in pool))
+
+    def test_speed_pool_first50_no_weak_and_tg_quota_nonweak(self):
+        good = [self._distinct(make_plain("g%d" % i, speed=10), i)
+                for i in range(60)]
+        weak_tg = [self._distinct(make_plain(
+            "wtg%d" % i, speed=0.5, source_label="TG:C"), 100 + i)
+            for i in range(30)]
+        pool = run_scan.select_speed_pool(good + weak_tg, limit=50)
+        self.assertEqual(len(pool), 50)
+        self.assertTrue(all(not run_scan.is_proven_weak(r)
+                            for r in pool))
+
+    def test_by_country_dedupes_by_server(self):
+        same = [make_plain("same-%d" % i, speed=20 - i,
+                           host="same.example.com", country="DE")
+                for i in range(5)]
+        for i, r in enumerate(same):
+            r.exit_ip = "192.0.2.%d" % (30 + i)
+        other = self._distinct(
+            make_plain("other", speed=5, country="DE"), 40)
+        by_country = run_scan.select_by_country(same + [other])
+        hosts = [r.config.host for r in by_country["DE"]]
+        self.assertEqual(hosts.count("same.example.com"), 1)
+        self.assertEqual(len(by_country["DE"]), 2)
+
+    def test_deep_candidates_diverse_and_include_failed_plain(self):
+        cands = []
+        for i in range(30):
+            r = self._distinct(make_plain("plain-%d" % i, speed=10), i)
+            cands.append(r)
+        failed_plain = self._distinct(
+            make_plain("failed-plain", speed=-1), 40)
+        cands.append(failed_plain)
+        for i in range(10):
+            r = make_result("reality-%d" % i, speed=100,
+                            host="r%d.example.com" % i)
+            cands.append(self._distinct(r, 50 + i))
+        # Same server duplicates must not eat deep slots.
+        for i in range(5):
+            r = make_plain("dup-%d" % i, speed=50,
+                           host="plain-0.example.com")
+            cands.append(self._distinct(r, 70 + i))
+        batch = run_scan.select_deep_candidates(cands, cap=20)
+        self.assertEqual(len(batch), 20)
+        hosts = [(r.config.host, r.config.port) for r in batch]
+        self.assertEqual(len(hosts), len(set(hosts)))
+        plain_share = sum(1 for r in batch
+                          if run_scan.pattern_tier(r.config) < 2)
+        self.assertGreaterEqual(plain_share, 15)
+        big = run_scan.select_deep_candidates(cands, cap=200)
+        self.assertIn("failed-plain",
+                      [r.config.name for r in big])
+
+    def test_partial_download_timeout_is_measured_rate(self):
+        class DripSocket:
+            def __init__(self):
+                self.calls = 0
+            def settimeout(self, _t):
+                pass
+            def sendall(self, _d):
+                pass
+            def recv(self, _size):
+                self.calls += 1
+                if self.calls == 1:
+                    return (b"HTTP/1.1 200 OK" + bytes([13,10])
+                            + b"Content-Length: 10485760"
+                            + bytes([13,10,13,10])
+                            + b"x" * 65536)
+                import time as _t
+                _t.sleep(0.05)
+                return b"x" * 65536
+            def close(self):
+                pass
+        measured = core.http_download_via_socks(
+            1080, "speed.example", "/__down?bytes=10485760",
+            use_tls=False, timeout=0.22, max_bytes=10 * 1024 * 1024,
+            _connect=lambda *_a, **_k: DripSocket(),
+            partial_on_timeout=True)
+        self.assertTrue(measured["timed_out"])
+        self.assertGreater(measured["bytes"], 100000)
+        self.assertGreater(measured["mbps"], 0)
+
+    def test_measure_speed_tiny_body_is_not_a_speed(self):
+        tester = core.TunnelTester("unused")
+        tester._start_core = lambda cfg: (None, 1080, None)
+        tester._stop_core = lambda proc, tmp: None
+        orig = core.http_download_via_socks
+        core.http_download_via_socks = lambda *a, **k: {
+            "status": 200, "bytes": 10000, "seconds": 0.01,
+            "mbps": 8.0, "ttfb_ms": 5.0, "timed_out": False}
+        try:
+            res = make_plain("tiny", speed=-1)
+            tester.measure_speed(res, max_bytes=1024 * 1024)
+        finally:
+            core.http_download_via_socks = orig
+        self.assertEqual(res.speed_status, "failed")
+        self.assertEqual(res.speed_mbps, -1)
+
+    def test_measure_usability_delay_and_partial_sustained(self):
+        tester = core.TunnelTester("unused")
+        tester._start_core = lambda cfg: (None, 1080, None)
+        tester._stop_core = lambda proc, tmp: None
+        orig_get = core.http_get_via_socks_full
+        orig_dl = core.http_download_via_socks
+        core.http_get_via_socks_full = lambda *a, **k: (204, {}, b"")
+        core.http_download_via_socks = lambda *a, **k: {
+            "status": 200, "bytes": 1024 * 1024, "seconds": 8.0,
+            "mbps": 1.05, "ttfb_ms": 300.0, "timed_out": True}
+        try:
+            res = make_plain("deep-slow", speed=50)
+            tester.measure_usability(res)
+        finally:
+            core.http_get_via_socks_full = orig_get
+            core.http_download_via_socks = orig_dl
+        self.assertTrue(res.youtube_ok)
+        self.assertTrue(res.https_ok)
+        self.assertGreaterEqual(res.delay_ms, 0)
+        self.assertAlmostEqual(res.sustained_mbps, 1.05)
+        self.assertEqual(run_scan.quality_band(res), 3)
+
+    def test_catalog_qualities_and_weak_order(self):
+        weak = self._distinct(
+            make_plain("cat-weak", speed=0.5, country="DE"), 1)
+        strong = self._strong_ss("cat-strong", idx=2)
+        strong.country = "DE"
+        payload = run_scan.build_all_catalog_payload(
+            [weak.config, strong.config],
+            {id(weak.config): weak, id(strong.config): strong},
+            {id(weak.config): "DE", id(strong.config): "DE"})
+        entry = payload["countries"]["DE"]
+        self.assertIn("cat-strong.example.com",
+                      entry["links"].splitlines()[0])
+        self.assertEqual(entry["qualities"][0], "0")
+        self.assertEqual(entry["qualities"][1], "3")
+
+    def test_embedded_slice_weak_plain_does_not_fill(self):
+        links, flags, types, qualities = [], "", "", ""
+        for i in range(350):
+            links.append("vless://u@w%d.example.com:443#x" % i)
+            flags += "2"; types += "0"; qualities += "3"
+        for i in range(50):
+            links.append("vless://u@s%d.example.com:443#x" % i)
+            flags += "2"; types += "7"; qualities += "0"
+        picked = run_scan.select_embedded_indices(
+            links, flags, types, qualities=qualities)
+        picked_types = [types[i] for i in picked]
+        self.assertEqual(picked_types.count("7"), 50)
+        # Strong SS rows come before weak plain in the slice.
+        self.assertEqual(types[picked[0]], "7")
+
+    def test_subs_global_order_and_server_cap(self):
+        u = "11111111-1111-4111-8111-111111111111"
+        payload = {"countries": {
+            "DE": {"links": "\n".join(
+                "vless://%s@weak%d.example.com:443?type=tcp"
+                "&security=tls&sni=weak%d.example.com#x" % (u, i, i)
+                for i in range(3)),
+                "flags": "222", "types": "000",
+                "qualities": "333"},
+            "NL": {"links": "\n".join(
+                "vless://11111111-1111-4111-8111-%012d"
+                "@strong.example.com:443?type=tcp"
+                "&security=tls&sni=strong.example.com#x" % i
+                for i in range(4)),
+                "flags": "2222", "types": "0000",
+                "qualities": "0000"}},
+            "alive_pool": []}
+        files = run_scan.build_github_sub_files(payload)
+        lines = base64.b64decode(
+            files["subs/all.txt"]).decode().splitlines()
+        self.assertIn("strong.example.com", lines[0])
+        # Same server capped at 2 credentials in catalog subs.
+        self.assertEqual(
+            sum(1 for l in lines if "strong.example.com" in l), 2)
+        self.assertIn("weak", lines[-1])
+
+    def test_stamp_pool_does_not_carry_stale_speed(self):
+        now = 1_800_000_000.0
+        plain = make_plain("pool-x", iran="home", speed=30)
+        plain.sustained_mbps = 25
+        plain.youtube_ok = True
+        plain.usability_status = "ok"
+        state = {"version": 1, "configs": {}, "pool": []}
+        run_scan.update_pool(state, [plain], now_ts=now)
+        self.assertEqual(len(state["pool"]), 1)
+        fresh = make_plain("pool-x", speed=-1)
+        fresh.config.raw = plain.config.raw
+        fresh.speed_status = "unknown"
+        stamped = run_scan.stamp_pool_evidence(
+            [fresh], state, now_ts=now + 3600)
+        self.assertEqual(stamped, 1)
+        self.assertEqual(fresh.speed_status, "unknown")
+        self.assertEqual(fresh.sustained_mbps, -1)
+        self.assertFalse(fresh.youtube_ok)
+        self.assertEqual(fresh.prev_sustained_mbps, 25)
+
+    def test_update_pool_keeps_alive_decent_without_iran_probe(self):
+        plain = make_plain("alive-decent", speed=10)
+        weak = make_plain("alive-weak", speed=0.5)
+        state = {"version": 1, "configs": {}, "pool": []}
+        pool = run_scan.update_pool(
+            state, [plain, weak], now_ts=1_800_000_000.0)
+        self.assertEqual(len(pool), 1)
+        self.assertIn("alive-decent", pool[0]["raw"])
+
+    def test_qualify_reserves_deep_window(self):
+        cands = [self._distinct(
+            make_plain("q%d" % i, speed=-1, host="q%d.example.com" % i),
+            i) for i in range(20)]
+        for r in cands:
+            r.speed_status = "unknown"
+        now = [0.0]
+        events = []
+        def speed_fn(batch, retry=False):
+            events.append("speed")
+            for r in batch:
+                r.speed_status = "ok"; r.speed_mbps = 10
+            now[0] = 960.0  # past deadline - deep reserve
+        def usability_fn(batch):
+            events.append("deep")
+            for r in batch:
+                r.sustained_mbps = 6; r.youtube_ok = True
+                r.https_ok = True; r.usability_status = "ok"
+        _t, stats = run_scan.qualify_candidates(
+            cands, speed_fn, lambda b: {}, lambda b: {},
+            usability_fn=usability_fn, deadline=1000.0,
+            clock=lambda: now[0], globalping_max=0, iran_max=0,
+            log_fn=lambda *_: None)
+        self.assertIn("deep", events)
+        self.assertGreater(stats["deep_tested"], 0)
+        self.assertGreater(stats["deep_https_ok"], 0)
+
+    def test_payload_carries_is_previous_for_worker_label(self):
+        # QA round 2: worker.js labels قبلی/تکراری from
+        # item.is_previous, but _payload_items never emitted it.
+        prev = make_plain("prev-cfg", speed=10)
+        prev.is_previous = True
+        fresh = make_plain("fresh-cfg", speed=10)
+        payload = run_scan.build_latest_top10_payload([prev, fresh])
+        by_name = {i["original_name"]: i for i in payload["items"]}
+        self.assertTrue(by_name["prev-cfg"]["is_previous"])
+        self.assertFalse(by_name["fresh-cfg"]["is_previous"])
+        # Tier/score the Worker now sorts top50 by ride along too.
+        self.assertIn("recommendation_tier", by_name["prev-cfg"])
+        self.assertIn("quality_score", by_name["prev-cfg"])
+
+    def test_dedup_by_exit_ip_keeps_backup(self):
+        items = []
+        for i in range(4):
+            r = make_plain("exit-%d" % i, speed=10,
+                           host="e%d.example.com" % i)
+            r.exit_ip = "192.0.2.99"
+            items.append(r)
+        kept = core.dedup_by_exit_ip(
+            items, prefer_first=True, max_per_exit=2)
+        self.assertEqual(len(kept), 2)
+        kept = core.dedup_by_exit_ip(items, prefer_first=True)
+        self.assertEqual(len(kept), 1)
 
 
 if __name__ == "__main__":

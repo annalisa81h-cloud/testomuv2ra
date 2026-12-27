@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   extractProxyLinks,
   balancedProxyCandidates,
@@ -67,6 +68,17 @@ import {
   validProxySecret,
   PROXY_CHANNELS,
   PROXY_BUDGET_UNAUTH,
+  classifyProbeSample,
+  scoreProbeSamples,
+  scoreProbeSummary,
+  storedScore,
+  isBrowserTestable,
+  sanitizeProxyAttempt,
+  countryAvailable,
+  sortCatalogItems,
+  formatConfigEntry,
+  qualityBand,
+  recommendationTier,
 } from "../telegram_webhook/worker.js";
 import { createHmac } from "node:crypto";
 
@@ -569,7 +581,7 @@ console.log("test-target tests passed");
   assert.match(msgs[0], /4 کانفیگ زنده/);
   assert.match(msgs[0], /کاتالوگ روزانه/);
   assert.match(msgs[1], /✅ زنده/);
-  assert.match(msgs[1], /🇩🇪 آلمان DE — 88ms — 42\.00 Mbps/);
+  assert.match(msgs[1], /🇩🇪 آلمان DE — پینگ اسکنر 88ms — سرعت دانلود 42\.00 Mbps/);
   assert.match(msgs[1], /<code>vless:\/\/uuid-8@/);
   assert.doesNotMatch(msgs.join(" "), /uuid-0@/);
   assert.equal((msgs[1].match(/<code>/g) || []).length, 4);
@@ -578,7 +590,7 @@ console.log("test-target tests passed");
   const entries = [{ item: poolItems[2], ms: 55 },
                    { item: poolItems[5], ms: 70 }];
   const myMsgs = formatMyTop50Messages(entries, pool.generated_at);
-  assert.match(myMsgs[1], /پینگ اینترنت تو: 55ms/);
+  assert.match(myMsgs[1], /زمان اتصال اینترنت تو: 55ms/);
   assert.deepEqual(myTop50ChunkKeyboard(entries, 0).inline_keyboard
     .map((r) => r[0].callback_data), ["single:cfg2", "single:cfg5"]);
   assert.match(myTop50ChunkKeyboard(entries, 0)
@@ -725,8 +737,10 @@ console.log("test-target tests passed");
   assert.match(page, /VPN رو خاموش کن/);
   assert.match(page, /MTProto/);
   assert.match(page, /Telegram\.WebApp\.initData/);
-  assert.match(page, /Math\.min\(16/);
-  assert.match(page, /2500/); assert.match(page, /ms<1800/); assert.match(page, /test-batch\?offset=/);
+  assert.match(page, /Math\.min\(10/);
+  assert.match(page, /probeOnce\(t,1800/);
+  assert.doesNotMatch(page, /ms<1800\?'ok'/);
+  assert.match(page, /test-batch\?offset=/);
   assert.match(page, /barFill/);
 }
 console.log("top50/mytop50/initData tests passed");
@@ -1302,7 +1316,8 @@ console.log("qa update regressions passed");
   }
   assert.equal(buttonCount, 5);
 
-  // DO: retest refreshes ts (keeps better ms); legacy entries expire.
+  // DO: latest retest wins (best-ever ms pinned weak configs);
+  // legacy entries expire.
   const storage2 = new Map();
   const store2 = new ProxyStore({ storage: {
     get: async (k) => storage2.get(k), put: async (k, v) => storage2.set(k, v) } });
@@ -1320,7 +1335,7 @@ console.log("qa update regressions passed");
         config: "vless://77777777-7777-4777-8777-777777777777@k.example.com:443#k" }] }) }));
   const merged = storage2.get(`user:${uh2}`).top;
   assert.deepEqual(merged.map((t) => t.id), ["keep"]);
-  assert.equal(merged[0].ms, 10);
+  assert.equal(merged[0].ms, 99); // latest evidence, not best-ever
   assert.ok(Date.now() - merged[0].ts < 60000);
   // DO latest: thinner PUT must not overwrite fuller fresh list.
   const mkLatest = (n) => new Request("https://x/latest", { method: "PUT",
@@ -2004,7 +2019,7 @@ console.log("qa3 proxy quantity/reliability tests passed");
     "trojan://pw@203.0.113.9:8443?security=tls&type=tcp#x" },
     "plain_ip_no_sni"), 1);
 
-  // Catalog batch order: alive first, then pattern rank, so SS
+  // Catalog batch order: pattern rank first, alive second, so SS
   // alive targets come before Reality alive and VMess plain
   // after Trojan plain.
   const catalog = { generated_at: "2026-12-27T06:50:45Z",
@@ -2024,3 +2039,440 @@ console.log("qa3 proxy quantity/reliability tests passed");
   assert.ok(!JSON.stringify(targets).includes("://"));
 }
 console.log("configPattern tests passed");
+
+// --- personal-test quality scoring (false-positive fix) ---
+{
+  // Fast rejects are failures, not fast passes.
+  assert.equal(classifyProbeSample(true, 30, false), "tls");
+  assert.equal(classifyProbeSample(false, 30, false), "fast_reject");
+  assert.equal(classifyProbeSample(false, 59, false), "fast_reject");
+  assert.equal(classifyProbeSample(false, 150, false), "answered");
+  assert.equal(classifyProbeSample(false, 1700, false), "slow_reject");
+  assert.equal(classifyProbeSample(false, 1800, true), "timeout");
+
+  const plainTls = scoreProbeSamples("plain_domain_sni",
+    [{ kind: "tls", ms: 420 },
+     { kind: "tls", ms: 350, warm: true },
+     { kind: "tls", ms: 370, warm: true }], true);
+  const plainIp = scoreProbeSamples("plain_ip_no_sni",
+    [{ kind: "answered", ms: 260 },
+     { kind: "answered", ms: 200, warm: true },
+     { kind: "answered", ms: 210, warm: true }], true);
+  const ssFast = scoreProbeSamples("ss",
+    [{ kind: "answered", ms: 180 },
+     { kind: "answered", ms: 150, warm: true }], false);
+  const realityFast = scoreProbeSamples("reality_tcp",
+    [{ kind: "answered", ms: 140 },
+     { kind: "answered", ms: 120, warm: true }], false);
+  // A slower real TLS handshake outranks faster SS/Reality
+  // rejects; plain-IP answered sits between them.
+  assert.ok(plainTls.score < plainIp.score);
+  assert.ok(plainIp.score < ssFast.score);
+  assert.ok(ssFast.score < realityFast.score);
+  assert.equal(plainTls.ms, 360); // warm median, cold DNS excluded
+  // Single answered sample never passes; majority loss fails
+  // even with one fast TLS sample (no survivor-median).
+  assert.equal(scoreProbeSamples("ss",
+    [{ kind: "answered", ms: 150 }], false).pass, false);
+  assert.equal(scoreProbeSamples("plain_domain_sni",
+    [{ kind: "tls", ms: 200 }, { kind: "timeout", ms: 1800 },
+     { kind: "timeout", ms: 1800 }], true).pass, false);
+  // Jitter penalises an otherwise identical target.
+  const steady = scoreProbeSamples("plain_domain_sni",
+    [{ kind: "tls", ms: 300, warm: true },
+     { kind: "tls", ms: 310, warm: true }], true);
+  const jittery = scoreProbeSamples("plain_domain_sni",
+    [{ kind: "tls", ms: 200, warm: true },
+     { kind: "tls", ms: 600, warm: true }], true);
+  assert.ok(jittery.score > steady.score);
+  // Server summary recompute: implausible passes rejected.
+  assert.equal(scoreProbeSummary("ss",
+    { evidence: "answered", ms: 20, successes: 1 }).pass, false);
+  assert.equal(scoreProbeSummary("plain_domain_sni",
+    { evidence: "tls", ms: 1, successes: 3 }).pass, false);
+  assert.equal(storedScore({ ms: 20 }), 920); // legacy demotion
+  assert.equal(storedScore({ ms: 20, score: 400 }), 400);
+
+  // Page embeds the same scoring source and parses as JS.
+  const page = testPageHtml();
+  assert.match(page, /function classifyProbeSample/);
+  assert.match(page, /function scoreProbeSamples/);
+  assert.match(page, /slice\(0,40\)/); // refine top 40 by score
+  assert.match(page, /failedChunks/); // save retry, not silent drop
+  assert.doesNotMatch(page, /outcome=ms</);
+  const script = page.slice(page.lastIndexOf("<script>") + 8,
+    page.lastIndexOf("</script>"));
+  new Function(script); // throws on syntax error
+
+  // Untestable targets excluded: UDP + browser-blocked ports.
+  assert.equal(isBrowserTestable(
+    { config: "hysteria2://x@h.example.com:443" }, 443), false);
+  assert.equal(isBrowserTestable(
+    { config: "vless://x@h.example.com:25" }, 25), false);
+  assert.equal(isBrowserTestable(
+    { config: "vless://x@h.example.com:443" }, 443), true);
+  const catalog = { generated_at: "g", countries: { DE: {
+    code: "DE", name_fa: "x", flag: "", count: 3, alive_count: 1,
+    links: [
+      "vless://00000000-0000-0000-0000-000000000000@reality.example.com:443?security=reality&type=tcp&sni=www.example.com#r",
+      "vless://00000000-0000-0000-0000-000000000000@plain.example.com:443?security=tls&type=tcp&sni=plain.example.com#p",
+      "hysteria2://pw@hy.example.com:443#h",
+    ].join("\n"), flags: "200", types: "109" } } };
+  const targets = extractCatalogTestTargets(catalog);
+  // Untested plain before scanner-alive Reality; hy2 excluded.
+  assert.deepEqual(targets.map((t) => t.pattern),
+    ["plain_domain_sni", "reality_tcp"]);
+  // Per-host cap: 6 ports on one host -> 4 targets.
+  const manyPorts = { countries: { DE: { code: "DE", name_fa: "x",
+    flag: "", count: 6,
+    links: [443, 8443, 2053, 2083, 2087, 2096].map((port) =>
+      `vless://00000000-0000-0000-0000-000000000000@same.example.com:${port}?security=tls&type=tcp&sni=same.example.com#${port}`)
+      .join("\n"), flags: "000000", types: "000000" } } };
+  assert.equal(extractCatalogTestTargets(manyPorts).length, 4);
+
+  // My-top50 sorts by quality score, not raw ms.
+  const msgs = formatMyTop50Messages([
+    { item: { config: "vless://a@fast-reject.example.com:443",
+        display_name: "fast-reject", alive: true },
+      ms: 20, score: 900, evidence: "answered" },
+    { item: { config: "vless://b@tls.example.com:443",
+        display_name: "real-tls", alive: true },
+      ms: 300, score: 350, evidence: "tls" },
+  ]);
+  assert.ok(msgs[1].indexOf("real-tls") < msgs[1].indexOf("fast-reject"));
+  assert.match(msgs[1], /TLS کامل/);
+
+  // Store: legacy demoted, fail demotes then deletes, refined
+  // failure deletes immediately, latest pass replaces score.
+  const storage = new Map();
+  const store = new ProxyStore({ storage: {
+    get: async (k) => storage.get(k),
+    put: async (k, v) => storage.set(k, v) } });
+  const uh = "c".repeat(64);
+  const cfg = (h) =>
+    `vless://00000000-0000-0000-0000-000000000000@${h}:443#x`;
+  storage.set(`user:${uh}`, { updated_at: new Date().toISOString(),
+    top: [{ id: "legacy", ms: 20, ts: Date.now(), config: cfg("l.example.com") }] });
+  const send = (reports) => store.fetch(new Request(
+    "https://x/browser-report", { method: "POST",
+      body: JSON.stringify({ asn: "1", user_hash: uh, reports }) }));
+  await send([{ id: "good", pattern: "plain_domain_sni",
+    outcome: "ok", ms: 300, evidence: "tls", successes: 3,
+    refined: true, config: cfg("g.example.com") }]);
+  assert.deepEqual(storage.get(`user:${uh}`).top.map((t) => t.id),
+    ["good", "legacy"]); // 20ms legacy no longer tops the list
+  await send([{ id: "good", pattern: "plain_domain_sni",
+    outcome: "timeout", ms: 1800 }]);
+  let top = storage.get(`user:${uh}`).top;
+  assert.equal(top.find((t) => t.id === "good").fails, 1);
+  await send([{ id: "good", pattern: "plain_domain_sni",
+    outcome: "timeout", ms: 1800 }]);
+  assert.ok(!storage.get(`user:${uh}`).top.some((t) => t.id === "good"));
+  await send([{ id: "good", pattern: "plain_domain_sni",
+    outcome: "ok", ms: 300, evidence: "tls", successes: 3,
+    refined: true, config: cfg("g.example.com") }]);
+  await send([{ id: "good", pattern: "plain_domain_sni",
+    outcome: "unstable", ms: 200, refined: true }]);
+  assert.ok(!storage.get(`user:${uh}`).top.some((t) => t.id === "good"));
+  // Single answered "ok" is downgraded in the store, not saved.
+  await send([{ id: "weak", pattern: "ss", outcome: "ok", ms: 30,
+    evidence: "answered", successes: 1, config: cfg("w.example.com") }]);
+  assert.ok(!storage.get(`user:${uh}`).top.some((t) => t.id === "weak"));
+
+  // Report endpoint: true pattern from catalog ref overrides a
+  // client-claimed plain pattern (penalty cannot be dodged).
+  const catalog2 = { generated_at: "g", countries: { DE: {
+    code: "DE", name_fa: "x", flag: "", count: 1, alive_count: 0,
+    links: "vless://00000000-0000-0000-0000-000000000000@reality.example.com:443?security=reality&type=tcp&sni=www.example.com#r",
+    flags: "0", types: "1" } } };
+  const target = extractCatalogTestTargets(catalog2)[0];
+  const storage3 = new Map();
+  const store3 = new ProxyStore({ storage: {
+    get: async (k) => storage3.get(k),
+    put: async (k, v) => storage3.set(k, v) } });
+  const envR = { TELEGRAM_BOT_TOKEN: "t", TELEGRAM_WEBHOOK_SECRET: "wh",
+    GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t",
+    PROXY_STORE: { idFromName: () => "id", get: () => ({
+      fetch: (url, options = {}) => store3.fetch(new Request(url, options)) }) } };
+  const uhR = await hashUserId(7, "wh");
+  const tokR = await testSessionToken(envR, uhR,
+    Math.floor(Date.now() / 1000) + 3600);
+  const reqR = new Request("https://x/api/test-report", {
+    method: "POST", body: JSON.stringify({ token: tokR, reports: [
+      { id: target.id, ref: target.ref, pattern: "plain_domain_sni",
+        outcome: "ok", ms: 120, evidence: "answered", successes: 2 }] }) });
+  reqR.cf = { country: "IR", asn: 1 };
+  const dataR = await (await handleTestReport(reqR, envR,
+    async () => new Response(JSON.stringify(catalog2),
+      { status: 200 }))).json();
+  assert.equal(dataR.passed[0].pattern, "reality_tcp");
+  assert.ok(dataR.passed[0].score > 700); // answered+reality penalties
+}
+console.log("personal-test quality scoring tests passed");
+
+// --- Proxy attempt diagnostics / reserve / ordering audit ---
+{
+  // Sanitizer: aggregate only, no links/secrets/hosts survive.
+  const att = sanitizeProxyAttempt({
+    at: new Date().toISOString(), outcome: "kept_previous_empty",
+    tested: 36, passing: 0, unavailable: 31,
+    diagnostics: { no_probes: 20, rate_limited: 1, "evil key": 5 },
+    channel_counts: { lazzzyturtle: 40, notachannel: 9 },
+    channel_fetch: { lazzzyturtle: { count: 40, pages_ok: 8,
+      http_errors: 0, fetch_errors: 0, empty_pages: 0 } },
+    link: "https://t.me/proxy?server=x&secret=abc", error: "x y" });
+  assert.equal(att.diagnostics.no_probes, 20);
+  assert.equal(att.diagnostics["evil key"], undefined);
+  assert.equal(att.channel_counts.notachannel, undefined);
+  assert.equal(att.error, null);
+  assert.ok(!JSON.stringify(att).includes("secret"));
+  assert.ok(PROXY_CHANNELS.includes("IranProxyPlus"));
+  assert.ok(PROXY_CHANNELS.includes("mtproxy_lists"));
+
+  // Reserve recovery: previous shrank to 2, reserve (<=48h) has
+  // 10, fresh 2 -> served list back to 10, fresh first.
+  const item = (i, extra = {}) => ({ channel: "lazzzyturtle",
+    link: `https://t.me/proxy?server=r${i}.example&port=443&secret=${"88".repeat(16)}`,
+    tcp: { ok: 2, tested: 3, latency: 50 }, ...extra });
+  const prev2 = { generated_at: new Date().toISOString(),
+    items: [item(0), item(1)] };
+  const reserve = Array.from({ length: 10 }, (_, i) =>
+    item(i, { seen_at: new Date(Date.now() - 3600e3).toISOString() }));
+  const merged = mergeProxyPayloads(
+    { generated_at: new Date().toISOString(),
+      items: [item(100), item(101)] }, prev2, Date.now(), reserve);
+  assert.equal(merged.items.length, 10);
+  assert.equal(merged.fresh_count, 2);
+  assert.equal(merged.carried_count, 8);
+  assert.ok(!("seen_at" in merged.items[2]));
+
+  // DO: empty refresh keeps list AND records diagnostics;
+  // skipped attempt does not mask last refresh; reserve stored.
+  const storage = new Map();
+  const store = new ProxyStore({ storage: {
+    get: async (k) => storage.get(k),
+    put: async (k, v) => storage.set(k, v) } });
+  const envS = { PROXY_STORE: { idFromName: () => "id",
+    get: () => ({ fetch: (url, options = {}) =>
+      store.fetch(new Request(url, options)) }) } };
+  await store.fetch(new Request("https://x/latest", { method: "PUT",
+    body: JSON.stringify({ generated_at: new Date().toISOString(),
+      items: [item(0), item(1)], tested: 10, passing: 2,
+      unavailable: 3, diagnostics: { no_probes: 3 },
+      channel_counts: { lazzzyturtle: 12 } }) }));
+  assert.equal(storage.get("proxy_reserve").length, 2);
+  assert.equal(storage.get("proxy_last_refresh").outcome, "stored");
+  // Empty fresh via scheduled handler (channels post nothing):
+  const emptyFetch = async (url) => String(url).includes("t.me/s/")
+    || String(url).includes("telegram.me/s/")
+    ? { ok: true, status: 200, text: async () => "<div class=tgme_></div>",
+        json: async () => ({}) }
+    : { ok: true, status: 200, json: async () => ({ ok: true }) };
+  const sched = await handleScheduled(envS, emptyFetch, { force: true });
+  assert.equal(sched.kept_previous, true);
+  assert.equal(sched.attempt.outcome, "kept_previous_empty");
+  assert.equal(sched.attempt.candidates, 2); // reserve re-probed
+  let status = await (await store.fetch(
+    new Request("https://x/status"))).json();
+  assert.equal(status.proxy_count, 2);
+  assert.equal(status.proxy_last_refresh.outcome,
+    "kept_previous_empty");
+  assert.equal(status.proxy_last_refresh.channel_fetch
+    .lazzzyturtle.pages_ok, 1);
+  assert.equal(status.proxy_reserve_count, 2);
+  const pub = publicStatus(status);
+  assert.equal(pub.proxy_last_refresh.outcome, "kept_previous_empty");
+  assert.ok(!JSON.stringify(pub).includes("secret"));
+  assert.match(formatStatusMessage(null, status),
+    /آخرین تلاش پروکسی/);
+  // Error path records too (fetch throws on channel pages is
+  // handled per-channel; force an error via a throwing store
+  // read is not possible, so check store_failed: no DO binding).
+  const noStore = await handleScheduled({}, emptyFetch,
+    { force: true });
+  assert.equal(noStore.attempt.outcome, "store_failed");
+  assert.equal(noStore.ok, false);
+
+  // Catalog ordering: alive plain > alive other > TCP plain >
+  // untested plain; empty-links country has 0 available.
+  const ordered = sortCatalogItems([
+    { config: "a", type: "plain" },
+    { config: "b", type: "plain", tcp_only: true },
+    { config: "c", type: "reality", alive: true },
+    { config: "d", type: "plain", alive: true },
+  ]).map((i) => i.config);
+  assert.deepEqual(ordered, ["d", "c", "b", "a"]);
+  assert.equal(countryAvailable(
+    { count: 500, alive_count: 9, links: "", flags: "", types: "" },
+    "AG").count, 0);
+  const kb = countryKeyboard({ countries: {
+    AG: { code: "AG", name_fa: "AG", flag: "", count: 500,
+          links: "", flags: "", types: "" },
+    DE: { code: "DE", name_fa: "DE", flag: "", count: 500,
+          alive_count: 9, links: "vless://x", flags: "2",
+          types: "0" } } });
+  const flat = kb.inline_keyboard.flat();
+  assert.equal(flat.length, 1);
+  assert.match(flat[0].text, /DE \(1 ✅1\)/);
+
+  // Ping vs speed labels; catalog row omits unknown metrics.
+  const entry = formatConfigEntry({ display_name: "x", alive: true,
+    latency_ms: 90, speed_mbps: 5, config: "vless://x" }, 0, 55);
+  assert.match(entry, /پینگ اسکنر 90ms/);
+  assert.match(entry, /سرعت دانلود 5\.00 Mbps/);
+  const catalogEntry = formatConfigEntry({ display_name: "y",
+    catalog: true, config: "vless://y" }, 0);
+  assert.doesNotMatch(catalogEntry, /\?ms|سرعت دانلود نامشخص/);
+}
+console.log("proxy diagnostics/reserve/ordering tests passed");
+
+// --- QA round 2: ranking/catalog/report-idempotency/proxy-carry ---
+{
+  const cfg = (h) =>
+    `vless://00000000-0000-0000-0000-000000000000@${h}:443?security=tls&type=tcp&sni=${h}#x`;
+
+  // qualityBand fallback mirrors run_scan.quality_band.
+  assert.equal(qualityBand({ usability_status: "ok",
+    youtube_ok: false, https_ok: true, sustained_mbps: 10 }), 1);
+  assert.equal(qualityBand({ usability_status: "ok",
+    youtube_ok: false, https_ok: false, sustained_mbps: 10 }), 3);
+  assert.equal(qualityBand({ speed_mbps: 0.5,
+    speed_status: "ok" }), 3);
+  assert.equal(qualityBand({ speed_status: "failed" }), 3);
+  assert.equal(qualityBand({ usability_status: "failed",
+    sustained_mbps: 20 }), 3);
+  assert.equal(qualityBand({ speed_mbps: 6,
+    speed_status: "ok" }), 2);
+
+  // Top50 keeps the scanner's tier/score order: fast plain beats
+  // slow Telegram plain (TG is not ahead of throughput) and a
+  // band-0 Reality does not head decent plain.
+  const pool = [
+    { id: "tg-slow", config: cfg("a.example.com"), alive: true,
+      pattern: "plain_domain_sni", source: "TG:x", speed_mbps: 2.1,
+      youtube_ok: true, quality_band: 1,
+      recommendation_tier: 0, quality_score: 10 },
+    { id: "fast", config: cfg("b.example.com"), alive: true,
+      pattern: "plain_domain_sni", source: "list", speed_mbps: 50,
+      youtube_ok: true, quality_band: 1,
+      recommendation_tier: 0, quality_score: 90 },
+    { id: "reality-band0", config: cfg("c.example.com"),
+      alive: true, pattern: "reality_tcp", source: "list",
+      speed_mbps: 20, youtube_ok: true, https_ok: false,
+      quality_band: 0, recommendation_tier: 4, quality_score: 50 },
+    { id: "plain-decent", config: cfg("d.example.com"),
+      alive: true, pattern: "plain_domain_sni", source: "list",
+      speed_mbps: 6, quality_band: 2,
+      recommendation_tier: 0, quality_score: 40 },
+  ];
+  assert.deepEqual(sortTop50Items(pool).map((i) => i.id),
+    ["fast", "plain-decent", "tg-slow", "reality-band0"]);
+  // Fallback tier derivation (old payload, no tier/score):
+  // proven-strong non-plain rises to 1.75, weak sinks to 9.
+  assert.equal(recommendationTier({ pattern: "reality_tcp",
+    usability_status: "ok", youtube_ok: true, https_ok: true,
+    sustained_mbps: 9 }), 1.75);
+  assert.equal(recommendationTier({ pattern: "plain_domain_sni",
+    speed_mbps: 0.5, speed_status: "ok" }), 9);
+
+  // Catalog qualities survive parsing; proven-weak alive plain
+  // from the largest country tails the alive tier in Worker
+  // subs/lists, matching the GitHub subs ordering.
+  const de = { code: "DE", name_fa: "DE", flag: "", count: 2,
+    links: [cfg("weak.example.com"), cfg("tcp.example.com")]
+      .join("\n"), flags: "21", types: "00", qualities: "39" };
+  const fr = { code: "FR", name_fa: "FR", flag: "", count: 2,
+    links: [cfg("strong.example.com"), cfg("real.example.com")]
+      .join("\n"), flags: "22", types: "01", qualities: "00" };
+  const all = [...catalogEntryItems(de, "DE"),
+               ...catalogEntryItems(fr, "FR")];
+  assert.equal(all[0].quality_band, 3);
+  assert.deepEqual(sortCatalogItems(all).map(
+    (i) => i.config.match(/@([^:]+)/)[1]),
+    ["strong.example.com", "real.example.com",
+     "weak.example.com", "tcp.example.com"]);
+  // Personal-test targets: weak alive plain below untested plain
+  // of the same pattern.
+  const targets = extractCatalogTestTargets({ countries: {
+    DE: { code: "DE", name_fa: "DE", flag: "", count: 2,
+      links: [cfg("weak2.example.com"), cfg("fresh.example.com")]
+        .join("\n"), flags: "20", types: "00", qualities: "39" },
+  } });
+  assert.equal(targets[0].host, "fresh.example.com");
+  assert.equal(targets[1].host, "weak2.example.com");
+
+  // Test page: failed phase-1 chunks retry BEFORE phase 2 (a
+  // later retry would resurrect refined-demoted targets), and
+  // every chunk carries a stable report_id for store dedupe.
+  const page = testPageHtml();
+  assert.match(page, /report_id:reportId/);
+  assert.ok(page.indexOf("await retryFailedChunks();")
+    < page.indexOf("Phase 2: re-probe"));
+
+  // Store idempotency: the same report_id applied twice (lost
+  // response + page retry) must not double-count aggregates or
+  // demote a pass twice into deletion.
+  const storage = new Map();
+  const store = new ProxyStore({ storage: {
+    get: async (k) => storage.get(k),
+    put: async (k, v) => storage.set(k, v) } });
+  const uh = "d".repeat(64);
+  const send = (reports, report_id) => store.fetch(new Request(
+    "https://x/browser-report", { method: "POST",
+      body: JSON.stringify({ asn: "1", user_hash: uh,
+        report_id, reports }) }));
+  await send([{ id: "good", pattern: "plain_domain_sni",
+    outcome: "ok", ms: 300, evidence: "tls", successes: 3,
+    refined: true, config: cfg("g.example.com") }], "chunk-0001");
+  const failChunk = [{ id: "good", pattern: "plain_domain_sni",
+    outcome: "timeout", ms: 1800 }];
+  await send(failChunk, "chunk-0002");
+  const dup = await (await send(failChunk, "chunk-0002")).json();
+  assert.equal(dup.duplicate, true);
+  const top = storage.get(`user:${uh}`).top;
+  assert.equal(top.find((t) => t.id === "good").fails, 1);
+  assert.equal(storage.get(`user:${uh}`).tested, 2);
+  const agg = storage.get("browser_agg")["plain_domain_sni|1"];
+  assert.equal(agg.n, 2);
+
+  // Proxy carry expiry: confirmed_at is the 48h clock, not the
+  // merged payload's generated_at (which every merge refreshes,
+  // so carried proxies used to live forever).
+  const item = (i, extra = {}) => ({ channel: "lazzzyturtle",
+    link: `https://t.me/proxy?server=r${i}.example&port=443&secret=${"88".repeat(16)}`,
+    tcp: { ok: 2, tested: 3, latency: 50 }, ...extra });
+  const now = Date.now();
+  const stalePrev = { generated_at: new Date(now).toISOString(),
+    items: [item(1, { carried: true,
+      confirmed_at: new Date(now - 49 * 3600e3).toISOString() }),
+      item(2, { carried: true,
+        confirmed_at: new Date(now - 47 * 3600e3).toISOString() })] };
+  const merged = mergeProxyPayloads(
+    { generated_at: new Date(now).toISOString(),
+      items: [item(100)] }, stalePrev, now, []);
+  assert.deepEqual(merged.items.map((p) => p.link.match(/server=([^&]+)/)[1]),
+    ["r100.example", "r2.example"]);
+  assert.equal(merged.fresh_count, 1);
+  assert.equal(merged.carried_count, 1);
+  assert.equal(merged.items[1].confirmed_at,
+    stalePrev.items[1].confirmed_at);
+  // Double merge (refresh + DO) does not recount carried as
+  // fresh or reset their clock.
+  const remerged = mergeProxyPayloads(merged, stalePrev, now, []);
+  assert.equal(remerged.fresh_count, 1);
+  assert.equal(remerged.carried_count, 1);
+  assert.equal(remerged.items[1].confirmed_at,
+    stalePrev.items[1].confirmed_at);
+
+  // docs/test.html is a redirect stub to the Worker page, not a
+  // stale copy of the probe logic; token/hash are forwarded and
+  // the CORS note is kept.
+  const stub = readFileSync(
+    new URL("../docs/test.html", import.meta.url), "utf8");
+  assert.match(stub,
+    /iran-config-scanner-bot\.annalisa81h\.workers\.dev\/test/);
+  assert.match(stub, /location\.search \+ location\.hash/);
+  assert.match(stub, /Access-Control-Allow-Origin/);
+  assert.doesNotMatch(stub, /probeOnce|fast_reject|fetch\(/);
+}
+console.log("qa round2 ranking/catalog/report/proxy tests passed");

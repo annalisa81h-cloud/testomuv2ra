@@ -59,7 +59,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-27-vmess-plain-rank"
+SCAN_VERSION = "2026-12-27-quality-rank-v2"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -77,25 +77,33 @@ STAGE1_CAP = 12000      # prioritised cap: plain/TG/diverse first
 # left only ~5m for Iran probing (37/100 tested). Plain shapes
 # are ordered first, so a 10m tunnel cap loses no plain configs
 # and buys Iran-probe time, which is the binding constraint.
-STAGE1_DEADLINE_SECONDS = 540  # tunnel stage ends by ~9m
+# Tunnel stage ends by ~8m, not 9m: plain shapes are ordered
+# first, so the last tunnel minute mostly tested non-plain tail
+# configs, while speed/deep (the ranking evidence that decides
+# the shown lists) was squeezed into ~60s and deep-tested only
+# 60 configs. Quality evidence beats catalog alive count.
+STAGE1_DEADLINE_SECONDS = 480  # tunnel stage ends by ~8m
 FINALIST_CAP = 60       # legacy first-batch size / compatibility
 QUALIFICATION_POOL_CAP = 100000  # ALL foreign-passed configs
-QUALIFICATION_BATCH_SIZE = 120  # speed-test batch size
+QUALIFICATION_BATCH_SIZE = 160  # speed-test batch size
 QUALIFICATION_TARGET = 120  # qualified pool for top50+countries
 QUALIFICATION_PLAIN_TARGET = 40  # plain qualified before stopping
-QUALIFICATION_RESERVE_SECONDS = 120  # speed/deep+save reserve
+QUALIFICATION_RESERVE_SECONDS = 180  # speed/deep+save reserve
 SOURCE_STAGE1_MIN = 40  # reserved tunnel slots per source, if alive
 SPEED_WORKERS = 60
-SPEED_TIMEOUT = 5
-SPEED_MAX_BYTES = 256 * 1024  # ranking signal, not a gate
-SPEED_RETRY_MAX_BYTES = 256 * 1024
-SPEED_RETRY_TIMEOUT = 4
-SPEED_RETRY_CAP = 60
+SPEED_TIMEOUT = 6
+# 1MB, not 256KB: a 256KB burst is mostly slow-start/TTFB noise
+# and ranked configs that collapsed under real use as "fast".
+# A stall still returns a partial rate over the 6s window.
+SPEED_MAX_BYTES = 1024 * 1024
+SPEED_RETRY_MAX_BYTES = 512 * 1024
+SPEED_RETRY_TIMEOUT = 5
+SPEED_RETRY_CAP = 40
 SPEED_DEADLINE_SECONDS = 180
 DEADLINE_SECONDS = 11 * 60  # hard cap: manual run ~8-12m total
 TOP_N = 10
 IRAN_TOP100 = 200       # Iran ping on 200 best speed-passed (reach 50 qualified)
-IRAN_RESERVE_SECONDS = 60  # save/telegram reserve (no Iran probing)
+IRAN_RESERVE_SECONDS = 45  # save/telegram reserve (no Iran probing)
 IRAN_TOP_N = 5          # Iran-source section shown first in Telegram
 # Stage-1 tunnel slots reserved for Iran sources (CNT-Cafe,
 # Telegram channels, Alirewa-top100) so big aggregator lists can
@@ -145,13 +153,21 @@ SPEED_POOL_MAX = 500      # speed-passed pool for bot self-test
 TOP50_N = 50              # configs delivered by «۵۰ کانفیگ» button
 MIN_SPEED_MBPS = 0.5      # drop very slow when alternatives exist
 # Real-usability deep test (2026-12-26: 4/7 pinged, none loaded
-# YouTube, speeds low): top candidates get a 3MB sustained
-# download + YouTube/HTTPS reachability through the tunnel.
-# 256KB burst speed no longer decides the shown lists.
-DEEP_TEST_MAX = 60
-SPEED_PHASE_MAX = 240  # speed-test cap before deep+Iran (was: all pool, deep never ran)
-DEEP_TEST_BYTES = 3 * 1024 * 1024
-DEEP_WORKERS = 30
+# YouTube, speeds low): top candidates get YouTube/HTTPS real
+# delay + a sustained download (up to 10MB in an 8s window;
+# slow configs return a partial rate) through the tunnel.
+# Burst speed no longer decides the shown lists. Caps are
+# time-boxed in qualify_candidates/main, so raising them only
+# spends time the tunnel stage actually saved.
+DEEP_TEST_MAX = 200
+SPEED_PHASE_MAX = 600  # speed-test cap before deep (time-boxed)
+DEEP_TEST_BYTES = 10 * 1024 * 1024
+DEEP_WORKERS = 40
+DEEP_TIMEOUT_SECONDS = 8       # sustained-download window
+DEEP_PROBE_TIMEOUT_SECONDS = 6  # per generate_204 probe
+# Seconds reserved at the end of qualification for the deep
+# phase; the speed phase must stop this early or it eats deep.
+DEEP_RESERVE_SECONDS = 75
 PREFERRED_SPEED_MBPS = 5.0   # sustained; preferred for shown lists
 FLOOR_SPEED_MBPS = 2.0       # sustained floor when alternatives exist
 EVIDENCE_CACHE_HOURS = 12
@@ -2416,30 +2432,24 @@ def sort_usable(results):
     """Final ranking.
 
     1) Iran reachability evidence (home-network ok, then datacenter
-       ok, then unknown, then failed signals)
-    2) protocol pattern score (domain TCP+TLS first)
-    3) measured download speed through the tunnel, descending
-    4) tunnel latency, ascending
-    5) Iran-friendly source/freshness score
+       ok, then unknown, then failed signals) when probing ran
+    2) recommendation tier (decent plain TCP+TLS first, proven
+       weak last, proven-strong non-plain above ordinary fill)
+    3) quality score: sustained throughput, YouTube/HTTPS, real
+       delay, source/freshness tiebreaks, shared-server penalty
 
     Muse endpoint status, Muse launch country, clean/risky and
     hosting flags are deliberately ignored.
     """
+    results = annotate_shared_penalty(list(results))
     return sorted(results, key=lambda r: (
         combined_iran_rank(r),
-        pattern_rank(r.config),
-        # Strong Iran evidence beats weak regardless of speed;
-        # within similar evidence, real-usability quality
-        # (YouTube + sustained speed) ranks heavily.
         -round(evidence_score(r) / 30.0),
-        quality_band(r),
-        1 if getattr(r, "is_previous", False) else 0,
-        -iran_reachability_score(r.config),
-        -effective_speed(r),
+        recommended_key(r),
         -evidence_score(r),
-        r.latency_ms if r.latency_ms >= 0 else 1e9,
         -candidate_score(r),
         min(source_priority(r), 5)))
+
 
 def asn_key(res):
     """Diversity key: AS number if known, else org, else exit /24,
@@ -2462,6 +2472,7 @@ def is_top_penalised(res):
     measurement is also penalised once finalists have been tested.
     Muse/country/hosting status is not a penalty."""
     return (is_cloudflare_fronted(res.config)
+            or is_proven_weak(res)
             or iran_status(res) == "fail"
             or globalping_status(res) == "fail"
             or getattr(res, "speed_status", "unknown") == "failed")
@@ -2574,22 +2585,39 @@ def select_top(items, limit=TOP_N, max_per_asn=TOP_MAX_PER_ASN,
             good.append(res)
     shown = good[:limit]
     # Diversity is a preference, not a reason to return fewer than
-    # the requested 10 when enough distinct exit IPs exist.
+    # the requested 10 when enough distinct exit IPs exist. But
+    # backfill must respect the caps while alternatives remain:
+    # plain overflow order let capped Reality configs refill the
+    # list ahead of capped WS ones (6 Reality in a top 10).
+    def _cap_exceeded(res):
+        counts = {"reality": 0, "ws": 0, "grpc": 0,
+                  "tls_transport": 0, "bucket": {}}
+        for r in shown:
+            _diversity_count(r, counts)
+        if is_reality_tcp(res) and sum(
+                1 for r in shown if is_reality_tcp(r)) \
+                >= TOP_MAX_REALITY_TCP:
+            return True
+        return (pattern_tier(res.config) >= 2
+                and _diversity_cap_hit(res, counts))
+
     for pool in (overflow_good, penalised, overflow_penalised):
-        if len(shown) >= limit:
-            break
-        for res in pool:
-            if len(shown) >= limit:
-                break
-            if res in shown:
-                continue
-            if (max_non_plain is not None
-                    and pattern_tier(res.config) >= 2
-                    and sum(1 for r in shown
-                            if pattern_tier(r.config) >= 2)
-                    >= max_non_plain):
-                continue
-            shown.append(res)
+        # Two passes per pool: cap-respecting first, then any.
+        for respect_caps in (True, False):
+            for res in pool:
+                if len(shown) >= limit:
+                    break
+                if res in shown:
+                    continue
+                if respect_caps and _cap_exceeded(res):
+                    continue
+                if (max_non_plain is not None
+                        and pattern_tier(res.config) >= 2
+                        and sum(1 for r in shown
+                                if pattern_tier(r.config) >= 2)
+                        >= max_non_plain):
+                    continue
+                shown.append(res)
     shown = sort_usable(shown)
     return shown, max(0, len(items) - len(shown))
 
@@ -2644,23 +2672,205 @@ def effective_speed(res):
     return float(speed) if speed is not None and speed >= 0 else -1.0
 
 
+def is_deep_tested(res):
+    return getattr(res, "usability_status", "unknown") == "ok"
+
+
 def quality_band(res):
     """0 = YouTube ok + sustained >=5Mbps, 1 = YouTube ok +
-    >=2Mbps, 2 = usable/unknown, 3 = proven bad (YouTube failed
-    in deep test or sustained <2Mbps). Shown lists prefer lower."""
+    >=2Mbps (or HTTPS ok + >=5 when YouTube itself is blocked),
+    2 = usable/unknown, 3 = proven weak.
+
+    Proven weak now includes a measured burst below the 2Mbps
+    floor and a failed speed/deep test, not only deep-tested
+    configs: previously a plain config bursting 0.3Mbps was
+    band 2 and filled the top 10 ahead of proven-strong
+    non-plain configs. YouTube failing alone is no longer
+    band 3 when general HTTPS works and sustained speed is
+    good (exit-IP YouTube blocks are not tunnel weakness);
+    YouTube AND HTTPS both failing in the deep test is."""
     speed = effective_speed(res)
-    deep = getattr(res, "usability_status", "unknown") == "ok"
-    if deep and not getattr(res, "youtube_ok", False):
+    deep = is_deep_tested(res)
+    if getattr(res, "usability_status", "unknown") == "failed":
         return 3
-    if 0 <= speed < FLOOR_SPEED_MBPS and deep:
+    if deep:
+        if speed < FLOOR_SPEED_MBPS:
+            return 3
+        if (not getattr(res, "youtube_ok", False)
+                and not getattr(res, "https_ok", False)):
+            return 3
+        if getattr(res, "youtube_ok", False) \
+                and speed >= PREFERRED_SPEED_MBPS:
+            return 0
+        if getattr(res, "youtube_ok", False) \
+                and speed >= FLOOR_SPEED_MBPS:
+            return 1
+        if getattr(res, "https_ok", False) \
+                and speed >= PREFERRED_SPEED_MBPS:
+            return 1
+        return 2
+    if getattr(res, "speed_status", "unknown") == "failed":
         return 3
-    if getattr(res, "youtube_ok", False) and speed >= PREFERRED_SPEED_MBPS:
-        return 0
-    if getattr(res, "youtube_ok", False) and speed >= FLOOR_SPEED_MBPS:
-        return 1
-    if deep and speed >= PREFERRED_SPEED_MBPS:
-        return 1
+    if 0 <= speed < FLOOR_SPEED_MBPS:
+        return 3
     return 2
+
+
+def is_proven_weak(res):
+    """Measured weak (<2Mbps, failed download/deep test, or
+    YouTube+HTTPS both dead): filtered from recommended lists
+    whenever a non-weak alternative exists."""
+    return quality_band(res) >= 3
+
+
+def is_proven_strong(res):
+    """Deep-tested YouTube+HTTPS with sustained >=5Mbps."""
+    return bool(is_deep_tested(res)
+                and getattr(res, "youtube_ok", False)
+                and getattr(res, "https_ok", False)
+                and effective_speed(res) >= PREFERRED_SPEED_MBPS)
+
+
+def real_delay_ms(res):
+    """Best real-delay estimate: deep generate_204 time, else
+    download TTFB (SOCKS+TLS+first byte), else geo latency."""
+    for field in ("delay_ms", "ttfb_ms", "latency_ms"):
+        value = getattr(res, field, -1)
+        if value is not None and value >= 0:
+            return float(value)
+    return -1.0
+
+
+def _exit_net24(res):
+    parts = (getattr(res, "exit_ip", "") or "").split(".")
+    return ".".join(parts[:3]) if len(parts) == 4 else ""
+
+
+def annotate_shared_penalty(results):
+    """Penalise overloaded/shared patterns within this pool.
+
+    Free public servers are shared by thousands; when many alive
+    configs share one exit IP, exit /24, server host or ASN, that
+    infrastructure is exactly what collapses under load (and one
+    DPI block kills the whole group). Sets res.shared_penalty
+    (0..~25, subtracted in quality_score) and res.shared_count.
+    Recomputed on whatever pool is being ranked."""
+    results = list(results or [])
+    counts = {"exit": {}, "net24": {}, "host": {}, "asn": {}}
+    for res in results:
+        if getattr(res, "exit_ip", ""):
+            counts["exit"][res.exit_ip] = \
+                counts["exit"].get(res.exit_ip, 0) + 1
+        net = _exit_net24(res)
+        if net:
+            counts["net24"][net] = counts["net24"].get(net, 0) + 1
+        host = core.norm_host(res.config.host)
+        if host:
+            counts["host"][host] = counts["host"].get(host, 0) + 1
+        key = asn_key(res)
+        if key[0] in ("asn", "org"):
+            counts["asn"][key] = counts["asn"].get(key, 0) + 1
+    for res in results:
+        penalty = 0.0
+        shared = 1
+        n = counts["exit"].get(getattr(res, "exit_ip", ""), 0)
+        if n > 1:
+            penalty += min(12.0, 4.0 * math.log2(n))
+            shared = max(shared, n)
+        n = counts["net24"].get(_exit_net24(res), 0)
+        if n > 2:
+            penalty += min(10.0, 2.0 * math.log2(n / 2.0))
+            shared = max(shared, n)
+        n = counts["host"].get(core.norm_host(res.config.host), 0)
+        if n > 1:
+            penalty += min(8.0, 3.0 * math.log2(n))
+            shared = max(shared, n)
+        key = asn_key(res)
+        n = counts["asn"].get(key, 0) if key[0] in ("asn", "org") else 0
+        if n > 8:
+            penalty += min(8.0, 2.0 * math.log2(n / 8.0))
+            shared = max(shared, n)
+        res.shared_penalty = penalty
+        res.shared_count = shared
+    return results
+
+
+def quality_score(res):
+    """Within-tier quality: sustained throughput (log, burst
+    discounted), YouTube/HTTPS, real delay, source/freshness as
+    small tiebreaks only, minus shared/overload and previous-run
+    penalties. Source (e.g. Telegram) must never outweigh a
+    several-x throughput difference, as the old lexicographic
+    TG-before-speed ordering did."""
+    speed = effective_speed(res)
+    score = 0.0
+    if speed >= 0:
+        if is_deep_tested(res):
+            score += 16.0 * math.log2(1.0 + min(speed, 80.0) / 2.0)
+        else:
+            # Burst is a hint, not sustained throughput: discount
+            # and cap it so a 100Mbps burst cannot beat a proven
+            # sustained 20Mbps within the same tier.
+            score += 10.0 * math.log2(1.0 + min(speed, 25.0) / 2.0)
+    else:
+        score -= 8.0  # unmeasured
+    if is_deep_tested(res):
+        if getattr(res, "youtube_ok", False):
+            score += 22.0
+        else:
+            score -= 18.0
+        if getattr(res, "https_ok", False):
+            score += 10.0
+        else:
+            score -= 8.0
+    delay = real_delay_ms(res)
+    if delay >= 0:
+        score -= min(30.0, max(0.0, (delay - 150.0) / 45.0))
+    score += iran_reachability_score(res.config) / 8.0
+    score += min(source_bonus(res.config), 75) / 6.0
+    score += freshness_score(res.config) / 3.0
+    score += float(getattr(res, "source_success_bonus", 0) or 0) / 4.0
+    if getattr(res, "is_previous", False):
+        score -= 10.0
+    score -= float(getattr(res, "shared_penalty", 0) or 0)
+    if is_cloudflare_fronted(res.config):
+        score -= 15.0
+    return score
+
+
+def recommendation_tier(res):
+    """Cross-pattern tier for shown lists (lower = better).
+
+    Plain TCP+TLS with matching domain SNI / bare-IP no-SNI is
+    the only shape proven on میلاد's ISP, so decent plain still
+    beats any non-plain. But proven-weak plain sinks below
+    everything, unmeasured plain sinks below proven-strong
+    non-plain, and proven-strong non-plain (deep YouTube+HTTPS
+    >=5Mbps) rises above tier-2/3/4 fill. Reality/WS/gRPC stay
+    last unless proven strong, per field evidence."""
+    if is_proven_weak(res):
+        return 9.0
+    base = float(pattern_rank(res.config))
+    if base >= 2 and is_proven_strong(res):
+        return 1.75
+    if base < 2 and effective_speed(res) < 0:
+        # Unmeasured plain: still above ordinary non-plain, below
+        # proven-strong non-plain for IP/VMess plain shapes.
+        return base + 1.25
+    if base < 2 and not is_deep_tested(res) \
+            and effective_speed(res) < PREFERRED_SPEED_MBPS:
+        return base + 0.25
+    return base
+
+
+def recommended_key(res):
+    """Sort key for every recommended list (top10/50, alive
+    pool, by-country, catalog alive slice): tier, then quality
+    score, then real delay, then throughput."""
+    delay = real_delay_ms(res)
+    return (recommendation_tier(res), -quality_score(res),
+            delay if delay >= 0 else 1e9,
+            -effective_speed(res), pattern_rank(res.config))
 
 
 def quality_key(res):
@@ -2792,7 +3002,11 @@ def select_strict_top(items, limit=TOP_N):
         # `limit` honest configs beats weak-evidence filler.
         strong = [r for r in qualified
                   if has_top10_evidence(r) and quality_band(r) < 3
-                  and effective_speed(r) >= 0.5]
+                  and effective_speed(r) >= FLOOR_SPEED_MBPS]
+        if not strong:
+            # Weak (<2Mbps) only when there is no alternative at
+            # all; never pad a list that has strong configs.
+            strong = [r for r in qualified if has_top10_evidence(r)]
         # Fresh first; previous-run configs only fill remaining
         # slots (labelled in payload/bot).
         fresh = [r for r in strong if not getattr(r, "is_previous", False)]
@@ -2872,11 +3086,9 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
          if r.config.protocol not in UDP_PROTOCOLS
          and getattr(r, "speed_status", "") == "ok"
          and not has_top10_evidence(r)],
-        key=lambda r: (pattern_rank(r.config), quality_band(r),
-                       country_need(r), -evidence_score(r),
-                       -iran_reachability_score(r.config),
-                       -effective_speed(r), -candidate_score(r),
-                       r.latency_ms if r.latency_ms >= 0 else 1e9))
+        key=lambda r: (recommendation_tier(r), country_need(r),
+                       -evidence_score(r), -quality_score(r),
+                       -candidate_score(r)))
     for res in ordered:
         key = host_port_key(res)
         if key in seen:
@@ -2894,6 +3106,109 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
             seen.add(key)
             candidates.append(res)
     return _round_robin_by_source(candidates, limit)
+
+
+def select_deep_candidates(pool, cap=DEEP_TEST_MAX):
+    """Deep-test pool: who gets YouTube/HTTPS + sustained test.
+
+    Previously: 60 configs, plain-then-Telegram-then-burst-speed,
+    so a slow Telegram plain config took a slot from a fast
+    non-Telegram one and most shown configs were never deep
+    tested at all. Now up to `cap`, ranked by recommendation
+    tier/quality, deduped by server host:port, capped per exit
+    IP / exit /24 / ASN / country so one overloaded shared
+    server cannot eat the pool, with pattern reserves (plain
+    dominates, tier-2 gets a slice, WS/gRPC/Reality a small
+    discovery slice). Speed-failed/unknown plain configs are
+    eligible: the deep test measures sustained speed itself, so
+    a transient burst failure must not exclude a plain config.
+    Proven-weak burst (<1Mbps) non-plain configs are skipped
+    while alternatives exist."""
+    if cap <= 0:
+        return []
+    pool = annotate_shared_penalty(list(pool or []))
+    candidates = [
+        r for r in pool
+        if getattr(r, "tunnel_ok", False)
+        and not is_deep_tested(r)
+        and getattr(r, "usability_status", "unknown") != "failed"]
+    # Skip proven-hopeless burst unless plain (deep may rescue).
+    hopeless = [r for r in candidates
+                if pattern_tier(r.config) >= 2
+                and 0 <= effective_speed(r) < 1.0]
+    if len(candidates) - len(hopeless) >= min(cap, 20):
+        candidates = [r for r in candidates if r not in hopeless]
+    ordered = sorted(candidates, key=lambda r: (
+        recommendation_tier(r), -quality_score(r),
+        -candidate_score(r)))
+    selected, chosen = [], set()
+    counts = {"host_port": {}, "exit": {}, "net24": {},
+              "asn": {}, "country": {}}
+
+    def caps_ok(res, relaxed=False):
+        if host_port_key(res) in counts["host_port"]:
+            return False
+        if relaxed:
+            return True
+        if res.exit_ip and counts["exit"].get(res.exit_ip, 0) >= 2:
+            return False
+        net = _exit_net24(res)
+        if net and counts["net24"].get(net, 0) >= 4:
+            return False
+        key = asn_key(res)
+        if key[0] in ("asn", "org") and counts["asn"].get(
+                key, 0) >= max(4, cap // 10):
+            return False
+        cc = (res.country or "").upper()
+        if cc and counts["country"].get(cc, 0) >= max(8, cap // 4):
+            return False
+        return True
+
+    def take(res, relaxed=False):
+        if len(selected) >= cap or id(res) in chosen:
+            return False
+        if not caps_ok(res, relaxed=relaxed):
+            return False
+        chosen.add(id(res))
+        selected.append(res)
+        counts["host_port"][host_port_key(res)] = 1
+        if res.exit_ip:
+            counts["exit"][res.exit_ip] = \
+                counts["exit"].get(res.exit_ip, 0) + 1
+        net = _exit_net24(res)
+        if net:
+            counts["net24"][net] = counts["net24"].get(net, 0) + 1
+        key = asn_key(res)
+        if key[0] in ("asn", "org"):
+            counts["asn"][key] = counts["asn"].get(key, 0) + 1
+        cc = (res.country or "").upper()
+        if cc:
+            counts["country"][cc] = counts["country"].get(cc, 0) + 1
+        return True
+
+    def take_until(items, limit):
+        for res in items:
+            if len(selected) >= min(cap, limit):
+                break
+            take(res)
+
+    plain_domain = [r for r in ordered
+                    if pattern_tier(r.config) == 0]
+    plain = [r for r in ordered if pattern_tier(r.config) < 2]
+    tier2 = [r for r in ordered if pattern_tier(r.config) == 2]
+    # Reserves: domain plain 45%, all plain 75%, tier-2 90%,
+    # remainder discovery (WS/gRPC/Reality) / backfill.
+    take_until(plain_domain, max(1, int(cap * 0.45 + 0.999)))
+    take_until(plain, max(len(selected), int(cap * 0.75 + 0.999)))
+    take_until(tier2, max(len(selected), int(cap * 0.90 + 0.999)))
+    take_until(ordered, cap)
+    # Relax diversity caps rather than deep-test fewer configs.
+    for res in ordered:
+        if len(selected) >= cap:
+            break
+        take(res, relaxed=True)
+    return selected
+
 
 
 def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
@@ -2939,9 +3254,41 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
             depth += 1
         return out
     _selected_pool = select_finalists(list(usable), cap=pool_cap)
+    # Rank within tier before interleaving: the old interleave
+    # destroyed candidate order, so a weak source's first config
+    # speed-tested before a strong source's second. VMess plain
+    # (pattern_rank .5/1.5) also gets its own bucket below
+    # VLESS/Trojan plain instead of flooding tier 0/1.
+    _selected_pool = annotate_shared_penalty(_selected_pool)
+    _selected_pool.sort(key=lambda r: (
+        pattern_rank(r.config), -candidate_score(r),
+        r.latency_ms if r.latency_ms >= 0 else 1e9))
     pool = []
-    for _tier in range(5):
-        pool += _interleave([r for r in _selected_pool if pattern_tier(r.config) == _tier])
+    for _rank in (0, 0.5, 1, 1.5, 2, 3, 4):
+        pool += _interleave(
+            [r for r in _selected_pool
+             if pattern_rank(r.config) == _rank])
+    # Speed-phase quotas: VMess-plain and WS/gRPC/Reality floods
+    # must not consume the whole speed cap before tier-2/plain
+    # alternatives are measured. Excess moves to the tail (deep
+    # selection still sees the whole pool).
+    _head, _tail, _vmess, _weak_pattern = [], [], 0, 0
+    for _res in pool:
+        if len(_head) >= SPEED_PHASE_MAX:
+            _tail.append(_res)
+        elif pattern_tier(_res.config) < 2 \
+                and _res.config.protocol == "vmess" and _vmess >= 240:
+            _tail.append(_res)
+        elif pattern_tier(_res.config) >= 3 and _weak_pattern >= 60:
+            _tail.append(_res)
+        else:
+            _head.append(_res)
+            if pattern_tier(_res.config) < 2 \
+                    and _res.config.protocol == "vmess":
+                _vmess += 1
+            if pattern_tier(_res.config) >= 3:
+                _weak_pattern += 1
+    pool = _head + _tail
     for res in pool:
         res.iran_ok = getattr(res, "iran_ok", 0) or 0
         res.iran_tested = getattr(res, "iran_tested", 0) or 0
@@ -2996,7 +3343,8 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         "exclusion_reasons": {}, "iran_probed": 0,
         "iran_top100_selected": 0, "iran_top100_tested": 0,
         "iran_passed": 0, "speed_passed": 0,
-        "deep_tested": 0, "deep_youtube_ok": 0,
+        "deep_tested": 0, "deep_youtube_ok": 0, "deep_https_ok": 0,
+        "deep_weak": 0,
         "deep_ge5": 0, "deep_ge2": 0,
     }
     dc_spent = gp_spent = tls_spent = cho_spent = 0
@@ -3095,11 +3443,8 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         ordered = sorted(
             [r for r in pool if r.speed_status == "ok"
              and r.config.protocol not in UDP_PROTOCOLS],
-            key=lambda r: (pattern_rank(r.config), quality_band(r),
-                           0 if source_label(r).startswith("TG:") else 1,
-                           country_need(r), -effective_speed(r),
-                           -candidate_score(r),
-                           r.latency_ms if r.latency_ms >= 0 else 1e9))
+            key=lambda r: (recommendation_tier(r), country_need(r),
+                           -quality_score(r), -candidate_score(r)))
         out, seen = [], set()
         for r in ordered:
             key = host_port_key(r)
@@ -3113,27 +3458,13 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
     deep_done = [False]
 
     def run_deep_phase():
-        """Sustained-speed + YouTube test on the best speed-passed
-        candidates before Iran probing, so probe budget and shown
-        lists go to configs that can actually load video."""
+        """Sustained-speed + YouTube/HTTPS real-delay test on the
+        best candidates before Iran probing, so probe budget and
+        shown lists go to configs that can actually load video."""
         if deep_done[0] or usability_fn is None:
             return
         deep_done[0] = True
-        candidates = sorted(
-            [r for r in pool if r.speed_status == "ok"
-             and getattr(r, "usability_status", "unknown") != "ok"],
-            key=lambda r: (pattern_rank(r.config),
-                           0 if source_label(r).startswith("TG:") else 1,
-                           -effective_speed(r), -candidate_score(r),
-                           r.latency_ms if r.latency_ms >= 0 else 1e9))
-        seen, batch = set(), []
-        for r in candidates:
-            key = host_port_key(r)
-            if key in seen:
-                continue
-            seen.add(key); batch.append(r)
-            if len(batch) >= DEEP_TEST_MAX:
-                break
+        batch = select_deep_candidates(pool, cap=DEEP_TEST_MAX)
         if batch and time_left():
             usability_fn(batch)
         stats["deep_tested"] = sum(
@@ -3141,15 +3472,21 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
             if getattr(r, "usability_status", "unknown") == "ok")
         stats["deep_youtube_ok"] = sum(
             1 for r in pool if getattr(r, "youtube_ok", False))
+        stats["deep_https_ok"] = sum(
+            1 for r in pool if getattr(r, "https_ok", False))
         stats["deep_ge5"] = sum(
             1 for r in pool if effective_speed(r) >= PREFERRED_SPEED_MBPS
             and getattr(r, "usability_status", "unknown") == "ok")
         stats["deep_ge2"] = sum(
             1 for r in pool if effective_speed(r) >= FLOOR_SPEED_MBPS
             and getattr(r, "usability_status", "unknown") == "ok")
-        log_fn("Deep usability: tested=%d youtube_ok=%d ge5=%d ge2=%d"
+        stats["deep_weak"] = sum(
+            1 for r in pool if is_deep_tested(r) and is_proven_weak(r))
+        log_fn("Deep usability: tested=%d youtube_ok=%d https_ok=%d "
+               "ge5=%d ge2=%d weak=%d"
                % (stats["deep_tested"], stats["deep_youtube_ok"],
-                  stats["deep_ge5"], stats["deep_ge2"]))
+                  stats["deep_https_ok"], stats["deep_ge5"],
+                  stats["deep_ge2"], stats["deep_weak"]))
 
     while time_left():
         dc_budget = 0 if stats["iran_rate_limited"] else max(
@@ -3205,10 +3542,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
             if tls_budget:
                 tls_batch = []
                 seen_tls = set()
-                for r in sorted(
-                        iran_top100, key=lambda r: (pattern_rank(r.config),
-                                             -(r.speed_mbps or 0),
-                                             -candidate_score(r))):
+                for r in sorted(iran_top100, key=recommended_key):
                     key = host_port_key(r)
                     # Confirm plain-domain candidates even when TCP
                     # evidence is already strong (handshake is the
@@ -3289,7 +3623,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                     and globalping_status(r) != "fail"]
                 cho_batch.sort(key=lambda r: (
                     0 if (getattr(r, "gp_ok", 0) or 0) >= 2 else 1,
-                    pattern_rank(r.config), -effective_speed(r)))
+                    recommended_key(r)))
                 cho_batch = cho_batch[:cho_budget]
                 if cho_batch:
                     result = cho_fn(cho_batch) or {}
@@ -3329,6 +3663,18 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
 
         if speed_phase_done:
             break
+        # Reserve the deep window: speed batches used to run
+        # until the save reserve, leaving deep nothing.
+        if (usability_fn is not None and deadline is not None
+                and clock() >= deadline - DEEP_RESERVE_SECONDS):
+            speed_phase_done = True
+            run_deep_phase()
+            iran_top100 = select_iran_top100()
+            stats["iran_top100_selected"] = len(iran_top100)
+            log_fn("Speed phase stopped for deep reserve: "
+                   "speed_ok=%d" % sum(
+                       1 for r in pool if r.speed_status == "ok"))
+            continue
         if speed_index >= min(len(pool), SPEED_PHASE_MAX):
             speed_phase_done = True
             run_deep_phase()
@@ -3370,8 +3716,9 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         # rescues transient timeouts without retesting everything.
         failed = sorted(
             [r for r in batch if r.speed_status != "ok"],
-            key=lambda r: (r.latency_ms if r.latency_ms >= 0 else 1e9,
-                           -candidate_score(r)))
+            key=lambda r: (pattern_rank(r.config),
+                           -candidate_score(r),
+                           r.latency_ms if r.latency_ms >= 0 else 1e9))
         retry_batch = failed[:max(0, retry_cap - retries)]
         if retry_batch and time_left():
             retries += len(retry_batch)
@@ -3804,21 +4151,21 @@ def stamp_pool_evidence(results, state, now_ts=None):
                               "iran_tested", "tls_ok", "tls_tested",
                               "cho_ok", "cho_tested"):
                     setattr(res, field, max(0, _safe_int(ev.get(field))))
-                # Only stamp finite, non-negative speeds: a corrupt
-                # "junk"/inf value used to crash here (pre-qualify,
-                # outside any try) or poison ranking with inf.
+                # Previous speed/YouTube are NOT stamped as
+                # current measurements: qualify skipped speed
+                # tests for speed_status=ok, so a config that
+                # collapsed since yesterday kept yesterday's
+                # sustained/YouTube ranking all run. Keep them
+                # only as prev_* hints; this run re-measures.
                 speed = _safe_float(entry.get("speed_mbps"), -1.0)
                 if entry.get("speed_mbps") is not None and speed >= 0:
-                    res.speed_mbps = speed
-                    res.speed_status = "ok"
+                    res.prev_speed_mbps = speed
                 sustained = _safe_float(
                     entry.get("sustained_mbps"), -1.0)
                 if entry.get("sustained_mbps") is not None \
                         and sustained >= 0:
-                    res.sustained_mbps = sustained
-                    res.youtube_ok = bool(entry.get("youtube_ok"))
-                    res.https_ok = bool(entry.get("https_ok"))
-                    res.usability_status = "ok"
+                    res.prev_sustained_mbps = sustained
+                    res.prev_youtube_ok = bool(entry.get("youtube_ok"))
                 stamped += 1
             continue
         cached = cache.get("%s:%d" % (core.norm_host(res.config.host),
@@ -3840,7 +4187,15 @@ def update_pool(state, qualified, now_ts=None):
     by_hash = {config_hash(e["raw"]): e
                for e in prune_pool(state, now_ts)}
     for res in qualified:
-        if not is_strictly_qualified(res):
+        # Iran probing is disabled in the current pipeline, so
+        # requiring strict Iran qualification meant the rolling
+        # pool never refreshed. Keep alive, non-weak, measured
+        # configs (plain first via tier sort below).
+        if not getattr(res, "tunnel_ok", False):
+            continue
+        if not (is_strictly_qualified(res)
+                or (not is_proven_weak(res)
+                    and effective_speed(res) >= FLOOR_SPEED_MBPS)):
             continue
         h = config_hash(res)
         entry = by_hash.get(h) or {"raw": res.config.raw,
@@ -3875,6 +4230,8 @@ def update_pool(state, qualified, now_ts=None):
         by_hash[h] = entry
     pool = sorted(by_hash.values(),
                   key=lambda e: (_safe_int(e.get("tier"), 4),
+                                 -_safe_float(e.get("sustained_mbps")
+                                              or e.get("speed_mbps")),
                                  -_safe_float(e.get("last_qualified"))))
     state["pool"] = pool[:POOL_MAX]
     return state["pool"]
@@ -3907,56 +4264,104 @@ def update_evidence_cache(state, results, now_ts=None):
     return state["evidence_cache"]
 
 
-def select_alive_top(items, limit=TOP_N):
-    """Fastest alive configs, fresh first (no Iran probing).
-
-    Plain TCP/TLS shapes rank ahead of non-plain shapes of any
-    quality band except proven-bad (band 3): they are the only
-    shapes proven on میلاد's ISP, while deep-tested SS otherwise
-    crowds the whole top 10 out on foreign speed alone (2026-12-26
-    scan: 8 SS + 1 VMess + only 1 plain)."""
-    alive = [r for r in items if getattr(r, "tunnel_ok", False)]
-    # Plain tier outranks freshness: a previous-run plain config
-    # still beats a fresh SS/Reality one (plain-first); freshness
-    # only orders configs within the same tier.
-    alive.sort(key=lambda r: (
-        1 if quality_band(r) >= 3 else 0,
-        pattern_rank(r.config),
-        1 if getattr(r, "is_previous", False) else 0,
-        quality_band(r),
-        0 if source_label(r).startswith("TG:") else 1,
-        -effective_speed(r),
-        r.latency_ms if r.latency_ms >= 0 else 1e9))
-    seen, out = set(), []
+def _diverse_take(ordered, limit, max_per_asn=2, max_per_net24=2,
+                  weak_limit=None):
+    """Take up to `limit` in ranked order, deduped by credential,
+    server host:port and exit IP, capped per ASN+country and
+    exit /24. Backfill passes relax caps (never credential
+    dedupe) so diversity does not cost quantity. When
+    `weak_limit` is set, proven-weak configs may only fill
+    beyond that many slots (weak filtered when alternatives
+    exist, still shown when they are all there is)."""
+    out, seen = [], set()
     seen_host_port, seen_exit = set(), set()
-    # First pass: distinct server host:port AND exit IP, so the
-    # top 10 cannot be ten credentials on one server / one exit
-    # (select_top always deduped these; the alive path did not).
-    for r in alive:
-        key = server_credential_hash(r)
-        host_port = host_port_key(r)
-        if key in seen or host_port in seen_host_port:
-            continue
-        if r.exit_ip and r.exit_ip in seen_exit:
-            continue
-        seen.add(key); seen_host_port.add(host_port)
-        if r.exit_ip:
-            seen_exit.add(r.exit_ip)
-        out.append(r)
+    per_asn, per_net = {}, {}
+    hashes = {id(r): server_credential_hash(r) for r in ordered}
+    non_weak_hashes = {hashes[id(r)] for r in ordered
+                       if not is_proven_weak(r)}
+
+    def try_take(res, relaxed):
         if len(out) >= limit:
-            break
-    # Backfill (distinct credential only) so diversity never
-    # costs quantity when fewer than `limit` distinct servers
-    # are alive.
+            return
+        key = hashes[id(res)]
+        if key in seen:
+            return
+        if (weak_limit is not None and is_proven_weak(res)
+                and len(out) < weak_limit
+                and not non_weak_hashes.issubset(seen)):
+            return
+        if not relaxed:
+            if host_port_key(res) in seen_host_port:
+                return
+            if res.exit_ip and res.exit_ip in seen_exit:
+                return
+            asn = asn_key(res)
+            if asn[0] in ("asn", "org") and per_asn.get(
+                    asn, 0) >= max_per_asn:
+                return
+            net = _exit_net24(res)
+            if net and per_net.get(net, 0) >= max_per_net24:
+                return
+        seen.add(key)
+        seen_host_port.add(host_port_key(res))
+        if res.exit_ip:
+            seen_exit.add(res.exit_ip)
+        asn = asn_key(res)
+        per_asn[asn] = per_asn.get(asn, 0) + 1
+        net = _exit_net24(res)
+        if net:
+            per_net[net] = per_net.get(net, 0) + 1
+        out.append(res)
+
+    for res in ordered:
+        try_take(res, relaxed=False)
     if len(out) < limit:
-        for r in alive:
-            key = server_credential_hash(r)
-            if key in seen:
-                continue
-            seen.add(key); out.append(r)
-            if len(out) >= limit:
-                break
+        for res in ordered:
+            try_take(res, relaxed=True)
+    return out
+
+
+def select_alive_top(items, limit=TOP_N):
+    """Best alive configs (no Iran probing): recommendation tier
+    (decent plain TCP+TLS first, proven-weak last), then quality
+    score (sustained throughput, YouTube/HTTPS, real delay;
+    Telegram/freshness only as tiebreaks, shared-server
+    penalty). Deduped by server/exit, capped per ASN and /24,
+    proven-weak (<2Mbps) only fills when alternatives run out."""
+    alive = annotate_shared_penalty(
+        [r for r in items if getattr(r, "tunnel_ok", False)])
+    alive.sort(key=recommended_key)
+    non_weak = sum(1 for r in alive if not is_proven_weak(r))
+    out = _diverse_take(alive, limit,
+                        weak_limit=min(limit, non_weak))
+    # Backfill may have appended a relaxed duplicate-server copy
+    # ahead of a better distinct one in ranked order; restore
+    # ranked order for display.
+    rank = {id(r): i for i, r in enumerate(alive)}
+    out.sort(key=lambda r: rank[id(r)])
     return out, max(0, len(alive) - len(out)), "alive", len(alive)
+
+
+def select_alive_pool(items, limit=200):
+    """Alive pool for the bot/self-test (subs/alive order).
+
+    Same ranking as the top 10, deduped by server/exit with
+    looser ASN//24 caps, proven-weak excluded entirely when at
+    least `limit` non-weak distinct servers exist, else weak
+    configs tail the pool instead of heading it (the old sort
+    put unmeasured/weak plain ahead of proven-strong configs
+    for the full 200)."""
+    alive = annotate_shared_penalty(
+        [r for r in items if getattr(r, "tunnel_ok", False)])
+    alive.sort(key=recommended_key)
+    non_weak = [r for r in alive if not is_proven_weak(r)]
+    pool_items = non_weak if len(non_weak) >= limit else alive
+    out = _diverse_take(pool_items, limit, max_per_asn=10,
+                        max_per_net24=6,
+                        weak_limit=min(limit, len(non_weak)))
+    rank = {id(r): i for i, r in enumerate(alive)}
+    out.sort(key=lambda r: rank[id(r)])
+    return out
 
 
 def select_message_configs(clean, risky=None, use_state=False):
@@ -4093,7 +4498,22 @@ def _payload_items(results, limit=TOP_N):
             "usability_status": getattr(
                 res, "usability_status", "unknown"),
             "quality_band": quality_band(res),
+            "quality_score": round(quality_score(res), 2),
+            "recommendation_tier": recommendation_tier(res),
+            "delay_ms": (round(real_delay_ms(res), 1)
+                         if real_delay_ms(res) >= 0 else None),
+            "youtube_ms": (round(float(res.youtube_ms), 1)
+                           if getattr(res, "youtube_ms", -1) >= 0
+                           else None),
+            "https_ms": (round(float(res.https_ms), 1)
+                         if getattr(res, "https_ms", -1) >= 0
+                         else None),
+            "shared_penalty": round(
+                float(getattr(res, "shared_penalty", 0) or 0), 2),
             "alive": bool(getattr(res, "tunnel_ok", False)),
+            # Worker labels قبلی/تکراری from this; it was never
+            # in the payload, so the label/rank never fired.
+            "is_previous": bool(getattr(res, "is_previous", False)),
             "qualified": bool(getattr(res, "tunnel_ok", False)),
             "iran_qualified": False,
             "fallback": False,
@@ -4105,68 +4525,107 @@ def _payload_items(results, limit=TOP_N):
 
 
 def _speed_pool_rank(res):
-    """Speed-pool order: Iran-qualified first, plain TLS first,
-    Telegram-channel configs next, then foreign speed strongly."""
-    return (0 if is_strictly_qualified(res) else 1,
-            1 if quality_band(res) >= 3 else 0,
-            pattern_rank(res.config),
-            quality_band(res),
-            0 if source_label(res).startswith("TG:") else 1,
-            -effective_speed(res),
-            res.latency_ms if res.latency_ms >= 0 else 1e9,
-            -candidate_score(res))
+    """Speed-pool order: recommendation tier, Iran-qualified
+    within the tier, then quality score (sustained throughput,
+    YouTube/HTTPS, real delay; Telegram only a tiebreak inside
+    quality_score, no longer ahead of a 10x faster config)."""
+    return (recommendation_tier(res),
+            0 if is_strictly_qualified(res) else 1,
+            -quality_score(res),
+            real_delay_ms(res) if real_delay_ms(res) >= 0 else 1e9,
+            -effective_speed(res))
 
 
 def select_speed_pool(results, limit=SPEED_POOL_MAX):
-    """Up to `limit` speed-passed (or Iran-qualified) configs.
+    """Up to `limit` speed-passed (or Iran-qualified) configs;
+    the first 50 are the delivered «۵۰ کانفیگ» list.
 
-    Telegram-channel configs reserve up to 40% of slots when
-    available (میلاد: prioritize channel configs); very slow
-    configs (<MIN_SPEED_MBPS) drop out when enough faster
-    alternatives exist. Deduped by config id / host:port."""
-    candidates = [r for r in results
-                  if getattr(r, "tunnel_ok", False)
-                  and (getattr(r, "speed_status", "") == "ok"
-                       or is_strictly_qualified(r))]
-    fast = [r for r in candidates
-            if effective_speed(r) >= FLOOR_SPEED_MBPS
-            or (is_strictly_qualified(r) and quality_band(r) < 3)]
-    if len(fast) >= min(limit, 50):
-        candidates = fast
+    Proven-weak (<2Mbps / failed deep) configs are excluded
+    when at least `limit` non-weak alternatives exist, and can
+    never enter the first 50 while 50 non-weak exist.
+    Telegram-channel configs reserve up to 40% of slots, but
+    only non-weak ones and only from the ranked head, so the
+    quota cannot pull a 1Mbps channel config past fast plain
+    alternatives. Deduped by server host:port and exit IP;
+    first 50 capped per pattern class and per ASN."""
+    candidates = annotate_shared_penalty(
+        [r for r in results
+         if getattr(r, "tunnel_ok", False)
+         and (getattr(r, "speed_status", "") == "ok"
+              or is_strictly_qualified(r))])
+    non_weak = [r for r in candidates if not is_proven_weak(r)]
+    if len(non_weak) >= limit:
+        candidates = non_weak
     ranked = sorted(candidates, key=_speed_pool_rank)
-    selected, seen = [], set()
+    selected, seen, seen_exit = [], set(), set()
+
     def take(res):
         key = config_id(res.config.raw)
         hp = host_port_key(res)
         if key in seen or hp in seen:
-            return
-        seen.add(key); seen.add(hp); selected.append(res)
+            return False
+        if res.exit_ip and res.exit_ip in seen_exit \
+                and len(selected) < TOP50_N:
+            return False
+        seen.add(key); seen.add(hp)
+        if res.exit_ip:
+            seen_exit.add(res.exit_ip)
+        selected.append(res)
+        return True
+
+    # Telegram reserve: non-weak channel configs from the top
+    # 3x-limit ranked head only, at most 20 of the first 50 so
+    # the quota cannot bypass the pattern/ASN caps below; the
+    # rest of the 40% quota fills after the first 50.
     tg_quota = int(limit * 0.4)
-    for res in ranked:
-        if len(selected) >= tg_quota:
-            break
-        if source_label(res).startswith("TG:"):
-            take(res)
-    # First 50 (the delivered list) must not be one pattern:
-    # cap any single pattern class at 20 of the first 50.
-    pattern_counts = {}
+    first50 = min(limit, TOP50_N)
+
+    def take_tg(quota):
+        for res in ranked[:max(limit * 3, TOP50_N)]:
+            if len(selected) >= quota:
+                break
+            if source_label(res).startswith("TG:") \
+                    and not is_proven_weak(res):
+                take(res)
+
+    take_tg(min(tg_quota, 20, first50))
+    # First 50 (the delivered list) must not be one pattern or
+    # one ASN, and must not contain proven-weak configs while
+    # non-weak alternatives exist.
+    pattern_counts, asn_counts = {}, {}
     for res in list(selected):
         pc = config_pattern_class(res.config)
         pattern_counts[pc] = pattern_counts.get(pc, 0) + 1
+        asn_counts[asn_key(res)] = asn_counts.get(asn_key(res), 0) + 1
     for res in ranked:
-        if len(selected) >= min(limit, TOP50_N):
+        if len(selected) >= first50:
             break
+        if is_proven_weak(res) and len(non_weak) >= first50:
+            continue
         pc = config_pattern_class(res.config)
         if pattern_counts.get(pc, 0) >= 20:
             continue
-        before = len(selected)
-        take(res)
-        if len(selected) > before:
+        asn = asn_key(res)
+        if asn[0] in ("asn", "org") and asn_counts.get(asn, 0) >= 5:
+            continue
+        if take(res):
             pattern_counts[pc] = pattern_counts.get(pc, 0) + 1
+            asn_counts[asn] = asn_counts.get(asn, 0) + 1
+    take_tg(tg_quota)
     for res in ranked:
         if len(selected) >= limit:
             break
         take(res)
+    # Relax exit-IP dedupe only to reach the limit.
+    if len(selected) < limit:
+        for res in ranked:
+            if len(selected) >= limit:
+                break
+            key = config_id(res.config.raw)
+            if key in seen or host_port_key(res) in seen:
+                continue
+            seen.add(key); seen.add(host_port_key(res))
+            selected.append(res)
     return sorted(selected, key=_speed_pool_rank)
 
 
@@ -4215,22 +4674,25 @@ def build_latest_top10_payload(top10, generated_at=None, funnel=None,
 
 
 def select_by_country(items, limit=None):
-    """{code: [all alive results]} by exit-IP country, fresh +
-    fastest first, deduped by server+credential."""
-    alive = [r for r in items if getattr(r, "tunnel_ok", False)]
-    alive.sort(key=lambda r: (
-        pattern_rank(r.config),
-        1 if getattr(r, "is_previous", False) else 0,
-        quality_band(r),
-        -effective_speed(r),
-        r.latency_ms if r.latency_ms >= 0 else 1e9))
-    out, seen = {}, set()
+    """{code: [alive results]} by exit-IP country, ranked by
+    recommendation tier/quality, deduped by server host:port
+    (not only credential: ten credentials on one server used
+    to fill a country's list) and exit IP within the country."""
+    alive = annotate_shared_penalty(
+        [r for r in items if getattr(r, "tunnel_ok", False)])
+    alive.sort(key=recommended_key)
+    out, seen, seen_exit = {}, set(), set()
     for r in alive:
-        key = server_credential_hash(r)
+        key = host_port_key(r)
         if key in seen:
             continue
-        seen.add(key)
         code = _norm_country_code(r.country) or "??"
+        exit_key = (code, r.exit_ip)
+        if r.exit_ip and exit_key in seen_exit:
+            continue
+        seen.add(key)
+        if r.exit_ip:
+            seen_exit.add(exit_key)
         out.setdefault(code, []).append(r)
     if limit:
         out = {k: v[:limit] for k, v in out.items()}
@@ -4553,10 +5015,14 @@ def build_all_catalog_payload(configs, results_by_cfg_id, geo_map,
                               generated_at=None, funnel=None):
     """Compact full catalog grouped by country.
 
-    Per country: links joined by newline (alive-tested first),
+    Per country: links joined by newline (alive-tested first,
+    ranked by recommendation tier/quality within alive),
     flags[i]: '2' tunnel-alive, '1' TCP-alive only, '0' untested/
-    dead; types[i]: index into CATALOG_TYPE_KEYS. Exit country wins
-    for tunnel-tested configs; server geo otherwise.
+    dead; types[i]: index into CATALOG_TYPE_KEYS; qualities[i]:
+    quality_band digit for alive rows, '9' otherwise (embedded
+    slice + subs ordering use it so proven-weak alive configs
+    do not head a country/type sub). Exit country wins for
+    tunnel-tested configs; server geo otherwise.
     """
     if generated_at is None:
         generated_at = datetime.datetime.now(
@@ -4564,6 +5030,9 @@ def build_all_catalog_payload(configs, results_by_cfg_id, geo_map,
     groups = {}
     type_counts = {}
     alive_total = 0
+    annotate_shared_penalty(
+        [r for r in (results_by_cfg_id or {}).values()
+         if r is not None and getattr(r, "tunnel_ok", False)])
     for cfg in configs:
         res = results_by_cfg_id.get(id(cfg))
         alive = bool(res is not None and getattr(res, "tunnel_ok", False))
@@ -4580,39 +5049,44 @@ def build_all_catalog_payload(configs, results_by_cfg_id, geo_map,
         type_key = config_type_key(cfg)
         type_counts[type_key] = type_counts.get(type_key, 0) + 1
         alive_total += 1 if alive else 0
+        # Alive rows rank exactly like the shown lists
+        # (recommendation tier + quality score); TCP/untested
+        # rows keep pattern/source order below them.
+        if alive:
+            sort_key = (0,) + recommended_key(res)
+        elif tcp_ok:
+            sort_key = (1, pattern_rank(cfg),
+                        getattr(cfg, "source_priority", 5), 0, 0, 0)
+        else:
+            sort_key = (2, pattern_rank(cfg),
+                        getattr(cfg, "source_priority", 5), 0, 0, 0)
         groups.setdefault(code, []).append((
-            0 if alive else 1 if tcp_ok else 2,
-            pattern_rank(cfg),
-            # Within alive+plain, fastest first so the embedded
-            # per-country cap keeps the best, not just earliest
-            # source. Untested rows keep source order.
-            quality_band(res) if alive else 0,
-            -effective_speed(res) if alive else 0,
-            getattr(cfg, "source_priority", 5),
-            cfg, flag_digit, type_key, source))
+            sort_key, cfg, flag_digit, type_key, source,
+            str(quality_band(res)) if alive else "9"))
     countries = {}
     for code in sorted(groups, key=lambda c: (-len(groups[c]), c)):
-        rows = sorted(groups[code],
-                      key=lambda r: (r[0], r[1], r[2], r[3], r[4]))
+        rows = sorted(groups[code], key=lambda r: r[0])
         _cc, name_fa, country_flag, _dn = country_display(
             code if code != "??" else "", 1)
-        links, flags, types = [], [], []
-        for rank, (_s, _t, _q, _v, _p, cfg, flag_digit, type_key,
-                   _src) in enumerate(rows, 1):
+        links, flags, types, qualities = [], [], [], []
+        for rank, (_k, cfg, flag_digit, type_key, _src,
+                   quality) in enumerate(rows, 1):
             label = "%s %s %d%s" % (
                 country_flag, name_fa, rank,
                 " ✅" if flag_digit == "2" else "")
             links.append(core.rename_config_link(cfg.raw, label))
             flags.append(flag_digit)
             types.append(str(CATALOG_TYPE_KEYS.index(type_key)))
+            qualities.append(quality)
         countries[code] = {
             "code": code, "name_fa": name_fa, "flag": country_flag,
             "count": len(rows),
-            "alive_count": sum(1 for r in rows if r[6] == "2"),
-            "tcp_count": sum(1 for r in rows if r[6] == "1"),
+            "alive_count": sum(1 for r in rows if r[2] == "2"),
+            "tcp_count": sum(1 for r in rows if r[2] == "1"),
             "links": "\n".join(links),
             "flags": "".join(flags),
             "types": "".join(types),
+            "qualities": "".join(qualities),
         }
     total = sum(c["count"] for c in countries.values())
     return {
@@ -4636,18 +5110,19 @@ def build_all_catalog_payload(configs, results_by_cfg_id, geo_map,
 def format_latest_top10_text(payload):
     lines = [
         "۱۰ کانفیگ برتر — %s" % payload.get("generated_at", ""),
-        "معیار: وصل‌شدن از ایران، بعد سرعت اندازه‌گیری‌شده",
+        "معیار: زنده تست‌شده و ساده‌ها اول؛ پینگ/سرعت دانلود از اسکنره، نه اینترنت تو",
         ("⚠️ هیچ کانفیگ کاملاً تأییدشده‌ای پیدا نشد؛ این‌ها "
          "گزینه‌های جایگزین با وضعیت نامشخص‌اند."
          if payload.get("selection_mode") == "fallback_unknown" else ""),
         "",
     ]
     for item in payload.get("items", []):
-        speed = ("%.2f Mbps" % item["speed_mbps"]
+        speed = ("سرعت دانلود %.2f Mbps" % item["speed_mbps"]
                  if item.get("speed_mbps") is not None
-                 else "سرعت نامشخص")
-        latency = ("%.0fms" % item["latency_ms"]
-                   if item.get("latency_ms") is not None else "?ms")
+                 else "سرعت دانلود نامشخص")
+        latency = ("پینگ اسکنر %.0fms" % item["latency_ms"]
+                   if item.get("latency_ms") is not None
+                   else "پینگ اسکنر نامشخص")
         lines.append("%d. %s — %s — %s — %s" % (
             item["rank"], item["name"], item["iran_status"],
             latency, speed))
@@ -4658,16 +5133,21 @@ def format_latest_top10_text(payload):
 
 
 def select_embedded_indices(links, flags, types, cap=300,
-                            per_type_reserve=30):
+                            per_type_reserve=30, qualities=None):
     """Indices for the embedded per-country slice (cap per country).
 
-    Alive plain first, but every non-plain type present in the
-    country reserves slots: previously 300 alive-plain configs
-    filled the whole slice and the Reality/gRPC country+type
-    subscriptions were empty even though type_counts advertised
-    thousands. Reserve is at most half the slice, shared across
-    the non-plain types present; unused reserve backfills with
-    alive plain, so a plain-only country still embeds `cap`."""
+    Alive non-weak first (catalog order already ranks alive by
+    recommendation tier/quality; `qualities` is the aligned
+    quality_band string), but every non-plain type present in
+    the country reserves slots: previously 300 alive-plain
+    configs filled the whole slice and the Reality/gRPC
+    country+type subscriptions were empty even though
+    type_counts advertised thousands. Proven-weak alive plain
+    no longer fills the slice ahead of strong non-plain or
+    TCP plain alternatives; it backfills only. Reserve is at
+    most half the slice, shared across non-plain types."""
+    qualities = qualities or ""
+
     def flag(i):
         return flags[i] if i < len(flags) else "0"
 
@@ -4677,10 +5157,21 @@ def select_embedded_indices(links, flags, types, cap=300,
     def flag_rank(i):
         return 0 if flag(i) == "2" else 1 if flag(i) == "1" else 2
 
+    def quality(i):
+        if i < len(qualities) and qualities[i].isdigit():
+            return int(qualities[i])
+        return 2 if flag(i) == "2" else 9
+
+    def order_key(i):
+        # Alive non-weak (plain first), alive weak, TCP plain,
+        # TCP other, untested plain, untested other; catalog
+        # order (quality-ranked) inside each group.
+        weak = 1 if (flag(i) == "2" and quality(i) >= 3) else 0
+        return (flag_rank(i) + weak, 0 if typ(i) == "0" else 1, i)
+
     valid = [i for i in range(len(links)) if str(links[i]).strip()]
     if len(valid) <= cap:
-        return sorted(valid, key=lambda i: (
-            flag_rank(i), 0 if typ(i) == "0" else 1, i))
+        return sorted(valid, key=order_key)
     by_type = {}
     for i in valid:
         by_type.setdefault(typ(i), []).append(i)
@@ -4699,22 +5190,18 @@ def select_embedded_indices(links, flags, types, cap=300,
                 seen.add(i)
                 picked.append(i)
 
-    # Alive plain, leaving room for the type reserve.
-    take([i for i in valid if flag(i) == "2" and typ(i) == "0"],
-         cap - reserve)
-    # Best (alive, then TCP, then catalog order) of each
+    # Alive non-weak plain, leaving room for the type reserve.
+    take([i for i in valid if flag(i) == "2" and typ(i) == "0"
+          and quality(i) < 3], cap - reserve)
+    # Best (alive non-weak, then catalog order) of each
     # non-plain type, Reality/gRPC included.
     for t in non_plain:
-        best = sorted(by_type[t], key=lambda i: (flag_rank(i), i))
+        best = sorted(by_type[t], key=order_key)
         already = sum(1 for i in picked if typ(i) == t)
         take(best, min(cap, len(picked) + max(0, per - already)))
-    # Backfill by overall priority: alive plain remainder, alive
-    # others, TCP-only, then untested in catalog order.
-    take(sorted(valid, key=lambda i: (
-        flag_rank(i), 0 if typ(i) == "0" else 1, i)), cap)
-    return sorted(picked, key=lambda i: (
-        flag_rank(i), 0 if typ(i) == "0" else 1, i))
-
+    # Backfill by overall priority.
+    take(sorted(valid, key=order_key), cap)
+    return sorted(picked, key=order_key)
 
 
 # --- GitHub-hosted subscriptions (میلاد test, 2026-12-27) ---
@@ -4876,21 +5363,37 @@ def sanitize_config_for_sub(raw):
     return out
 
 
-def subscription_lines(configs):
-    """Sanitized, deduped, one config per line, unique ASCII names."""
-    seen, lines = set(), []
+def _sub_server_key(sanitized):
+    cfg = core.parse_config(sanitized)
+    if cfg is None:
+        return None
+    return (core.norm_host(cfg.host), cfg.port)
+
+
+def subscription_lines(configs, max_per_server=2):
+    """Sanitized, deduped, one config per line, unique ASCII
+    names, at most `max_per_server` credentials per server
+    host:port (input order is ranked, so the best copies win;
+    ten credentials on one overloaded server help nobody)."""
+    seen, lines, per_server = set(), [], {}
     for raw in configs or []:
         cfg = sanitize_config_for_sub(raw)
         if not cfg or cfg in seen:
             continue
+        if max_per_server:
+            key = _sub_server_key(cfg)
+            if key is not None:
+                if per_server.get(key, 0) >= max_per_server:
+                    continue
+                per_server[key] = per_server.get(key, 0) + 1
         seen.add(cfg)
         lines.append("%s#config-%d" % (cfg, len(lines) + 1))
     return lines
 
 
-def subscription_body(configs):
+def subscription_body(configs, max_per_server=2):
     """Standard base64 sub: one config per line inside, LF endings."""
-    lines = subscription_lines(configs)
+    lines = subscription_lines(configs, max_per_server=max_per_server)
     if not lines:
         return ""
     return base64.b64encode(
@@ -4902,15 +5405,23 @@ def build_github_sub_files(payload):
     embedded catalog slice + alive pool in latest_top10 payload
     (same configs/counts the Worker /sub/* served). Every country,
     type and country+type file is built, empty ones included, so
-    no bot sub link ever 404s."""
+    no bot sub link ever 404s.
+
+    Ordering: every sub is globally ranked (alive non-weak
+    first, plain type first, then catalog quality order), not
+    grouped by largest country as before, so subs/all and
+    subs/type/plain start with the best configs overall and
+    proven-weak alive configs tail their sub."""
     countries = payload.get("countries") or {}
-    rows = []  # (code, type_key, alive, config)
+    rows = []  # (code, type_key, alive, config, quality, order)
+    order = 0
     for code, entry in countries.items():
         if not isinstance(entry, dict):
             continue
         links = str(entry.get("links") or "").split("\n")
         flags = str(entry.get("flags") or "")
         types = str(entry.get("types") or "")
+        qualities = str(entry.get("qualities") or "")
         for i, link in enumerate(links):
             if not link.strip():
                 continue
@@ -4919,12 +5430,34 @@ def build_github_sub_files(payload):
                 type_key = CATALOG_TYPE_KEYS[int(t)]
             except (ValueError, IndexError):
                 type_key = "other"
+            quality = (int(qualities[i])
+                       if i < len(qualities)
+                       and qualities[i].isdigit() else
+                       2 if i < len(flags) and flags[i] == "2" else 9)
             rows.append((code, type_key,
-                         i < len(flags) and flags[i] == "2", link))
+                         i < len(flags) and flags[i] == "2", link,
+                         quality, order,
+                         flags[i] if i < len(flags) else "0"))
+            order += 1
         for item in entry.get("items") or []:
             if isinstance(item, dict) and item.get("config"):
                 rows.append((code, item.get("type") or "other",
-                             bool(item.get("alive")), item["config"]))
+                             bool(item.get("alive")), item["config"],
+                             int(item.get("quality_band", 2))
+                             if item.get("alive") else 9, order,
+                             "2" if item.get("alive")
+                             else "1" if item.get("tcp_only") else "0"))
+                order += 1
+
+    def row_key(r):
+        _code, type_key, alive, _link, quality, idx, flag = r
+        weak = 1 if (alive and quality >= 3) else 0
+        # Tunnel-alive, then TCP-only, then untested/dead.
+        tier = 0 if alive else 1 if flag == "1" else 2
+        return (tier, weak,
+                0 if type_key == "plain" else 1, quality, idx)
+
+    rows.sort(key=row_key)
     alive_configs = [str(i["config"]) for i in
                      payload.get("alive_pool") or []
                      if isinstance(i, dict) and i.get("config")]
@@ -4932,7 +5465,9 @@ def build_github_sub_files(payload):
         alive_configs = [r[3] for r in rows if r[2]]
     files = {
         "subs/all.txt": subscription_body([r[3] for r in rows]),
-        "subs/alive.txt": subscription_body(alive_configs),
+        # Alive sub is a recommended list: one per server.
+        "subs/alive.txt": subscription_body(
+            alive_configs, max_per_server=1),
     }
     codes_by_name = {}
     for code in countries:
@@ -4953,23 +5488,78 @@ def build_github_sub_files(payload):
     # confirmed-working form. Same body, both updated per scan.
     for rel in list(files):
         files[rel[:-4]] = files[rel]
+    # Counts-only index so empty categories / shrink are visible
+    # without decoding every sub (423 of 1070 country-type subs
+    # were empty files at the 2026-12-27 audit; the bot hides
+    # empty sub links, this file is the diagnostic record).
+    def _count(body):
+        return (len(base64.b64decode(body).decode(
+            "utf-8", "replace").splitlines()) if body else 0)
+    counts = {rel: _count(body) for rel, body in files.items()
+              if rel.endswith(".txt")}
+    files["subs/index.json"] = json.dumps({
+        "generated_at": payload.get("generated_at"),
+        "all": counts.get("subs/all.txt", 0),
+        "alive": counts.get("subs/alive.txt", 0),
+        "empty": sorted(rel for rel, n in counts.items() if n == 0),
+        "counts": counts,
+    }, ensure_ascii=False, sort_keys=True) + "\n"
     return files
 
 
-def write_github_sub_files(payload, directory):
+def _sub_file_count(path):
+    try:
+        with open(path, "rb") as fh:
+            body = fh.read().strip()
+        if not body:
+            return 0
+        return len(base64.b64decode(body).decode(
+            "utf-8", "replace").splitlines())
+    except Exception:
+        return 0
+
+
+def write_github_sub_files(payload, directory, allow_shrink=False):
     """Write every GitHub sub file under directory; return counts.
     Stale sub files from a previous catalog are removed so a
-    vanished country/type never keeps serving old configs."""
+    vanished country/type never keeps serving old configs.
+
+    Anti-shrink: the catalog gate compares catalog totals, but
+    subs are built from the embedded slice + alive pool, which
+    can collapse while catalog totals pass. A new all/alive sub
+    far below the one on disk keeps the previous subs (and does
+    not delete stale files) unless allow_shrink (forced run)."""
     files = build_github_sub_files(payload)
+
+    def body_count(rel):
+        body = files.get(rel) or ""
+        return (len(base64.b64decode(body).decode(
+            "utf-8", "replace").splitlines()) if body else 0)
+
+    new_all = body_count("subs/all.txt")
+    new_alive = body_count("subs/alive.txt")
+    old_all = _sub_file_count(os.path.join(directory, "subs/all"))
+    old_alive = _sub_file_count(os.path.join(directory, "subs/alive"))
+    if not allow_shrink and (
+            (old_all >= 100 and new_all < old_all * 0.5)
+            or (old_alive >= 50 and new_alive < old_alive * 0.25)):
+        log("GitHub subs anti-shrink: keeping previous subs "
+            "(all %d->%d, alive %d->%d)"
+            % (old_all, new_all, old_alive, new_alive))
+        return {"_kept_previous": 1, "subs/all": old_all,
+                "subs/alive": old_alive,
+                "subs/all.txt": old_all, "subs/alive.txt": old_alive}
     written = {}
     for rel, body in files.items():
         target = os.path.join(directory, rel)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         tmp = target + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="") as fh:
-            fh.write(body + "\n" if body else "")
+            fh.write(body + "\n" if body and not body.endswith("\n")
+                     else body)
         os.replace(tmp, target)
-        written[rel] = (len(base64.b64decode(body).decode().splitlines())
+        written[rel] = (0 if rel.endswith(".json") else
+                        len(base64.b64decode(body).decode().splitlines())
                         if body else 0)
     subs_dir = os.path.join(directory, "subs")
     for root, _dirs, names in os.walk(subs_dir):
@@ -5017,7 +5607,8 @@ def publish_github_subs(directory=BASE):
 
 def write_latest_top10(top10, paths, generated_at=None, funnel=None,
                        selection_mode=None, qualified_pool=None,
-                       speed_pool_results=None, catalog_payload=None):
+                       speed_pool_results=None, catalog_payload=None,
+                       allow_sub_shrink=False):
     """Write latest_top10.json/.txt to every path in `paths`.
 
     `paths` may contain directories or explicit .json paths. JSON
@@ -5070,8 +5661,9 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
             links.pop()
         flags = str(entry.get("flags") or "")
         types = str(entry.get("types") or "")
+        qualities = str(entry.get("qualities") or "")
         if not any(x.strip() for x in links) and entry.get("items"):
-            links, flags, types = [], "", ""
+            links, flags, types, qualities = [], "", "", ""
             # Fallback payload shape: synthesize links/flags/types
             # from items so embedded subs are not silently empty.
             _type_by_transport = {"ws": "2", "httpupgrade": "2",
@@ -5083,6 +5675,8 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
                     continue
                 links.append(str(_item["config"]))
                 flags += "2" if _item.get("alive") else "0"
+                qualities += (str(int(_item.get("quality_band", 2)))
+                              if _item.get("alive") else "9")
                 if str(_item.get("pattern") or "").startswith("plain_"):
                     types += "0"
                 elif _item.get("security") == "reality":
@@ -5091,7 +5685,8 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
                     types += _type_by_transport.get(
                         _item.get("transport"),
                         _type_by_protocol.get(_item.get("protocol"), "9"))
-        picked = select_embedded_indices(links, flags, types)
+        picked = select_embedded_indices(
+            links, flags, types, qualities=qualities)
         embedded[code] = {
             **{k: entry.get(k) for k in
                ("code", "name_fa", "flag", "count", "alive_count")},
@@ -5100,6 +5695,9 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
                              for i in picked),
             "types": "".join(types[i] if i < len(types) else "9"
                              for i in picked),
+            "qualities": "".join(
+                qualities[i] if i < len(qualities) else "9"
+                for i in picked),
             "embedded_count": len(picked),
         }
     payload["countries"] = embedded
@@ -5144,21 +5742,20 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     # Embedded copy: workflow commit list cannot be updated via
     # GitHub App (no Workflows permission), so speed pool rides
     # inside latest_top10.json which is committed every scan.
-    _qp = [r for r in (qualified_pool or [])
-           if getattr(r, "tunnel_ok", False)]
-    _qp.sort(key=lambda r: (pattern_rank(r.config),
-                            1 if getattr(r, "is_previous", False) else 0,
-                            quality_band(r), -effective_speed(r)))
+    _alive = [r for r in (qualified_pool or [])
+              if getattr(r, "tunnel_ok", False)]
+    _qp = select_alive_pool(_alive, limit=200)
     payload["alive_pool"] = _payload_items(_qp, limit=200)
     payload["qualified_pool"] = payload["alive_pool"]
-    payload["alive_count"] = len(_qp)
-    payload["qualified_count"] = len(_qp)
+    payload["alive_count"] = len(_alive)
+    payload["qualified_count"] = len(_alive)
     payload["speed_pool"] = speed_pool["items"]
     payload["speed_pool_count"] = speed_pool["count"]
     payload["speed_pool_qualified"] = speed_pool["qualified_count"]
     json_text = json.dumps(payload, ensure_ascii=False, indent=2) + chr(10)
     speed_pool_text = json.dumps(
         speed_pool, ensure_ascii=False, indent=2) + chr(10)
+    directories = []
     for path in paths:
         if path.endswith(".json"):
             json_path = path
@@ -5168,6 +5765,29 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
             txt_path = os.path.join(path, LATEST_TOP10_TXT)
         directory = os.path.dirname(os.path.abspath(json_path))
         os.makedirs(directory, exist_ok=True)
+        directories.append((json_path, txt_path, directory))
+    # Subs first, result recorded in the payload: a failed or
+    # anti-shrink-kept sub write was previously swallowed
+    # (`except: pass`), leaving stale subs with no trace.
+    subs_info = {}
+    for _json_path, _txt_path, directory in directories:
+        try:
+            written = write_github_sub_files(
+                payload, directory, allow_shrink=allow_sub_shrink)
+            subs_info = {
+                "all": written.get("subs/all.txt", 0),
+                "alive": written.get("subs/alive.txt", 0),
+                "kept_previous": bool(written.get("_kept_previous")),
+                "empty_categories": sum(
+                    1 for rel, n in written.items()
+                    if rel.endswith(".txt") and n == 0),
+            }
+        except Exception as exc:
+            log("GitHub subs write failed (%s)" % type(exc).__name__)
+            subs_info = {"error": type(exc).__name__}
+    payload["subs"] = subs_info
+    json_text = json.dumps(payload, ensure_ascii=False, indent=2) + chr(10)
+    for json_path, txt_path, directory in directories:
         by_country_path = os.path.join(
             directory, LATEST_BY_COUNTRY_JSON)
         speed_pool_path = os.path.join(
@@ -5185,10 +5805,6 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
             with open(tmp, "w", encoding="utf-8", newline="") as fh:
                 fh.write(text)
             os.replace(tmp, target)
-        try:
-            write_github_sub_files(payload, directory)
-        except Exception:
-            pass
     return payload
 
 
@@ -5578,7 +6194,8 @@ def main(argv=None):
     # full catalog (exit country overrides for tunnel-tested alive).
     # Geo is catalog-only; cap it at +180s (fetch 90 + geo 90)
     # so a slow RIR/DNS stage cannot eat the TCP/tunnel windows
-    # (TCP ends +300, tunnel +540, hard deadline +660).
+    # (TCP ends +300, tunnel +480, speed to +540, deep to
+    # +615, save reserve to hard deadline +660).
     geo_map = classify_config_countries(
         configs, state=state, deadline=started + 180)
     funnel["geo_known"] = sum(1 for v in geo_map.values() if v)
@@ -5660,7 +6277,10 @@ def main(argv=None):
     # server over a Reality/WS copy sharing the exit IP.
     working.sort(key=lambda r: (pattern_rank(r.config),
                                 -candidate_score(r)))
-    deduped = core.dedup_by_exit_ip(working, prefer_first=True)
+    # Keep one backup credential per exit for speed/deep;
+    # shown lists dedupe to one server/exit themselves.
+    deduped = core.dedup_by_exit_ip(
+        working, prefer_first=True, max_per_exit=2)
     funnel["deduped"] = len(deduped)
     log("Stage 1: %d working, %d unique exit IPs"
         % (len(working), len(deduped)))
@@ -5685,13 +6305,12 @@ def main(argv=None):
     iran_nodes = None
 
     def speed_batch(batch, retry=False):
-        # Keep the save reserve AND leave room for the deep
-        # phase: with the tunnel stage ending at +540s, speed
-        # batches capped at 40s+25s retry could consume the
-        # whole +540..+600 window and deep-test nothing.
+        # Keep the save reserve AND the deep reserve: speed
+        # batches must end by deadline-45-75 so the deep phase
+        # (200 configs, 40 workers) gets its full window.
         batch_deadline = min(
-            deadline - IRAN_RESERVE_SECONDS,
-            time.time() + (15 if retry else 30))
+            deadline - IRAN_RESERVE_SECONDS - DEEP_RESERVE_SECONDS,
+            time.time() + (12 if retry else 25))
         if batch_deadline <= time.time():
             # Never tested is not "failed": marking it failed
             # penalised untested plain configs in ranking/stats.
@@ -5717,11 +6336,17 @@ def main(argv=None):
         remaining = deadline - time.time()
         if remaining <= IRAN_RESERVE_SECONDS + 5:
             return
+        # 200 configs / 40 workers = 5 waves; each wave is
+        # probes (<=2x6s worst) + 8s sustained window, typically
+        # far less. Cap at the deep reserve + save boundary.
         batch_deadline = min(
-            deadline - IRAN_RESERVE_SECONDS, time.time() + 45)
+            deadline - IRAN_RESERVE_SECONDS,
+            time.time() + DEEP_RESERVE_SECONDS + 15)
         parallel(batch,
                  lambda r: speed_tester.measure_usability(
-                     r, max_bytes=DEEP_TEST_BYTES, timeout=10),
+                     r, max_bytes=DEEP_TEST_BYTES,
+                     timeout=DEEP_TIMEOUT_SECONDS,
+                     probe_timeout=DEEP_PROBE_TIMEOUT_SECONDS),
                  DEEP_WORKERS, batch_deadline)
 
     def iran_batch(batch):
@@ -5789,7 +6414,8 @@ def main(argv=None):
         # Speed/deep-test only for ranking info.
         finalists, qualification = qualify_candidates(
             usable, speed_batch, iran_batch, globalping_batch,
-            tls_fn=tls_batch, cho_fn=cho_batch, deadline=deadline,
+            tls_fn=tls_batch, cho_fn=cho_batch,
+            deadline=deadline - IRAN_RESERVE_SECONDS,
             usability_fn=usability_batch,
             globalping_max=0, iran_max=0, tls_max=0, cho_max=0)
     finally:
@@ -5811,7 +6437,8 @@ def main(argv=None):
     funnel["iran_top100_tested"] = qualification.get("iran_top100_tested", 0)
     funnel["iran_passed"] = qualification.get("iran_passed", 0)
     funnel["speed_passed"] = qualification.get("speed_passed", qualification["speed_ok"])
-    for _k in ("deep_tested", "deep_youtube_ok", "deep_ge5", "deep_ge2"):
+    for _k in ("deep_tested", "deep_youtube_ok", "deep_https_ok",
+               "deep_ge5", "deep_ge2", "deep_weak"):
         funnel[_k] = qualification.get(_k, 0)
     funnel["speed_tested"] = qualification["speed_tested"]
     funnel["speed_ok"] = qualification["speed_ok"]
@@ -5918,8 +6545,13 @@ def main(argv=None):
         selection_mode=selection_mode,
         qualified_pool=usable,
         speed_pool_results=usable,
-        catalog_payload=catalog)
-    publish_github_subs(BASE)
+        catalog_payload=catalog,
+        allow_sub_shrink=forced)
+    funnel["subs"] = latest_payload.get("subs") or {}
+    funnel["subs_published"] = publish_github_subs(BASE)
+    if (os.environ.get("GITHUB_ACTIONS") == "true"
+            and not funnel["subs_published"]):
+        log("GitHub subs publish FAILED; previous subs remain live")
     funnel["country_counts"] = latest_payload.get("country_counts", {})
     log("Country counts: %s" % (funnel["country_counts"],))
 
@@ -5952,8 +6584,7 @@ def main(argv=None):
 
     state_saved = False
     try:
-        qualified_pool = [r for r in usable
-                          if getattr(r, "tunnel_ok", False)][:200]
+        qualified_pool = select_alive_pool(usable, limit=200)
         update_pool(state, qualified_pool)
         update_evidence_cache(state, finalists)
         funnel["pool_size"] = len(state.get("pool") or [])

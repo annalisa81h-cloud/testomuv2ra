@@ -369,6 +369,14 @@ class Result:
     youtube_status: int = 0
     https_ok: bool = False  # general HTTPS (google generate_204)
     usability_status: str = "unknown"  # ok / failed / unknown
+    # Real delay through the tunnel (ms): generate_204 request time
+    # in the deep test, else download TTFB incl. SOCKS+TLS setup.
+    # latency_ms alone is a plain-HTTP geo lookup and proved a poor
+    # proxy for how a config feels in v2rayNG ("real delay").
+    delay_ms: float = -1
+    youtube_ms: float = -1
+    https_ms: float = -1
+    ttfb_ms: float = -1
     reason: str = ""
     stage: int = 0  # furthest funnel stage reached / rejected at (1-3)
 
@@ -1689,6 +1697,9 @@ def http_get_via_socks_full(socks_port, host, path="/", use_tls=False,
                             timeout=12):
     """HTTP GET through the tunnel, no redirect following, no credentials.
     Returns (status, headers_dict_lowercased, body_bytes)."""
+    # Total deadline, not per-recv: a slow-drip response must
+    # not hold a deep-test worker past its probe budget.
+    deadline = time.monotonic() + max(0.1, float(timeout))
     raw = socks5_connect("127.0.0.1", socks_port, host,
                          443 if use_tls else 80, timeout=timeout)
     try:
@@ -1702,6 +1713,10 @@ def http_get_via_socks_full(socks_port, host, path="/", use_tls=False,
         sock.sendall(request.encode())
         chunks = []
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("HTTP GET deadline exceeded")
+            sock.settimeout(remaining)
             data = sock.recv(65536)
             if not data:
                 break
@@ -1718,20 +1733,33 @@ def http_get_via_socks_full(socks_port, host, path="/", use_tls=False,
 
 def http_download_via_socks(socks_port, host, path="/", use_tls=True,
                             timeout=12, max_bytes=1024 * 1024,
-                            _connect=None, _ssl_context=None, _clock=None):
+                            _connect=None, _ssl_context=None, _clock=None,
+                            partial_on_timeout=False):
     """Download a bounded payload through SOCKS and measure throughput.
 
-    Returns dict(status, bytes, seconds, mbps). The timer starts just
-    before sending the HTTP request (after SOCKS/TLS setup) and stops
-    when the bounded body is received or the connection closes. This
-    is a real measured download from the machine running the scan,
-    through the tunnel; it is not the end user's ISP speed.
+    Returns dict(status, bytes, seconds, mbps, ttfb_ms, timed_out).
+    The timer starts before the SOCKS connect, so `seconds`/`mbps`
+    include tunnel setup + TLS + TTFB (the delay a user feels), and
+    `ttfb_ms` isolates that setup+first-byte delay. With
+    partial_on_timeout, a download that stalls past `timeout`
+    returns the bytes received so far instead of raising: a config
+    delivering 1MB in 8s is a measured ~1Mbps, not "unknown" that
+    ranking then treats as unproven-but-maybe-fast. This is a real
+    measured download from the machine running the scan, through
+    the tunnel; it is not the end user's ISP speed.
     """
     clock = _clock or time.time
     connect = _connect or socks5_connect
-    raw = connect("127.0.0.1", socks_port, host,
-                  443 if use_tls else 80, timeout=timeout)
+    started = clock()
+    mono_started = time.monotonic()
+    raw = None
+    status = 0
+    received = 0
+    ttfb_ms = -1.0
+    timed_out = False
     try:
+        raw = connect("127.0.0.1", socks_port, host,
+                      443 if use_tls else 80, timeout=timeout)
         sock = raw
         if use_tls:
             ctx = _ssl_context or ssl.create_default_context()
@@ -1741,11 +1769,10 @@ def http_download_via_socks(socks_port, host, path="/", use_tls=True,
                    "Accept: */*\r\nAccept-Encoding: identity\r\n"
                    "Connection: close\r\n\r\n"
                    % (path, host, "IranConfigScanner/1.0"))
-        started = clock()
         # Total download deadline, not a per-recv timeout: a
         # slow-drip server otherwise holds a speed worker (and
         # process exit) far past the scan deadline.
-        _deadline = time.monotonic() + max(0.1, float(timeout))
+        _deadline = mono_started + max(0.1, float(timeout))
         def _recv(size):
             remaining = _deadline - time.monotonic()
             if remaining <= 0:
@@ -1762,6 +1789,7 @@ def http_download_via_socks(socks_port, host, path="/", use_tls=True,
             if len(buffer) > 262144:
                 raise ConnectionError("HTTP headers too large")
         head, body = buffer.split(b"\r\n\r\n", 1)
+        ttfb_ms = max(0.0, (clock() - started) * 1000.0)
         status_line = head.split(b"\r\n", 1)[0].decode("latin1", "replace")
         match = re.match(r"HTTP/\d\.\d\s+(\d+)", status_line)
         status = int(match.group(1)) if match else 0
@@ -1777,7 +1805,6 @@ def http_download_via_socks(socks_port, host, path="/", use_tls=True,
         except ValueError:
             content_length = 0
         target = min(max_bytes, content_length) if content_length else max_bytes
-        received = 0
         pending = body
         if chunked:
             # Decode chunk framing incrementally. Stop as soon as the
@@ -1819,12 +1846,23 @@ def http_download_via_socks(socks_port, host, path="/", use_tls=True,
         seconds = max(clock() - started, 0.001)
         mbps = (received * 8.0 / seconds / 1_000_000.0) if received else 0.0
         return {"status": status, "bytes": received,
-                "seconds": seconds, "mbps": mbps}
+                "seconds": seconds, "mbps": mbps,
+                "ttfb_ms": ttfb_ms, "timed_out": False}
+    except (TimeoutError, socket.timeout):
+        if not partial_on_timeout:
+            raise
+        timed_out = True
+        seconds = max(clock() - started, 0.001)
+        mbps = (received * 8.0 / seconds / 1_000_000.0) if received else 0.0
+        return {"status": status, "bytes": received,
+                "seconds": seconds, "mbps": mbps,
+                "ttfb_ms": ttfb_ms, "timed_out": timed_out}
     finally:
-        try:
-            raw.close()
-        except Exception:
-            pass
+        if raw is not None:
+            try:
+                raw.close()
+            except Exception:
+                pass
 
 
 def _dechunk(body):
@@ -2128,28 +2166,41 @@ class TunnelTester:
             self._stop_core(proc, tmp_path)
 
     def measure_speed(self, result, host="speed.cloudflare.com",
-                      path="/__down?bytes=1048576",
+                      path=None,
                       max_bytes=1024 * 1024, timeout=12):
         """Measure bounded download throughput through this tunnel.
 
-        Mutates result.speed_* and returns result. Failure is recorded
-        as speed_status='failed' with speed_mbps=-1; it never invents
-        a number and does not erase the earlier tunnel/Iran evidence.
+        Mutates result.speed_* and returns result. A stall past
+        `timeout` still yields a measured partial rate (bytes over
+        the full window), so slow configs are proven slow instead
+        of "failed/unknown". A response that closes after a tiny
+        body is NOT a speed: at least 128KB (or the whole target
+        when smaller) must arrive, else a 10KB burst in 10ms would
+        rank as fast. Failure never invents a number and does not
+        erase the earlier tunnel evidence.
         """
         proc = tmp_path = None
         result.speed_mbps = -1
         result.speed_bytes = 0
         result.speed_seconds = 0
         result.speed_status = "failed"
+        if path is None:
+            path = "/__down?bytes=%d" % int(max_bytes)
         try:
             proc, port, tmp_path = self._start_core(result.config)
             measured = http_download_via_socks(
                 port, host, path, use_tls=True, timeout=timeout,
-                max_bytes=max_bytes)
-            if measured["status"] != 200 or measured["bytes"] <= 0:
-                return result
+                max_bytes=max_bytes, partial_on_timeout=True)
             result.speed_bytes = int(measured["bytes"])
             result.speed_seconds = float(measured["seconds"])
+            if measured.get("ttfb_ms", -1) >= 0:
+                result.ttfb_ms = float(measured["ttfb_ms"])
+                if getattr(result, "delay_ms", -1) < 0:
+                    result.delay_ms = result.ttfb_ms
+            min_bytes = min(int(max_bytes), 128 * 1024)
+            if (measured["status"] != 200
+                    or measured["bytes"] < min_bytes):
+                return result
             result.speed_mbps = float(measured["mbps"])
             result.speed_status = "ok"
             return result
@@ -2158,11 +2209,19 @@ class TunnelTester:
         finally:
             self._stop_core(proc, tmp_path)
 
-    def measure_usability(self, result, max_bytes=3 * 1024 * 1024,
-                          timeout=15):
-        """Real-usability test in ONE core session: sustained 3MB
-        download + YouTube + general HTTPS reachability through the
-        tunnel. 256KB bursts proved meaningless (configs pinged but
+    def measure_usability(self, result, max_bytes=10 * 1024 * 1024,
+                          timeout=8, probe_timeout=6):
+        """Real-usability test in ONE core session.
+
+        Order matters: YouTube + general-HTTPS generate_204 first
+        (their full request time is the "real delay" a user sees,
+        cold tunnel included), then a sustained download of up to
+        `max_bytes` in a `timeout`-second window. Fast configs
+        finish the whole payload; slow ones return a partial rate
+        over the full window instead of timing out into "unknown"
+        (the old 3MB/10s test did exactly that below ~2.4Mbps, so
+        proven-slow configs kept their inflated burst speed).
+        256KB bursts proved meaningless (configs pinged but
         YouTube never loaded, speeds collapsed)."""
         proc = tmp_path = None
         result.sustained_mbps = -1
@@ -2171,33 +2230,64 @@ class TunnelTester:
         result.youtube_ok = False
         result.youtube_status = 0
         result.https_ok = False
+        result.youtube_ms = -1
+        result.https_ms = -1
         result.usability_status = "failed"
         try:
             proc, port, tmp_path = self._start_core(result.config)
+            delays = []
+            for host, path, attr in (
+                    ("www.youtube.com", "/generate_204", "youtube"),
+                    ("www.google.com", "/generate_204", "https")):
+                started = time.time()
+                try:
+                    status, _h, _b = http_get_via_socks_full(
+                        port, host, path, use_tls=True,
+                        timeout=probe_timeout)
+                except Exception:
+                    status = 0
+                elapsed_ms = (time.time() - started) * 1000.0
+                ok = status in (200, 204, 301, 302)
+                if attr == "youtube":
+                    result.youtube_status = int(status or 0)
+                    result.youtube_ok = ok
+                    if ok:
+                        result.youtube_ms = elapsed_ms
+                else:
+                    result.https_ok = ok
+                    if ok:
+                        result.https_ms = elapsed_ms
+                if ok:
+                    delays.append(elapsed_ms)
+            if delays:
+                # Median of the successful probes (mean of two):
+                # one lucky 204 must not hide a slow tunnel.
+                delays.sort()
+                mid = len(delays) // 2
+                result.delay_ms = (delays[mid] if len(delays) % 2
+                                   else (delays[mid - 1]
+                                         + delays[mid]) / 2.0)
             try:
                 measured = http_download_via_socks(
                     port, "speed.cloudflare.com",
                     "/__down?bytes=%d" % max_bytes, use_tls=True,
-                    timeout=timeout, max_bytes=max_bytes)
-                if measured["status"] == 200 and measured["bytes"] > 0:
+                    timeout=timeout, max_bytes=max_bytes,
+                    partial_on_timeout=True)
+                if measured.get("ttfb_ms", -1) >= 0:
+                    result.ttfb_ms = float(measured["ttfb_ms"])
+                    if not delays:
+                        result.delay_ms = result.ttfb_ms
+                # At least 256KB must arrive for a sustained rate;
+                # less is a broken/stalling tunnel, not a speed.
+                if (measured["status"] == 200
+                        and measured["bytes"] >= min(
+                            int(max_bytes), 256 * 1024)):
                     result.sustained_bytes = int(measured["bytes"])
-                    result.sustained_seconds = float(measured["seconds"])
+                    result.sustained_seconds = float(
+                        measured["seconds"])
                     result.sustained_mbps = float(measured["mbps"])
             except Exception:
                 pass
-            for host, path, attr in (
-                    ("www.youtube.com", "/generate_204", "youtube"),
-                    ("www.google.com", "/generate_204", "https")):
-                try:
-                    status, _h, _b = http_get_via_socks_full(
-                        port, host, path, use_tls=True, timeout=8)
-                except Exception:
-                    status = 0
-                if attr == "youtube":
-                    result.youtube_status = int(status or 0)
-                    result.youtube_ok = status in (200, 204, 301, 302)
-                else:
-                    result.https_ok = status in (200, 204, 301, 302)
             if result.sustained_mbps >= 0:
                 result.usability_status = "ok"
                 # Sustained figure replaces the burst figure as the
@@ -2205,6 +2295,14 @@ class TunnelTester:
                 result.speed_mbps = result.sustained_mbps
                 result.speed_bytes = result.sustained_bytes
                 result.speed_seconds = result.sustained_seconds
+                result.speed_status = "ok"
+            elif delays:
+                # Probes answered but the sustained download did
+                # not deliver: that IS a usability result (weak),
+                # not unknown. Ranking sinks it via band/score.
+                result.usability_status = "ok"
+                result.sustained_mbps = 0.0
+                result.speed_mbps = 0.0
                 result.speed_status = "ok"
             return result
         except Exception:
@@ -3259,14 +3357,34 @@ def _atomic_write(path, text):
     os.replace(tmp, path)
 
 
-def dedup_by_exit_ip(results, prefer_first=False):
-    """One result per exit IP (tunnel-verified only).
+def dedup_by_exit_ip(results, prefer_first=False, max_per_exit=1):
+    """At most `max_per_exit` results per exit IP (tunnel-verified
+    only). Results without an exit IP are dropped, as before.
 
     Default keeps the lowest-latency copy. With prefer_first the
-    first copy in input order wins, for callers that already
+    first copies in input order win, for callers that already
     sorted plain-first: lowest-latency alone silently replaced a
     plain config with a faster Reality/WS copy on the same exit.
+    max_per_exit=2 keeps one backup credential per exit for the
+    speed/deep pool (the shown lists still dedupe to one server);
+    collapsing every shared exit to a single credential meant one
+    overloaded/dead-in-Iran copy hid working alternatives.
     """
+    cap = max(1, int(max_per_exit or 1))
+    if prefer_first or cap > 1:
+        kept, counts = [], {}
+        ordered = list(results)
+        if not prefer_first:
+            ordered.sort(key=lambda r: (
+                r.latency_ms if r.latency_ms >= 0 else float("inf")))
+        for res in ordered:
+            if not res.tunnel_ok or not res.exit_ip:
+                continue
+            if counts.get(res.exit_ip, 0) >= cap:
+                continue
+            counts[res.exit_ip] = counts.get(res.exit_ip, 0) + 1
+            kept.append(res)
+        return kept
     best = {}
     for res in results:
         if not res.tunnel_ok or not res.exit_ip:
@@ -3274,7 +3392,7 @@ def dedup_by_exit_ip(results, prefer_first=False):
         current = best.get(res.exit_ip)
         if current is None:
             best[res.exit_ip] = res
-        elif not prefer_first:
+        else:
             lat = res.latency_ms if res.latency_ms >= 0 else float("inf")
             cur = current.latency_ms if current.latency_ms >= 0 \
                 else float("inf")

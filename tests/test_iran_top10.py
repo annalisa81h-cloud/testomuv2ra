@@ -1059,6 +1059,26 @@ class QuantityFixTests(unittest.TestCase):
         r.config.protocol = "vmess"
         self.assertTrue(run_scan.is_plain_tcp_tls(r.config))
 
+    def test_vmess_plain_ranks_below_vless_trojan_plain(self):
+        # 2026-12-27: VMess flooded the alive plain pool (461/480)
+        # while only plain VLESS/Trojan are proven on the user's
+        # ISP, so VMess plain orders half a tier below them but
+        # stays plain (tier < 2) and above tier-2 lookalikes.
+        vless = make_plain("vless-plain", iran="home", speed=50)
+        trojan = make_plain("trojan-plain", iran="home", speed=50)
+        trojan.config.protocol = "trojan"
+        vmess = make_plain("vmess-plain", iran="home", speed=50)
+        vmess.config.protocol = "vmess"
+        for r in (vless, trojan, vmess):
+            self.assertEqual(run_scan.pattern_tier(r.config), 0)
+        self.assertEqual(run_scan.pattern_rank(vless.config), 0)
+        self.assertEqual(run_scan.pattern_rank(trojan.config), 0)
+        self.assertEqual(run_scan.pattern_rank(vmess.config), 0.5)
+        self.assertLess(run_scan.iran_reachability_score(vmess.config),
+                        run_scan.iran_reachability_score(vless.config))
+        ordered = run_scan.order_finalists([vmess, trojan, vless])
+        self.assertEqual(ordered[-1].config.protocol, "vmess")
+
     def test_probe_batch_no_empty_loop(self):
         # Weak GP evidence (1/3) may be corroborated by check-host;
         # the no-progress guard stops empty-batch spinning.

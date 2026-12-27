@@ -2989,7 +2989,7 @@ export function extractTestTargets(payload, limit = 500) {
     if (seen.has(id) || seen.has(hp)) continue;
     seen.add(id); seen.add(hp);
     targets.push({ id, host, port,
-      pattern: FEEDBACK_PATTERNS.has(item.pattern) ? item.pattern : "unknown",
+      pattern: configPattern(item),
       name: String(item.display_name || item.name || "کانفیگ").slice(0, 40),
       country: String(item.country_code || item.country || "").slice(0, 8),
       type: String(item.type || item.pattern || "").slice(0, 24),
@@ -3006,6 +3006,123 @@ const TYPE_RANK = { plain: 0, trojan: 1, vmess: 2, ws: 3, grpc: 4,
 // fallback catalog and the real catalog shared both values, so
 // refs then resolved against the wrong catalog.
 const testTargetsCache = new WeakMap();
+
+// Mirror of run_scan.config_pattern_class: coarse protocol/
+// transport class from the config link itself. Catalog items carry
+// only a type digit, and the old type->pattern guess mapped every
+// trojan/vmess/hysteria2 target to "unknown" (browser aggregates
+// were unknown n=200) and every plain target to plain_domain_sni
+// even for bare-IP/no-SNI. Never returns host/credentials.
+export function configPattern(item) {
+  if (item?.pattern && item.pattern !== "unknown"
+      && FEEDBACK_PATTERNS.has(item.pattern)) {
+    return item.pattern;
+  }
+  const raw = String(item?.config || "");
+  const proto = (raw.split("://", 1)[0] || "").toLowerCase();
+  let params = {};
+  let host = String(item?.host || "");
+  try {
+    if (proto === "vmess") {
+      const payload = raw.slice(8).split("#")[0];
+      const json = JSON.parse(atob(payload.replace(/-/g, "+")
+        .replace(/_/g, "/")
+        .padEnd(Math.ceil(payload.length / 4) * 4, "=")));
+      params = Object.fromEntries(Object.entries(json)
+        .map(([k, v]) => [k.toLowerCase(), String(v ?? "")]));
+      host = host || String(json.add || "");
+    } else {
+      const u = new URL(raw);
+      host = host || decodeURIComponent(u.hostname || "");
+      for (const [k, v] of u.searchParams) {
+        if (!(k.toLowerCase() in params)) params[k.toLowerCase()] = v;
+      }
+    }
+  } catch { return "unknown"; }
+  const param = (...keys) => {
+    for (const k of keys) {
+      const v = String(params[k] ?? "").trim();
+      if (v) return v;
+    }
+    return "";
+  };
+  const domainOf = (value) => {
+    let v = String(value || "").trim().toLowerCase()
+      .split("://").pop().split("/")[0].split("@").pop()
+      .replace(/^\[|\]$/g, "");
+    if ((v.match(/:/g) || []).length === 1) {
+      v = v.slice(0, v.lastIndexOf(":"));
+    }
+    return v.replace(/\.$/, "");
+  };
+  const isIp = (v) => /^\d{1,3}(\.\d{1,3}){3}$/.test(v) || v.includes(":");
+  let transport;
+  if (proto === "vmess") {
+    transport = param("net", "network").toLowerCase();
+    if (!transport) {
+      const header = param("type").toLowerCase();
+      transport = ["none", "http"].includes(header) ? "tcp" : header;
+    }
+  } else {
+    transport = param("type", "network", "net").toLowerCase();
+  }
+  transport = { websocket: "ws", splithttp: "xhttp",
+    "http-upgrade": "httpupgrade", raw: "tcp" }[transport]
+    || transport || "tcp";
+  if (transport === "tcp") {
+    let header = param("headertype").toLowerCase();
+    if (proto === "vmess") header = header || param("type").toLowerCase();
+    if (header === "http") transport = "http";
+  }
+  let security = param("security", "tls").toLowerCase();
+  if (["1", "true", "yes"].includes(security)) security = "tls";
+  if (["0", "false", "no", "none"].includes(security)) security = "";
+  let sni = param("sni");
+  if (!sni && proto === "trojan") sni = param("peer");
+  if (!sni && proto === "vmess") sni = param("host");
+  const hostDomain = domainOf(host);
+  const sniDomain = domainOf(sni);
+  const plainSecurityOk = proto === "trojan"
+    ? ["", "tls"].includes(security)
+    : ["vless", "vmess"].includes(proto) && security === "tls";
+  const sniMatchesHost = Boolean(hostDomain && sniDomain
+    && !isIp(hostDomain) && !isIp(sniDomain)
+    && (sniDomain === hostDomain
+      || sniDomain.endsWith("." + hostDomain)
+      || hostDomain.endsWith("." + sniDomain)));
+  if (plainSecurityOk && transport === "tcp" && sniMatchesHost) {
+    return "plain_domain_sni";
+  }
+  if (plainSecurityOk && transport === "tcp" && isIp(hostDomain)
+      && !sniDomain) {
+    return "plain_ip_no_sni";
+  }
+  if (security === "reality") {
+    return transport === "tcp" ? "reality_tcp" : "reality_other";
+  }
+  if (["ws", "httpupgrade", "xhttp", "grpc"].includes(transport)) {
+    return "tls_transport";
+  }
+  if (proto === "ss") return "ss";
+  if (security === "tls" || ["trojan", "vmess"].includes(proto)) {
+    return "tls_other";
+  }
+  return "other";
+}
+
+// Ordering rank for personal-test batches: proven plain VLESS/
+// Trojan first, VMess plain half a tier below (mirrors
+// run_scan.pattern_rank), then SS/TLS lookalikes, WS-family,
+// Reality/other last.
+export function patternRank(item, pattern) {
+  const tier = { plain_domain_sni: 0, plain_ip_no_sni: 1, ss: 2,
+    tls_other: 2, tls_transport: 3, reality_tcp: 4,
+    reality_other: 4, other: 4, unknown: 4 }[pattern] ?? 4;
+  const proto = String(item?.config || "").split("://", 1)[0]
+    .toLowerCase();
+  return tier < 2 && proto === "vmess" ? tier + 0.5 : tier;
+}
+
 export function extractCatalogTestTargets(payload) {
   if (payload && typeof payload === "object"
       && testTargetsCache.has(payload)) {
@@ -3014,14 +3131,19 @@ export function extractCatalogTestTargets(payload) {
   const rows = [];
   for (const [code, entry] of Object.entries(payload?.countries || {})) {
     const items = catalogEntryItems(entry, code);
-    items.forEach((item, i) => rows.push({ item, code, i }));
+    items.forEach((item, i) => {
+      const pattern = configPattern(item);
+      rows.push({ item, code, i, pattern,
+        rank: patternRank(item, pattern) });
+    });
   }
   rows.sort((a, b) =>
     (Number(Boolean(b.item.alive)) - Number(Boolean(a.item.alive))) ||
+    (a.rank - b.rank) ||
     (Number(Boolean(b.item.tcp_only)) - Number(Boolean(a.item.tcp_only))) ||
     ((TYPE_RANK[a.item.type] ?? 9) - (TYPE_RANK[b.item.type] ?? 9)));
   const targets = []; const seen = new Set();
-  for (const { item, code, i } of rows) {
+  for (const { item, code, i, pattern } of rows) {
     const hpParsed = parseConfigHostPort(item);
     if (!hpParsed) continue;
     const id = itemId(item);
@@ -3029,12 +3151,7 @@ export function extractCatalogTestTargets(payload) {
     if (seen.has(id) || seen.has(hp)) continue;
     seen.add(id); seen.add(hp);
     targets.push({ id, ref: `${code}.${i}`, host: hpParsed.host,
-      port: hpParsed.port,
-      pattern: item.type === "plain" ? "plain_domain_sni"
-        : item.type === "reality" ? "reality_tcp"
-        : item.type === "ss" ? "ss"
-        : ["ws", "grpc", "xhttp"].includes(item.type) ? "tls_transport"
-        : "unknown",
+      port: hpParsed.port, pattern,
       name: item.display_name || "کانفیگ", country: code,
       type: item.type || "other", speed_mbps: null });
   }

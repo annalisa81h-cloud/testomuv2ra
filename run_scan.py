@@ -59,7 +59,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-27-plain-nosni-tls"
+SCAN_VERSION = "2026-12-27-vmess-plain-rank"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -990,6 +990,23 @@ def pattern_tier(cfg):
     return 4
 
 
+def pattern_rank(cfg):
+    """Ordering rank: pattern_tier, except VMess in a plain shape
+    ranks half a tier below VLESS/Trojan plain. Field evidence
+    (2026-12-26/27): configs that worked on the user's ISP were
+    plain VLESS/Trojan TCP+TLS; VMess-over-TLS is a lookalike with
+    no confirmed working sample, yet after the IP/no-SNI tunnel
+    fix it flooded the plain pool (461 of 480 alive plain in the
+    2026-12-27 scan), crowding the proven shapes out of the
+    top-10. VMess plain still fills below VLESS/Trojan plain and
+    above tier-2 SS/lookalikes. Caps/quotas keep using the
+    integer pattern_tier."""
+    tier = pattern_tier(cfg)
+    if tier < 2 and cfg.protocol == "vmess":
+        return tier + 0.5
+    return tier
+
+
 def fingerprint_bonus(cfg):
     fp = _cfg_param(cfg, "fp", "fingerprint").lower()
     if fp == "chrome":
@@ -1028,6 +1045,10 @@ def iran_reachability_score(cfg):
     else:
         score = -30
     if pattern_tier(cfg) < 2:
+        if cfg.protocol == "vmess":
+            # Plain shape but unproven protocol (see pattern_rank):
+            # below VLESS/Trojan plain, above tier-2 lookalikes.
+            score -= 40
         score += fingerprint_bonus(cfg)
         alpn = config_alpn(cfg)
         if {"h2", "http/1.1"}.issubset(alpn):
@@ -1219,7 +1240,7 @@ def select_stage1(alive, cap=STAGE1_CAP,
         take(res)
     chosen_list = [r for r in ordered if id(r) in chosen]
     return sorted(chosen_list,
-                  key=lambda r: (pattern_tier(r.config),
+                  key=lambda r: (pattern_rank(r.config),
                                  stage1_order_key(r)))
 
 
@@ -1228,7 +1249,7 @@ def finalist_order_key(res):
     and freshness first, then tunnel latency. Exit country, hosting
     flags and Muse fields intentionally play no part."""
     latency = res.latency_ms if res.latency_ms >= 0 else 1e9
-    return (pattern_tier(res.config), -candidate_score(res), latency,
+    return (pattern_rank(res.config), -candidate_score(res), latency,
             min(source_priority(res), 5))
 
 
@@ -2406,7 +2427,7 @@ def sort_usable(results):
     """
     return sorted(results, key=lambda r: (
         combined_iran_rank(r),
-        pattern_tier(r.config),
+        pattern_rank(r.config),
         # Strong Iran evidence beats weak regardless of speed;
         # within similar evidence, real-usability quality
         # (YouTube + sustained speed) ranks heavily.
@@ -2851,7 +2872,7 @@ def _select_probe_batch(pool, dc_tested, gp_tested, dc_budget,
          if r.config.protocol not in UDP_PROTOCOLS
          and getattr(r, "speed_status", "") == "ok"
          and not has_top10_evidence(r)],
-        key=lambda r: (pattern_tier(r.config), quality_band(r),
+        key=lambda r: (pattern_rank(r.config), quality_band(r),
                        country_need(r), -evidence_score(r),
                        -iran_reachability_score(r.config),
                        -effective_speed(r), -candidate_score(r),
@@ -3074,7 +3095,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         ordered = sorted(
             [r for r in pool if r.speed_status == "ok"
              and r.config.protocol not in UDP_PROTOCOLS],
-            key=lambda r: (pattern_tier(r.config), quality_band(r),
+            key=lambda r: (pattern_rank(r.config), quality_band(r),
                            0 if source_label(r).startswith("TG:") else 1,
                            country_need(r), -effective_speed(r),
                            -candidate_score(r),
@@ -3101,7 +3122,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
         candidates = sorted(
             [r for r in pool if r.speed_status == "ok"
              and getattr(r, "usability_status", "unknown") != "ok"],
-            key=lambda r: (pattern_tier(r.config),
+            key=lambda r: (pattern_rank(r.config),
                            0 if source_label(r).startswith("TG:") else 1,
                            -effective_speed(r), -candidate_score(r),
                            r.latency_ms if r.latency_ms >= 0 else 1e9))
@@ -3185,7 +3206,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                 tls_batch = []
                 seen_tls = set()
                 for r in sorted(
-                        iran_top100, key=lambda r: (pattern_tier(r.config),
+                        iran_top100, key=lambda r: (pattern_rank(r.config),
                                              -(r.speed_mbps or 0),
                                              -candidate_score(r))):
                     key = host_port_key(r)
@@ -3268,7 +3289,7 @@ def qualify_candidates(usable, speed_fn, iran_fn, globalping_fn,
                     and globalping_status(r) != "fail"]
                 cho_batch.sort(key=lambda r: (
                     0 if (getattr(r, "gp_ok", 0) or 0) >= 2 else 1,
-                    pattern_tier(r.config), -effective_speed(r)))
+                    pattern_rank(r.config), -effective_speed(r)))
                 cho_batch = cho_batch[:cho_budget]
                 if cho_batch:
                     result = cho_fn(cho_batch) or {}
@@ -3900,7 +3921,7 @@ def select_alive_top(items, limit=TOP_N):
     # only orders configs within the same tier.
     alive.sort(key=lambda r: (
         1 if quality_band(r) >= 3 else 0,
-        pattern_tier(r.config),
+        pattern_rank(r.config),
         1 if getattr(r, "is_previous", False) else 0,
         quality_band(r),
         0 if source_label(r).startswith("TG:") else 1,
@@ -4088,7 +4109,7 @@ def _speed_pool_rank(res):
     Telegram-channel configs next, then foreign speed strongly."""
     return (0 if is_strictly_qualified(res) else 1,
             1 if quality_band(res) >= 3 else 0,
-            pattern_tier(res.config),
+            pattern_rank(res.config),
             quality_band(res),
             0 if source_label(res).startswith("TG:") else 1,
             -effective_speed(res),
@@ -4198,7 +4219,7 @@ def select_by_country(items, limit=None):
     fastest first, deduped by server+credential."""
     alive = [r for r in items if getattr(r, "tunnel_ok", False)]
     alive.sort(key=lambda r: (
-        pattern_tier(r.config),
+        pattern_rank(r.config),
         1 if getattr(r, "is_previous", False) else 0,
         quality_band(r),
         -effective_speed(r),
@@ -4561,7 +4582,7 @@ def build_all_catalog_payload(configs, results_by_cfg_id, geo_map,
         alive_total += 1 if alive else 0
         groups.setdefault(code, []).append((
             0 if alive else 1 if tcp_ok else 2,
-            pattern_tier(cfg),
+            pattern_rank(cfg),
             # Within alive+plain, fastest first so the embedded
             # per-country cap keeps the best, not just earliest
             # source. Untested rows keep source order.
@@ -5125,7 +5146,7 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     # inside latest_top10.json which is committed every scan.
     _qp = [r for r in (qualified_pool or [])
            if getattr(r, "tunnel_ok", False)]
-    _qp.sort(key=lambda r: (pattern_tier(r.config),
+    _qp.sort(key=lambda r: (pattern_rank(r.config),
                             1 if getattr(r, "is_previous", False) else 0,
                             quality_band(r), -effective_speed(r)))
     payload["alive_pool"] = _payload_items(_qp, limit=200)
@@ -5637,7 +5658,7 @@ def main(argv=None):
     funnel["tunnel_selected"] = len(selected)
     # Plain shapes first so exit-IP dedup keeps the plain copy of a
     # server over a Reality/WS copy sharing the exit IP.
-    working.sort(key=lambda r: (pattern_tier(r.config),
+    working.sort(key=lambda r: (pattern_rank(r.config),
                                 -candidate_score(r)))
     deduped = core.dedup_by_exit_ip(working, prefer_first=True)
     funnel["deduped"] = len(deduped)

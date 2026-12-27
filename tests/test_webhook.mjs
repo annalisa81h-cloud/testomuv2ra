@@ -46,6 +46,8 @@ import {
   handleSubscription,
   subUrl,
   extractCatalogTestTargets,
+  configPattern,
+  patternRank,
   resolveCatalogRef,
   personalSubToken,
   handleTestBatch,
@@ -1962,3 +1964,63 @@ console.log("qa2 store/sub regressions passed");
   }
 }
 console.log("qa3 proxy quantity/reliability tests passed");
+
+// --- configPattern: real pattern from the link, not type guess ---
+{
+  const vmess = (over) => "vmess://" + Buffer.from(JSON.stringify({
+    v: "2", ps: "x", add: "203.0.113.9", port: "443",
+    id: "00000000-0000-0000-0000-000000000000", aid: "0", scy: "auto",
+    net: "tcp", type: "none", host: "", path: "", tls: "tls", sni: "",
+    ...over })).toString("base64");
+  // Trojan plain shapes were "unknown" under the old type guess.
+  assert.equal(configPattern({ config:
+    "trojan://pw@203.0.113.9:8443?security=tls&type=tcp#x" }),
+    "plain_ip_no_sni");
+  assert.equal(configPattern({ config:
+    "trojan://pw@cdn.example.com:443?security=tls&type=tcp&sni=cdn.example.com#x" }),
+    "plain_domain_sni");
+  assert.equal(configPattern({ config:
+    "vless://00000000-0000-0000-0000-000000000000@203.0.113.9:443?security=tls&type=tcp#x" }),
+    "plain_ip_no_sni");
+  // Borrowed SNI on a bare IP is a lookalike, not plain.
+  assert.equal(configPattern({ config:
+    "vless://00000000-0000-0000-0000-000000000000@203.0.113.9:443?security=tls&type=tcp&sni=borrowed.example.com#x" }),
+    "tls_other");
+  assert.equal(configPattern({ config: vmess({}) }), "plain_ip_no_sni");
+  assert.equal(configPattern({ config: vmess({ net: "ws" }) }),
+    "tls_transport");
+  assert.equal(configPattern({ config:
+    "vless://00000000-0000-0000-0000-000000000000@cdn.example.com:443?security=reality&type=grpc&sni=www.example.com#x" }),
+    "reality_other");
+  assert.equal(configPattern({ config: "ss://YWVzLTI1Ni1nY206cHc@203.0.113.9:443#x" }),
+    "ss");
+  // Scanner-provided pattern wins; VMess plain ranks below
+  // VLESS/Trojan plain (mirrors run_scan.pattern_rank).
+  assert.equal(configPattern({ pattern: "plain_domain_sni",
+    config: "ss://YWVzLTI1Ni1nY206cHc@203.0.113.9:443#x" }),
+    "plain_domain_sni");
+  assert.equal(patternRank({ config: vmess({}) }, "plain_ip_no_sni"), 1.5);
+  assert.equal(patternRank({ config:
+    "trojan://pw@203.0.113.9:8443?security=tls&type=tcp#x" },
+    "plain_ip_no_sni"), 1);
+
+  // Catalog batch order: alive first, then pattern rank, so SS
+  // alive targets come before Reality alive and VMess plain
+  // after Trojan plain.
+  const catalog = { generated_at: "2026-12-27T06:50:45Z",
+    countries: { DE: { code: "DE", name_fa: "آلمان", flag: "🇩🇪",
+      count: 4, alive_count: 4,
+      links: [
+        "vless://00000000-0000-0000-0000-000000000000@reality.example.com:443?security=reality&type=tcp&sni=www.example.com#r",
+        "ss://YWVzLTI1Ni1nY206cHc@45.33.32.10:443#s",
+        vmess({ add: "45.33.32.11" }),
+        "trojan://pw@45.33.32.12:8443?security=tls&type=tcp#t",
+      ].join("\n"),
+      flags: "2222", types: "1705" } } };
+  const targets = extractCatalogTestTargets(catalog);
+  assert.deepEqual(targets.map((t) => t.pattern),
+    ["plain_ip_no_sni", "plain_ip_no_sni", "ss", "reality_tcp"]);
+  assert.equal(targets[0].host, "45.33.32.12"); // trojan before vmess
+  assert.ok(!JSON.stringify(targets).includes("://"));
+}
+console.log("configPattern tests passed");

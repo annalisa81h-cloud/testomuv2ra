@@ -59,7 +59,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-27-github-sub-de-test"
+SCAN_VERSION = "2026-12-27-plain-nosni-tls"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -5593,7 +5593,16 @@ def main(argv=None):
     funnel["tcp_alive"] = len(alive)
     funnel["tcp_tested"] = len(tcp)
     funnel["dedup"] = len(configs)
+    # Plain-shape scarcity diagnostics: without per-stage plain
+    # counts, a 4/10 plain top-10 cannot be attributed to fetch,
+    # TCP, selection, or tunnel-test losses.
+    funnel["plain_total"] = sum(
+        1 for c in configs if pattern_tier(c) < 2)
+    funnel["plain_tcp_alive"] = sum(
+        1 for r in alive if pattern_tier(r.config) < 2)
     selected = select_stage1(alive)
+    funnel["plain_selected"] = sum(
+        1 for r in selected if pattern_tier(r.config) < 2)
     log("Stage 1: %d TCP alive of %d checked, tunnel-testing %d "
         "prioritised (%d Iran-source configs in reserved slots; "
         "Reality/Trojan/TLS:443 first, Cloudflare-WS last)"
@@ -5618,6 +5627,13 @@ def main(argv=None):
     funnel["working"] = len(working)
     funnel["tunnel_tested"] = len(stage1)
     funnel["tunnel_ok"] = len(working)
+    funnel["plain_tunnel_ok"] = sum(
+        1 for r in working if pattern_tier(r.config) < 2)
+    _by_pattern = {}
+    for r in working:
+        _p = config_pattern_class(r.config)
+        _by_pattern[_p] = _by_pattern.get(_p, 0) + 1
+    funnel["tunnel_ok_by_pattern"] = _by_pattern
     funnel["tunnel_selected"] = len(selected)
     # Plain shapes first so exit-IP dedup keeps the plain copy of a
     # server over a Reality/WS copy sharing the exit IP.

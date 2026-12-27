@@ -1092,8 +1092,9 @@ console.log("country pagination tests passed");
   assert.equal(await testSessionToken({}, uh, exp), "");
   assert.equal(await verifyPersonalSubToken({}, `${uh}.${exp}.${"0".repeat(64)}`), null);
   assert.equal(await verifyTestSessionToken({}, `${uh}.${exp}.${"0".repeat(64)}`), null);
-  // Unknown-country sub is the GitHub unknown.txt file.
-  assert.match(subUrl({}, "??"), /subs\/country\/unknown\.txt$/);
+  // Unknown-country sub is the GitHub unknown file (no-extension
+  // alias, same as every other sub link the bot sends).
+  assert.match(subUrl({}, "??"), /subs\/country\/unknown$/);
   const qqCatalog = { generated_at: "g", total: 1, countries: {
     "??": { code: "??", name_fa: "نامشخص", flag: "", count: 1, alive_count: 1,
       links: "vless://66666666-6666-4666-8666-666666666666@qq.example.com:443#q", flags: "2", types: "1" } } };

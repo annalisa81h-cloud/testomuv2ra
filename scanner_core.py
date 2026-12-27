@@ -1412,6 +1412,42 @@ def _transport_block(net, host_header, path, service_name):
     raise UnsupportedConfig("transport '%s' not supported by sing-box" % net)
 
 
+def _is_ip_host(host):
+    try:
+        ipaddress.ip_address(str(host or "").strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def _tls_insecure_param(params):
+    return any(str(params.get(key, "")).lower() in ("1", "true")
+               for key in ("allowinsecure", "insecure",
+                           "skip-cert-verify", "skipcertverify"))
+
+
+def _tls_server_name_and_insecure(cfg, explicit_sni, params):
+    """(server_name, insecure) for a plain-TLS outbound.
+
+    A bare-IP config with NO SNI is a proven working shape on the
+    user's ISP, and real clients send no SNI for it. The tester
+    used to fall back to server_name=<the IP literal> with strict
+    certificate verification, which most such servers reject --
+    plain_ip_no_sni configs tunnel-tested at ~1% while SS passed
+    at ~34% (2026-12-27 funnel), starving the top-10 of the only
+    shapes known to work in Iran. Send no SNI and skip cert
+    verification for that shape (there is no name to verify
+    against); explicit SNI keeps normal verification unless the
+    config itself asks for insecure.
+    """
+    sni = str(explicit_sni or "").strip()
+    if sni:
+        return sni, _tls_insecure_param(params)
+    if _is_ip_host(cfg.host):
+        return "", True
+    return cfg.host, _tls_insecure_param(params)
+
+
 def build_outbound(cfg):
     """Build a sing-box outbound dict for one config.
 
@@ -1433,8 +1469,9 @@ def build_outbound(cfg):
             out["tls"] = _tls_block(p.get("sni") or cfg.host,
                                     reality=reality, utls_fp=p.get("fp"))
         elif security == "tls":
-            out["tls"] = _tls_block(p.get("sni") or cfg.host,
-                                    insecure=p.get("allowinsecure") in ("1", "true"),
+            _sni, _insecure = _tls_server_name_and_insecure(
+                cfg, p.get("sni"), p)
+            out["tls"] = _tls_block(_sni, insecure=_insecure,
                                     alpn=p.get("alpn"), utls_fp=p.get("fp"))
         transport = _transport_block(p.get("type", "tcp"), p.get("host"),
                                      p.get("path"), p.get("servicename"))
@@ -1448,7 +1485,9 @@ def build_outbound(cfg):
                    security=d.get("scy") or "auto",
                    alter_id=int(d.get("aid") or 0))
         if str(d.get("tls", "")).lower() == "tls":
-            out["tls"] = _tls_block(d.get("sni") or d.get("host") or cfg.host,
+            _sni, _insecure = _tls_server_name_and_insecure(
+                cfg, d.get("sni") or d.get("host"), {})
+            out["tls"] = _tls_block(_sni, insecure=_insecure,
                                     alpn=d.get("alpn"))
         transport = _transport_block(d.get("net", "tcp"), d.get("host"),
                                      d.get("path"), d.get("path"))
@@ -1458,8 +1497,9 @@ def build_outbound(cfg):
 
     if cfg.protocol == "trojan":
         out = dict(base, type="trojan", password=cfg.credential)
-        out["tls"] = _tls_block(p.get("sni") or p.get("peer") or cfg.host,
-                                insecure=p.get("allowinsecure") in ("1", "true"),
+        _sni, _insecure = _tls_server_name_and_insecure(
+            cfg, p.get("sni") or p.get("peer"), p)
+        out["tls"] = _tls_block(_sni, insecure=_insecure,
                                 alpn=p.get("alpn"), utls_fp=p.get("fp"))
         transport = _transport_block(p.get("type", "tcp"), p.get("host"),
                                      p.get("path"), p.get("servicename"))
@@ -1481,8 +1521,9 @@ def build_outbound(cfg):
 
     if cfg.protocol == "hysteria2":
         out = dict(base, type="hysteria2", password=cfg.credential)
-        out["tls"] = _tls_block(p.get("sni") or cfg.host,
-                                insecure=p.get("insecure") in ("1", "true"),
+        _sni, _insecure = _tls_server_name_and_insecure(
+            cfg, p.get("sni"), p)
+        out["tls"] = _tls_block(_sni, insecure=_insecure,
                                 alpn=p.get("alpn"))
         obfs = p.get("obfs", "")
         if obfs:

@@ -707,6 +707,35 @@ class IranTop10Tests(unittest.TestCase):
         ranked = run_scan.sort_usable([ws, reality, plain])
         self.assertEqual(ranked[0].config.name, "plain-ip")
 
+    def test_plain_ip_no_sni_outbound_sends_no_sni(self):
+        # Regression: the tunnel tester used server_name=<IP> with
+        # strict cert verification for bare-IP no-SNI plain configs,
+        # so almost all of them failed the tunnel test even though
+        # that shape is proven working on the user's ISP.
+        for link in (
+                "vless://00000000-0000-0000-0000-000000000000"
+                "@203.0.113.30:15230?security=tls&type=tcp#plain-ip",
+                "trojan://secret@203.0.113.31:8443?type=tcp#plain-ip"):
+            cfg = core.parse_config(link)
+            self.assertIsNotNone(cfg)
+            self.assertTrue(run_scan.is_plain_tcp_tls(cfg))
+            tls = core.build_outbound(cfg)["tls"]
+            self.assertEqual(tls["server_name"], "")
+            self.assertTrue(tls["insecure"])
+        # Explicit matching SNI keeps name + verification.
+        cfg = core.parse_config(
+            "vless://00000000-0000-0000-0000-000000000000"
+            "@cdn.example.com:443?security=tls&type=tcp"
+            "&sni=cdn.example.com&fp=chrome#plain-domain")
+        tls = core.build_outbound(cfg)["tls"]
+        self.assertEqual(tls["server_name"], "cdn.example.com")
+        self.assertFalse(tls["insecure"])
+        # insecure=1 spelling is honoured too.
+        cfg = core.parse_config(
+            "trojan://secret@cdn.example.com:443?type=tcp"
+            "&sni=cdn.example.com&insecure=1#trojan-insecure")
+        self.assertTrue(core.build_outbound(cfg)["tls"]["insecure"])
+
     def test_top_diversity_caps_ws_when_plain_exists(self):
         items = []
         for i in range(10):

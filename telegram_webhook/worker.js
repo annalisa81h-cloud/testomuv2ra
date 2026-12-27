@@ -930,6 +930,15 @@ export function subUrl(env, path) {
 const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function b64urlEncodeText(text){const b=new TextEncoder().encode(text);let bin="";for(let i=0;i<b.length;i+=8192)bin+=String.fromCharCode(...b.subarray(i,i+8192));return btoa(bin).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}
 function b64DecodeText(text){let x=String(text).replace(/-/g,"+").replace(/_/g,"/");x+="=".repeat((4-x.length%4)%4);const bin=atob(x);return new TextDecoder().decode(Uint8Array.from(bin,c=>c.charCodeAt(0)));}
+// Join key across catalog/alive-pool/personal entries: the same
+// config carries different ids and display fragments in each
+// payload, so id-only joins silently missed scanner youtube/
+// speed data. Sanitized config (fragment/name stripped) matches.
+export function configJoinKey(itemOrConfig) {
+  const cfg = typeof itemOrConfig === "string"
+    ? itemOrConfig : String(itemOrConfig?.config || "");
+  return sanitizeConfigForSub(cfg) || cfg.split("#")[0].trim();
+}
 export function sanitizeConfigForSub(raw) {
   let cfg=String(raw||"").trim();
   if(!cfg||/[\u0000-\u001f\u007f]/.test(cfg)||cfg.length>8192)return "";
@@ -3244,12 +3253,15 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
     const payload = await fetchAliveCatalog(env, fetchImpl).catch(() => ({ items: [] }));
     const byId = new Map();
     for (const i of payload.items || []) {
-      byId.set(itemId(i), i);
-      if (i?.id) byId.set(String(i.id), i);
+      const key = configJoinKey(i);
+      if (key && !byId.has(key)) byId.set(key, i);
+      if (!byId.has(itemId(i))) byId.set(itemId(i), i);
+      if (i?.id && !byId.has(String(i.id))) byId.set(String(i.id), i);
     }
     const cutoff = Date.now() - 14 * 24 * 3600 * 1000;
     const entries = [...stored.top].filter((t) => !t.ts || t.ts >= cutoff)
-      .map((t) => ({ item: byId.get(t.id) || (t.config ? {
+      .map((t) => ({ item: byId.get(configJoinKey(t.config || ""))
+        || byId.get(t.id) || (t.config ? {
         id: t.id, config: t.config, alive: Boolean(t.scanner_alive),
         youtube_ok: Boolean(t.youtube_ok),
         speed_mbps: t.speed_mbps, quality_band: t.quality_band,
@@ -4080,7 +4092,8 @@ export function extractCatalogTestTargets(payload, aliveById = null) {
     const items = catalogEntryItems(entry, code);
     items.forEach((item, i) => {
       const pattern = configPattern(item);
-      const rich = aliveById?.get(itemId(item)) || null;
+      const rich = aliveById?.get(configJoinKey(item))
+        || aliveById?.get(itemId(item)) || null;
       const merged = rich ? { ...item, ...rich, config: item.config,
         alive: isIranQualified(rich) || item.alive,
         display_name: item.display_name } : item;
@@ -4804,6 +4817,8 @@ export async function handleTestBatch(request, env, fetchImpl = fetch) {
       fetchAliveCatalog(env, fetchImpl).catch(() => ({ items: [] }))]);
     const aliveById = new Map();
     for (const i of alivePayload.items || []) {
+      const key = configJoinKey(i);
+      if (key && !aliveById.has(key)) aliveById.set(key, i);
       if (!aliveById.has(itemId(i))) aliveById.set(itemId(i), i);
       if (i?.id && !aliveById.has(String(i.id))) {
         aliveById.set(String(i.id), i);
@@ -4904,12 +4919,15 @@ export async function handleTestReport(request, env, fetchImpl = fetch) {
       const payload = await fetchAliveCatalog(env, fetchImpl);
       const byId = new Map();
       for (const i of payload.items || []) {
-        byId.set(itemId(i), i);
-        if (i?.id) byId.set(String(i.id), i);
+        const key = configJoinKey(i);
+        if (key && !byId.has(key)) byId.set(key, i);
+        if (!byId.has(itemId(i))) byId.set(itemId(i), i);
+        if (i?.id && !byId.has(String(i.id))) byId.set(String(i.id), i);
       }
       reports = reports.map((r) => {
         if (r.outcome !== "ok") return r;
-        const item = byId.get(r.id);
+        const item = byId.get(configJoinKey(r.config || ""))
+          || byId.get(r.id);
         return item ? { ...r, config: r.config || item.config,
           pattern: configPattern(item),
           scanner_alive: isIranQualified(item) || r.scanner_alive,

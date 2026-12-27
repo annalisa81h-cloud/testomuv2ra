@@ -359,6 +359,49 @@ export function qualityBand(item) {
 export function isUsableQualified(item) {
   return isIranQualified(item) && qualityBand(item) < 3;
 }
+// A browser fetch to https://host:port proves only that the
+// SERVER answered TCP/TLS from the user's net -- not that the
+// tunnel handshake (UUID/Reality key/WS path/SS cipher) works,
+// which is why "browser ok, v2ray ping none" happened. A config
+// is VERIFIED for the personal top list only when ALL hold:
+// scanner tunnel-tested alive + YouTube ok + sustained/burst
+// speed >=2Mbps + browser TLS (resolved, not a reject) repeated
+// in refinement (>=3 successes, low loss). Everything else is
+// unconfirmed and must be labelled/separated, never ranked as
+// a working config.
+export function scannerVerified(item) {
+  return isIranQualified(item) && item?.youtube_ok === true
+    && effectiveSpeed(item) >= 2 && qualityBand(item) <= 1;
+}
+export function isVerifiedPersonal(entry, item = null) {
+  const src = item || entry || {};
+  const alive = isIranQualified(src) || entry?.scanner_alive === true;
+  const yt = src?.youtube_ok === true || entry?.youtube_ok === true;
+  const speed = Math.max(effectiveSpeed(src),
+    finiteNumberOrNull(entry?.speed_mbps) ?? -1);
+  const band = Math.min(qualityBand(src),
+    finiteNumberOrNull(entry?.quality_band) ?? 9);
+  return Boolean(alive && yt && speed >= 2 && band <= 1
+    && entry?.evidence === "tls" && entry?.refined
+    && (Number(entry?.successes) || 0) >= 3
+    && (Number(entry?.loss) || 0) <= 0.34
+    && storedScore(entry) <= 1100);
+}
+export function personalRank(entry, item = null) {
+  const pattern = entry?.pattern || item?.pattern || "";
+  return [isVerifiedPersonal(entry, item) ? 0 : 1,
+    pattern === "plain_domain_sni" ? 0
+      : pattern === "plain_ip_no_sni" ? 1 : 2,
+    entry?.evidence === "tls" ? 0 : 1,
+    storedScore(entry)];
+}
+export function comparePersonal(a, b) {
+  const ra = personalRank(a, a?.item), rb = personalRank(b, b?.item);
+  for (let i = 0; i < ra.length; i += 1) {
+    if (ra[i] !== rb[i]) return ra[i] - rb[i];
+  }
+  return 0;
+}
 // Scanner recommendation tier (run_scan.recommendation_tier):
 // decent plain first, proven-weak last, proven-strong non-plain
 // above ordinary fill. The payload carries the scanner's own
@@ -391,6 +434,8 @@ export function aliveRank(item) {
   const delay = finiteNumberOrNull(item?.delay_ms)
     ?? finiteNumberOrNull(item?.latency_ms);
   return [recommendationTier(item),
+    item?.youtube_ok ? 0 : 1,
+    effectiveSpeed(item) >= 5 ? 0 : effectiveSpeed(item) >= 2 ? 1 : 2,
     // Scanner quality score when present (it already carries the
     // is_previous/shared penalties); sustained speed otherwise.
     // Source/TG is a tiebreak inside that score, never ahead of
@@ -525,21 +570,53 @@ export function formatTop50Messages(payload) {
 
 // entries: [{item, ms, score, evidence}]; sorted here by quality
 // score (legacy ms-only entries are demoted via storedScore).
+export function myTop50Layout(entries) {
+  const all = [...(Array.isArray(entries) ? entries : [])]
+    .sort(comparePersonal);
+  const verified = all.filter((e) => isVerifiedPersonal(e, e.item))
+    .slice(0, 50);
+  const unconfirmed = all.filter((e) => !isVerifiedPersonal(e, e.item))
+    .slice(0, Math.max(0, 50 - verified.length));
+  const list = [...verified, ...unconfirmed];
+  // Chunk groups in message order (verified chunks, then
+  // unconfirmed chunks), indexes into `list`, for keyboards.
+  const groups = [];
+  let base = 0;
+  for (const group of [verified, unconfirmed]) {
+    const rendered = group.map((e, i) =>
+      formatConfigEntry(e.item, base + i, e.ms, storedScore(e),
+        e.evidence || (e.score ? "" : "legacy")));
+    for (const g of chunkGroups(rendered)) {
+      groups.push(g.map((j) => base + j));
+    }
+    base += group.length;
+  }
+  return { verified, unconfirmed, list, groups };
+}
 export function formatMyTop50Messages(entries, generatedAt = "") {
-  const list = [...(Array.isArray(entries) ? entries : [])]
-    .sort((a, b) => storedScore(a) - storedScore(b)).slice(0, 50);
+  const { verified, unconfirmed, list } = myTop50Layout(entries);
   if (!list.length) {
     return ["📭 هنوز نتیجه تستی برای اینترنت تو ندارم.\nVPN رو خاموش کن و اول «تست از اینترنت من» رو بزن."];
   }
   const messages = [
-    `📶 <b>${list.length} تای برتر اینترنت تو</b> (مرتب با کیفیت اتصال از تست خودت: TLS کامل، پایداری و نوع کانفیگ؛ فقط پینگ نیست و سرعت دانلود از مرورگر سنجیده نمی‌شه)\n` +
-    `برای گرفتن هر کدوم جدا، دکمه «ارسال تکی» زیر همون پیام رو بزن.` +
-    (generatedAt ? `\nآخرین اسکن: <code>${escapeHtml(generatedAt)}</code>` : ""),
+    (verified.length
+      ? `✅ <b>${verified.length} کانفیگ تأییدشده اینترنت تو</b> — هم تونلشون با اسکنر تست شده، هم یوتیوب/سرعتشون تأییده، هم از اینترنت تو TLS کامل و تکراری گرفتن. اینا رو اول امتحان کن.`
+      : `⚠️ <b>هنوز هیچ کانفیگ تأییدشده‌ای نداری.</b> تست مرورگر فقط رسیدن به سرور رو ثابت می‌کنه، نه کار کردن تونل؛ برای همین کانفیگ‌های پایین «تأییدنشده»ن و ممکنه توی v2ray پینگ ندن.`)
+    + (unconfirmed.length
+      ? `\n\n🟡 <b>${unconfirmed.length} کانفیگ تأییدنشده</b> (بعد از تأییدشده‌ها، جدا اومدن؛ تضمینی برای پینگ/یوتیوب نیستن).` : "")
+    + `\nبرای گرفتن هر کدوم جدا، دکمه «ارسال تکی» زیر همون پیام رو بزن.`
+    + (generatedAt ? `\nآخرین اسکن: <code>${escapeHtml(generatedAt)}</code>` : ""),
   ];
-  for (const chunk of chunkEntries(list.map((e, i) =>
-      formatConfigEntry(e.item, i, e.ms, storedScore(e),
-        e.evidence || (e.score ? "" : "legacy"))))) {
-    messages.push(chunk.join("\n\n"));
+  let idx = 0;
+  for (const [group, head] of [[verified, "✅ تأییدشده‌ها"],
+      [unconfirmed, "🟡 تأییدنشده‌ها — ممکنه پینگ ندن"]]) {
+    if (!group.length) continue;
+    const rendered = group.map((e) =>
+      formatConfigEntry(e.item, idx++, e.ms, storedScore(e),
+        e.evidence || (e.score ? "" : "legacy")));
+    const chunks = chunkEntries(rendered);
+    chunks.forEach((chunk, ci) => messages.push(
+      (ci === 0 ? `<b>${head}</b>\n\n` : "") + chunk.join("\n\n")));
   }
   return messages;
 }
@@ -1033,8 +1110,9 @@ export async function handleSubscription(request, env, fetchImpl = fetch) {
     const stored = await getUserResults(env, userHash);
     const cutoff = Date.now() - 14 * 24 * 3600 * 1000;
     const items = [...(stored?.top || [])]
-      .filter((t) => t.config && (!t.ts || t.ts >= cutoff))
-      .sort((a, b) => storedScore(a) - storedScore(b))
+      .filter((t) => t.config && (!t.ts || t.ts >= cutoff)
+        && isVerifiedPersonal(t))
+      .sort(comparePersonal)
       .map((t) => ({ config: t.config }));
     const response = subscriptionResponse(items, {
       title: "My-Passed-Configs",
@@ -1042,7 +1120,7 @@ export async function handleSubscription(request, env, fetchImpl = fetch) {
       cacheControl: "private, no-store",
     });
     if (!response) {
-      return new Response("No configs in this subscription yet. Run the test in the bot again.", {
+      return new Response("No verified configs in this subscription yet. Run the test in the bot again; unconfirmed configs are not included because they may not ping in v2ray.", {
         status: 404,
         headers: { "content-type": "text/plain; charset=utf-8",
           "content-disposition": "inline",
@@ -2289,6 +2367,11 @@ export class ProxyStore {
               evidence: summary.evidence, jitter: summary.jitter,
               loss: summary.loss, successes: summary.successes,
               refined: summary.refined, pattern, fails: 0, ts: now,
+              scanner_alive: Boolean(r?.scanner_alive),
+              youtube_ok: Boolean(r?.youtube_ok),
+              https_ok: Boolean(r?.https_ok),
+              quality_band: finiteNumberOrNull(r?.quality_band),
+              speed_mbps: finiteNumberOrNull(r?.speed_mbps),
               ...(hasCfg ? { config: cfg,
                     name: String(r?.name || "").slice(0, 60),
                     country: String(r?.country || "").slice(0, 8),
@@ -2310,7 +2393,7 @@ export class ProxyStore {
           }
         }
         let top = [...byId.values()]
-          .sort((a, b) => storedScore(a) - storedScore(b)).slice(0, 200);
+          .sort(comparePersonal).slice(0, 200);
         // DO storage values are size-capped (~128KB); long configs
         // x200 can exceed it and fail the whole report. Trim the
         // slowest entries to stay safely under.
@@ -3166,15 +3249,20 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
     }
     const cutoff = Date.now() - 14 * 24 * 3600 * 1000;
     const entries = [...stored.top].filter((t) => !t.ts || t.ts >= cutoff)
-      .sort((a, b) => storedScore(a) - storedScore(b))
       .map((t) => ({ item: byId.get(t.id) || (t.config ? {
-        id: t.id, config: t.config, alive: true,
-        display_name: t.name || "کانفیگ قبول‌شده تست تو",
+        id: t.id, config: t.config, alive: Boolean(t.scanner_alive),
+        youtube_ok: Boolean(t.youtube_ok),
+        speed_mbps: t.speed_mbps, quality_band: t.quality_band,
+        display_name: t.name || "کانفیگ تست تو",
         country_code: t.country || "", type: t.type || "",
         pattern: t.pattern || "unknown" } : null), ms: t.ms,
-        score: storedScore(t),
+        score: storedScore(t), pattern: t.pattern,
+        scanner_alive: t.scanner_alive, youtube_ok: t.youtube_ok,
+        speed_mbps: t.speed_mbps, quality_band: t.quality_band,
+        refined: t.refined, successes: t.successes, loss: t.loss,
         evidence: t.evidence || (t.score ? "" : "legacy") }))
       .filter((e) => e.item)
+      .sort(comparePersonal)
       .slice(0, 50);
     if (!entries.length) {
       await telegram(env, "sendMessage", {
@@ -3190,8 +3278,7 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
     if (token) {
       messages[0] += `\n🔗 لینک ساب فقط کانفیگ‌های قبول‌شده تست تو:\n<code>${escapeHtml(subUrl(env, `mine/${token}`))}</code>`;
     }
-    const groups = chunkGroups(entries.map((e, i) =>
-      formatConfigEntry(e.item, i, e.ms, e.score, e.evidence)));
+    const groups = myTop50Layout(entries).groups;
     const { failed } = await sendMessageList(
       env, chatId, messages, fetchImpl, async (i) => {
         if (i === 0) return replyKeyboardForUser(env, userId, chatId);
@@ -3671,7 +3758,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "❓ راهنما\n\n📶 تست از اینترنت من — VPN رو خاموش کن، بعد تست بگیر\n🏆 ۵۰ تای برتر اینترنت من — قبول‌شده‌های تست تو + ساب شخصی\n⭐ ۱۰ کانفیگ برتر / 🔥 ۵۰ کانفیگ — آماده، بدون تست شخصی\n🌍 کشورها — کانفیگ و ساب هر کشور\n🧩 نوع کانفیگ — ساب Reality/TCP/WS و…\n🔌 پروکسی — پروکسی تلگرام تست‌شده از ایران\n📊 وضعیت اسکنر — آخرین اسکن و تعداد کانفیگ‌ها\n\n▶️ <b>تلگرام میاد ولی یوتیوب نه؟</b> توی v2rayNG: تنظیمات ← Routing رو روی «Bypass LAN and mainland» نذار؛ حالت Global یا Bypass LAN. Sniffing روشن، Allow insecure فقط اگه کانفیگ لازم داشت. DNS رو 8.8.8.8 بذار. کانفیگ‌های دارای برچسب «▶️ یوتیوب ✅» توی لیست ۱۰/۵۰ برتر تست یوتیوب رو رد کردن؛ اونا رو اول امتحان کن.\n\n💡 لینک ساب رو کپی کن توی برنامه‌ت؛ زیر هر لیست هم با ✅/❌ بگو کار کرد یا نه تا لیست‌ها بهتر بشن.",
+      text: "❓ راهنما\n\n📶 تست از اینترنت من — VPN رو خاموش کن، بعد تست بگیر\n🏆 ۵۰ تای برتر اینترنت من — تأییدشده‌ها اول (تونل+یوتیوب اسکنر + TLS تکراری اینترنت تو)، تأییدنشده‌ها جدا؛ ساب شخصی فقط تأییدشده‌ها\n⭐ ۱۰ کانفیگ برتر / 🔥 ۵۰ کانفیگ — آماده، بدون تست شخصی\n🌍 کشورها — کانفیگ و ساب هر کشور\n🧩 نوع کانفیگ — ساب Reality/TCP/WS و…\n🔌 پروکسی — پروکسی تلگرام تست‌شده از ایران\n📊 وضعیت اسکنر — آخرین اسکن و تعداد کانفیگ‌ها\n\n▶️ <b>تلگرام میاد ولی یوتیوب نه؟</b> توی v2rayNG: تنظیمات ← Routing رو روی «Bypass LAN and mainland» نذار؛ حالت Global یا Bypass LAN. Sniffing روشن، Enable IPv6 خاموش، FakeDNS خاموش، VPN MTU روی 1400، Block udp443 روشن، DNS رو 8.8.8.8 بذار. کانفیگ‌های دارای برچسب «▶️ یوتیوب ✅» توی لیست ۱۰/۵۰ برتر تست یوتیوب رو رد کردن؛ اونا رو اول امتحان کن.\n\n💡 لینک ساب رو کپی کن توی برنامه‌ت؛ زیر هر لیست هم با ✅/❌ بگو کار کرد یا نه تا لیست‌ها بهتر بشن.",
       reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: true, action: "help" };
@@ -3844,8 +3931,12 @@ export function extractTestTargets(payload, limit = 500) {
       name: String(item.display_name || item.name || "کانفیگ").slice(0, 40),
       country: String(item.country_code || item.country || "").slice(0, 8),
       type: String(item.type || item.pattern || "").slice(0, 24),
-      speed_mbps: item.speed_mbps == null
-        ? null : Number(item.speed_mbps) });
+      alive: isIranQualified(item), youtube_ok: item.youtube_ok === true,
+      https_ok: item.https_ok === true,
+      quality_band: qualityBand(item),
+      scanner_verified: scannerVerified(item),
+      speed_mbps: effectiveSpeed(item) >= 0
+        ? effectiveSpeed(item) : null });
   }
   return targets;
 }
@@ -3979,8 +4070,8 @@ export function patternRank(item, pattern) {
   return tier < 2 && proto === "vmess" ? tier + 0.5 : tier;
 }
 
-export function extractCatalogTestTargets(payload) {
-  if (payload && typeof payload === "object"
+export function extractCatalogTestTargets(payload, aliveById = null) {
+  if (!aliveById && payload && typeof payload === "object"
       && testTargetsCache.has(payload)) {
     return testTargetsCache.get(payload);
   }
@@ -3989,8 +4080,12 @@ export function extractCatalogTestTargets(payload) {
     const items = catalogEntryItems(entry, code);
     items.forEach((item, i) => {
       const pattern = configPattern(item);
-      rows.push({ item, code, i, pattern,
-        rank: patternRank(item, pattern) });
+      const rich = aliveById?.get(itemId(item)) || null;
+      const merged = rich ? { ...item, ...rich, config: item.config,
+        alive: isIranQualified(rich) || item.alive,
+        display_name: item.display_name } : item;
+      rows.push({ item: merged, code, i, pattern,
+        rank: patternRank(merged, pattern) });
     });
   }
   // Pattern first, scanner-alive second: an alive Reality/WS
@@ -4002,11 +4097,26 @@ export function extractCatalogTestTargets(payload) {
   // on the scanner, so it must not eat the early-stop quota.
   const weak = (row) => (row.item.alive
     && qualityBand(row.item) >= 3 ? 1 : 0);
+  // Plain domain-SNI first (only shape whose browser TLS probe
+  // matches the tunnel SNI); scanner-verified plain at the very
+  // front, then plain, then other verified/alive shapes.
+  const capable = (row) => scannerVerified(row.item)
+    && row.pattern === "plain_domain_sni" ? 0
+    : row.pattern === "plain_domain_sni" && isIranQualified(row.item)
+      && qualityBand(row.item) < 3 ? 1
+    : row.pattern === "plain_domain_sni" && !isIranQualified(row.item) ? 2
+    : scannerVerified(row.item) ? 3
+    : row.pattern === "plain_domain_sni" ? 4
+    : row.pattern === "plain_ip_no_sni" ? 5
+    : isIranQualified(row.item) && row.item.youtube_ok ? 6
+    : isIranQualified(row.item) ? 7 : 8;
   rows.sort((a, b) =>
+    (capable(a) - capable(b)) ||
     (a.rank - b.rank) ||
     (weak(a) - weak(b)) ||
     (Number(Boolean(b.item.alive)) - Number(Boolean(a.item.alive))) ||
     (Number(Boolean(b.item.tcp_only)) - Number(Boolean(a.item.tcp_only))) ||
+    (-(effectiveSpeed(a.item)) + effectiveSpeed(b.item)) ||
     ((TYPE_RANK[a.item.type] ?? 9) - (TYPE_RANK[b.item.type] ?? 9)));
   const targets = []; const seen = new Set();
   const hostCount = new Map();
@@ -4023,9 +4133,16 @@ export function extractCatalogTestTargets(payload) {
     targets.push({ id, ref: `${code}.${i}`, host: hpParsed.host,
       port: hpParsed.port, pattern,
       name: item.display_name || "کانفیگ", country: code,
-      type: item.type || "other", speed_mbps: null });
+      type: item.type || "other",
+      alive: isIranQualified(item),
+      youtube_ok: item.youtube_ok === true,
+      https_ok: item.https_ok === true,
+      quality_band: qualityBand(item),
+      scanner_verified: scannerVerified(item),
+      speed_mbps: effectiveSpeed(item) >= 0
+        ? effectiveSpeed(item) : null });
   }
-  if (payload && typeof payload === "object") {
+  if (!aliveById && payload && typeof payload === "object") {
     testTargetsCache.set(payload, targets);
   }
   return targets;
@@ -4278,10 +4395,10 @@ details{margin:2px 0}summary{cursor:pointer;color:var(--acc);font-size:13px}
 <div id="phaseNote" class="phaseNote"></div></div></div>
 <div class="bar" role="progressbar" aria-label="پیشرفت تست" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="bar"><i id="barFill"></i></div></div>
 <div class="card" id="resultsCard" hidden><b>🏆 بهترین‌ها روی اینترنت تو (کیفیت اتصال)</b>
-<div class="phaseNote">عدد ms زمان اتصال مرورگر تو به سروره (DNS+TCP+TLS)، نه پینگ خام و نه سرعت دانلود.
+<div class="phaseNote">عدد ms زمان اتصال مرورگر تو به سروره (DNS+TCP+TLS)، نه پینگ v2ray و نه سرعت دانلود. رسیدن مرورگر به سرور ثابت نمی‌کنه تونل کار می‌کنه؛ فقط کانفیگ «✅ تأییدشده» (تونل+یوتیوب اسکنر + TLS تکراری از اینترنت تو) قابل اعتماده و بقیه ممکنه پینگ ندن.
 «TLS کامل ✅» یعنی اتصال امن واقعاً برقرار شد؛ «فقط پاسخ سرور ⚠️» یعنی سرور جواب داد ولی TLS کامل ثابت نشد و رتبه‌ش پایین‌تره.</div>
 <div id="results"></div></div>
-<div class="card" id="passedCard" hidden><b>✅ کانفیگ‌های قبول‌شده تست تو <span class="num" id="passedCount"></span></b>
+<div class="card" id="passedCard" hidden><b>کانفیگ‌های تست تو (تأییدشده اول، تأییدنشده جدا) <span class="num" id="passedCount"></span></b>
 <div class="phaseNote">لینک ساب همهٔ قبول‌شده‌ها رو داره و برای وارد کردن توی برنامه کافیه؛ کپی تکی هر کانفیگ هم اینجاست.</div>
 <div id="personalSub" class="muted" style="word-break:break-all"></div>
 <div id="passedList"></div></div>
@@ -4303,14 +4420,15 @@ function getInitData(){
  try{var h=new URLSearchParams(location.hash.replace(/^#/,''));return h.get('tgWebAppData')||'';}catch(e){return '';}
 }
 function fetchT(url,opts,ms){
- var c=new AbortController();var to=setTimeout(function(){c.abort();},ms||12000);
+ var c=new AbortController();var to=setTimeout(function(){
+  try{c.abort(new Error('timeout'));}catch(e){c.abort();}},ms||12000);
  opts=opts||{};opts.signal=c.signal;
  return fetch(url,opts).finally(function(){clearTimeout(to);});
 }
 async function loadBatch(){
  var res=null,lastErr=null;
  for(var i=0;i<3&&!res;i++){
-  try{res=await fetchT(API+'/api/test-batch?offset=0&limit=300',{cache:'no-store'},12000);
+  try{res=await fetchT(API+'/api/test-batch?offset=0&limit=150',{cache:'no-store'},12000);
    if(!res.ok)throw new Error('batch '+res.status);}
   catch(e){lastErr=e;res=null;
    $('exit').innerHTML='⏳ اتصال به سرور تست کند است؛ دوباره تلاش می‌کنم ('+(i+1)+' از ۳)…';
@@ -4365,18 +4483,31 @@ async function probeTarget(t){
  // host/port stay in the page only (for the refinement pass);
  // report() sends id/ref/pattern/outcome/quality fields only.
  var r={id:t.id,ref:t.ref||'',pattern:t.pattern,name:t.name,
-  country:t.country,type:t.type,host:t.host,port:t.port,sampleList:[]};
- var first=await probeOnce(t,1800,false);
+  country:t.country,type:t.type,host:t.host,port:t.port,sampleList:[],
+  scanner_alive:!!t.alive,youtube_ok:!!t.youtube_ok,
+  speed_mbps:t.speed_mbps,quality_band:t.quality_band,
+  scanner_verified:!!t.scanner_verified};
+ var first=await probeOnce(t,2500,false);
  r.sampleList.push(first);
  // "Answered" is weak evidence: confirm with a second (warm)
  // sample before it can pass or be saved. A resolved TLS
  // handshake is strong enough on its own for discovery.
  if(first.kind==='answered')
-  r.sampleList.push(await probeOnce(t,1800,true));
+  r.sampleList.push(await probeOnce(t,2500,true));
  return applyScore(r,false);
 }
+function isVerifiedLocal(r){
+ return !!(r.scanner_verified&&r.evidence==='tls'&&r.refined
+  &&r.successes>=3&&r.loss<=0.34&&r.score<=1100);}
+function personalSort(a,b){
+ var va=isVerifiedLocal(a)?0:1,vb=isVerifiedLocal(b)?0:1;
+ if(va!==vb)return va-vb;
+ var pa=a.pattern==='plain_domain_sni'?0:a.pattern==='plain_ip_no_sni'?1:2;
+ var pb=b.pattern==='plain_domain_sni'?0:b.pattern==='plain_ip_no_sni'?1:2;
+ if(pa!==pb)return pa-pb;
+ return storedScore(a)-storedScore(b);}
 function renderResults(okList){
- var top=okList.slice().sort(function(a,b){return storedScore(a)-storedScore(b);}).slice(0,50);
+ var top=okList.slice().sort(personalSort).slice(0,50);
  $('stBest').textContent=top.length?qualityLabelFa(storedScore(top[0])):'—';
  $('results').innerHTML=top.map(function(r,i){
   var cls=r.score<450?'ping':(r.score<1000?'ping mid':'ping slow');
@@ -4384,6 +4515,8 @@ function renderResults(okList){
   if(r.country)badges+='<span class="badge cc">'+esc(r.country)+'</span>';
   if(r.type||r.pattern)badges+='<span class="badge">'+esc(r.type||r.pattern)+'</span>';
   badges+='<span class="badge">'+(r.evidence==='tls'?'TLS کامل ✅':'فقط پاسخ سرور ⚠️')+'</span>';
+  badges+='<span class="badge">'+(isVerifiedLocal(r)?'✅ تأییدشده (تونل+یوتیوب+TLS)':r.scanner_verified?'⏳ کاندید تأیید (سنجش دقیق مونده)':'🟡 تأییدنشده — ممکنه تو v2ray پینگ نده')+'</span>';
+  if(r.youtube_ok)badges+='<span class="badge">▶️ یوتیوب ✅ اسکنر</span>';
   if(r.samples>1)badges+='<span class="badge">'+fa(r.successes)+'/'+fa(r.samples)+' سنجش موفق</span>';
   if(r.jitter>120)badges+='<span class="badge">نوسان '+fa(r.jitter)+'ms</span>';
   if(r.loss>0)badges+='<span class="badge">افت '+fa(Math.round(r.loss*100))+'٪</span>';
@@ -4416,7 +4549,9 @@ $('start').onclick=async function(){
   else doneCopy(false);
  };
  function renderPassed(){
- var list=Object.values(passedById).sort(function(a,b){return storedScore(a)-storedScore(b);});
+ var list=Object.values(passedById).sort(function(a,b){
+  var va=a.verified?0:1,vb=b.verified?0:1;
+  return va-vb||storedScore(a)-storedScore(b);});
  if(!list.length){$('passedCard').hidden=true;passedSig='';return;}
  // Skip identical re-renders: rebuilding up to ~100 config blocks
  // on every save chunk janks probing and wipes copy feedback.
@@ -4425,12 +4560,13 @@ $('start').onclick=async function(){
  $('passedCard').hidden=false;
  $('passedCount').textContent='('+fa(list.length)+' تا)';
  $('personalSub').innerHTML=personalSub
-  ?'🔗 لینک ساب فقط قبول‌شده‌های تو:<br><span dir="ltr">'+esc(personalSub)+'</span> '
+  ?'🔗 لینک ساب فقط تأییدشده‌های تو (تأییدنشده‌ها تو ساب نیستن چون ممکنه پینگ ندن):<br><span dir="ltr">'+esc(personalSub)+'</span> '
    +'<button class="copyBtn" data-copy="'+esc(personalSub)+'">کپی ساب</button>':'';
  $('passedList').innerHTML=list.map(function(x,i){
   return '<div class="passedRow"><b>'+fa(i+1)+'. '+esc(x.name||'کانفیگ')+'</b> '
    +'<span class="ok num">'+fa(x.ms)+'ms · '+esc(qualityLabelFa(storedScore(x)))
-   +(x.evidence==='tls'?' · TLS کامل ✅':x.evidence==='answered'?' · فقط پاسخ سرور ⚠️':'')+'</span> '
+   +(x.evidence==='tls'?' · TLS کامل ✅':x.evidence==='answered'?' · فقط پاسخ سرور ⚠️':'')
+   +(x.verified?' · ✅ تأییدشده':' · 🟡 تأییدنشده')+'</span> '
    +'<button class="copyBtn" data-copy="'+esc(x.config)+'">کپی کانفیگ</button>'
    +'<details><summary>مشاهدهٔ متن کانفیگ</summary>'
    +'<div class="cfg">'+esc(x.config)+'</div></details></div>';}).join('');
@@ -4496,15 +4632,46 @@ async function report(reports,isRetry,reportId){
   if(Date.now()-lastRender>=250)paintProgress();
  }
  try{
-  var prefetch=null;
-  function fetchBatch(off){
-   var p=fetchT(API+'/api/test-batch?offset='+off+'&limit=300',{cache:'no-store'},15000)
-    .then(function(res){return res.json();});
-   p.catch(function(){}); // awaited next round; no unhandled rejection if scan stops early
-   return p;
+  var skippedBatches=0;
+  async function fetchBatchRetry(off){
+   // Retry transient failures (incl. our own timeout abort);
+   // a single aborted fetch must never kill a long test run.
+   var lastErr=null;
+   for(var attempt=0;attempt<4;attempt++){
+    try{
+     var res=await fetchT(API+'/api/test-batch?offset='+off+'&limit=150',
+      {cache:'no-store'},20000);
+     if(!res.ok)throw new Error('batch '+res.status);
+     var data=await res.json();
+     if(!data||!Array.isArray(data.targets))throw new Error('batch shape');
+     return data;
+    }catch(e){lastErr=e;
+     $('status').textContent='⏳ گرفتن دسته بعدی کند شد؛ دوباره تلاش می‌کنم ('+(attempt+1)+' از ۴)… نتیجه‌های تا اینجا ذخیره شدن.';
+     if(attempt<3)await sleepMs(1000*(attempt+1));}
+   }
+   throw lastErr||new Error('batch');
   }
-  while(done<2000&&okList.length<100){
-   var b=await (prefetch||fetchBatch(offset));prefetch=null;
+  // Resume an interrupted run (same catalog, <30min old) instead
+  // of restarting from zero; stored results are already saved.
+  try{
+   var saved=JSON.parse(localStorage.getItem('muv2test-progress')||'null');
+   if(saved&&batch&&saved.generated_at===batch.generated_at
+      &&Date.now()-saved.at<1800000&&saved.offset>0&&saved.offset<2000){
+    offset=saved.offset;done=saved.done||0;
+    $('status').textContent='ادامه تست قبلی از کانفیگ '+fa(done)+' …';
+   }
+  }catch(e){}
+  while(done<2000&&okList.length<300){
+   var b=null;
+   try{b=await fetchBatchRetry(offset);}
+   catch(e){
+    // Skip this batch and resume with the next offset; keep
+    // every result collected so far and still refine them.
+    skippedBatches++;offset+=150;
+    $('status').textContent='⚠️ یک دسته کانفیگ نیومد و رد شد؛ تست با دسته بعدی ادامه داره و نتیجه‌های قبلی ذخیره شدن.';
+    if(offset>=2000||(scanTotal&&offset>=scanTotal))break;
+    continue;
+   }
    if(b.exit&&b.exit.country&&b.exit.country!=='IR'){
     await reportChain;
     $('status').innerHTML='<span class="bad">⚠️ خروجی تو ایران نیست (VPN روشنه؟)؛ تست شروع نشد. VPN رو خاموش کن و دوباره امتحان کن.</span>';
@@ -4512,32 +4679,27 @@ async function report(reports,isRetry,reportId){
    var targets=b.targets||[];if(!targets.length)break;
    scanTotal=Math.min(b.total||targets.length,2000);
    $('total').textContent=fa(scanTotal);
-   // Fetch the next batch while this one probes (catalog is
-   // cached server-side) instead of idling between batches.
-   if(b.next_offset!=null)prefetch=fetchBatch(b.next_offset);
    var reports=[];var idx=0;
    async function worker(slot){
-    // Stagger the first burst: simultaneous TLS handshakes
-    // contend on mobile CPU/radio and inflate the first samples
-    // (the most promising targets). 10-wide is the compromise
-    // between timing distortion and total scan time.
-    if(slot)await sleepMs(slot*15);
+    if(slot)await sleepMs(slot*20);
     while(idx<targets.length){
-     if(done>=2000||okList.length>=100)break;
-     var t=targets[idx++];done++; // claim caps before awaiting
-     // Hidden page => throttled timers/radio => false timeouts.
+     if(done>=2000||okList.length>=300)break;
+     var t=targets[idx++];done++;
      while(document.hidden)await sleepMs(500);
      var r=await probeTarget(t);reports.push(r);
      if(r.outcome==='ok')okList.push(r);
      schedulePaint();
-     if(reports.length>=50)queueReport(reports.splice(0,reports.length));
+     if(reports.length>=25)queueReport(reports.splice(0,reports.length));
     }
    }
-   var workers=[];for(var i=0;i<Math.min(10,targets.length);i++)workers.push(worker(i));
+   var workers=[];for(var i=0;i<Math.min(6,targets.length);i++)workers.push(worker(i));
    await Promise.all(workers);
    if(reports.length)queueReport(reports.splice(0,reports.length));
    paintProgress();
-   $('status').textContent='تا اینجا '+fa(done)+' تست، '+fa(okList.length)+' قبول'+(personal?'، ذخیره‌شده: '+fa(stored):'')+' — '+fa(Math.round((Date.now()-startedAt)/1000))+' ثانیه گذشته…';
+   try{localStorage.setItem('muv2test-progress',JSON.stringify(
+    {generated_at:b.generated_at,offset:b.next_offset||offset,
+     done:done,at:Date.now()}));}catch(e){}
+   $('status').textContent='تا اینجا '+fa(done)+' تست، '+fa(okList.length)+' کاندید'+(personal?'، ذخیره‌شده: '+fa(stored):'')+' — '+fa(Math.round((Date.now()-startedAt)/1000))+' ثانیه گذشته…';
    if(b.next_offset==null)break;offset=b.next_offset;
   }
   paintProgress();
@@ -4555,7 +4717,10 @@ async function report(reports,isRetry,reportId){
    // of survivors let a 1-of-3 target keep its one fast time).
    // A target that fails refinement is demoted here and in
    // the store (refined failure report), not kept as a pass.
-   var top=okList.slice().sort(function(a,b){return storedScore(a)-storedScore(b);}).slice(0,40);
+   var top=okList.slice().sort(function(a,b){
+    var ca=a.scanner_verified&&a.evidence==='tls'?0:a.scanner_verified?1:a.evidence==='tls'?2:3;
+    var cb=b.scanner_verified&&b.evidence==='tls'?0:b.scanner_verified?1:b.evidence==='tls'?2:3;
+    return ca-cb||personalSort(a,b);}).slice(0,60);
    $('start').textContent='⏳ سنجش دقیق‌تر…';
    $('phaseNote').textContent='مرحلهٔ ۲ از ۲: سنجش پایداری '+fa(top.length)+' تای برتر — هر کدوم دو بار دیگه تست می‌شه؛ ناپایدارها از لیست قبول‌شده حذف می‌شن.';
    var refineDone=0;
@@ -4566,7 +4731,7 @@ async function report(reports,isRetry,reportId){
      while(ridx<top.length){
       var r=top[ridx++];
       while(document.hidden)await sleepMs(500);
-      r.sampleList.push(await probeOnce(r,1800,true));
+      r.sampleList.push(await probeOnce(r,2500,true));
       refineDone++;
       $('status').textContent='سنجش دقیق‌تر: '+fa(refineDone)+' از '+fa(top.length*2)+' …';
       var rpct=Math.round(refineDone*100/(top.length*2));
@@ -4597,13 +4762,16 @@ async function report(reports,isRetry,reportId){
   paintProgress();
   $('barFill').style.width='100%';$('ringTxt').textContent='۱۰۰٪';
   $('ringFg').style.strokeDashoffset='0';
-  var best=okList.length?okList.slice().sort(function(a,b){return storedScore(a)-storedScore(b);})[0]:null;
+  try{localStorage.removeItem('muv2test-progress');}catch(e){}
+  var verifiedCount=okList.filter(isVerifiedLocal).length;
+  var best=okList.length?okList.slice().sort(personalSort)[0]:null;
   var head='✅ تموم شد! '+fa(done)+' تست در '+fa(Math.max(1,Math.round((Date.now()-startedAt)/1000)))+' ثانیه'
    +(best?'، بهترین کیفیت اتصال: '+qualityLabelFa(best.score)+' ('+fa(best.ms)+'ms)':'، هیچ کانفیگی قبول نشد')
-   +(okList.length>=100?' (به سقف ۱۰۰ قبول رسید و بقیه تست نشد)':'')+'. ';
+   +(skippedBatches?' ('+fa(skippedBatches)+' دسته به‌خاطر خطای شبکه رد شد)':'')
+   +' — تأییدشده واقعی: '+fa(verifiedCount)+' تا؛ بقیه تأییدنشده‌ان و ممکنه تو v2ray پینگ ندن. ';
   $('status').innerHTML=esc(head)+(saveFailed
    ?'<span class="bad">⚠️ ذخیرهٔ بخشی از نتیجه‌ها ناموفق بود؛ دوباره تست بگیر تا لیستت کامل بشه. </span>':'')+(personal
-   ?fa(stored)+' کانفیگ قبول‌شده ذخیره شد و پایین همین صفحه با دکمه کپی و لینک ساب اومده؛ توی ربات هم دکمه «۵۰ تای برتر اینترنت من» همونا رو می‌فرسته.'
+   ?fa(stored)+' کانفیگ ذخیره شد؛ فقط تأییدشده‌ها توی ساب شخصی‌ان و توی ربات دکمه «۵۰ تای برتر اینترنت من» تأییدشده‌ها رو اول و تأییدنشده‌ها رو جدا می‌فرسته.'
    :(authNote==='token_expired'?'ولی لینک تستت منقضی شده بود و نتیجه شخصی ذخیره نشد؛ توی ربات /start رو بزن تا دکمه تست تازه بشه و دوباره تست بگیر.':'آمار کلی ثبت شد. برای لیست شخصی، این صفحه رو از دکمه «تست از اینترنت من» داخل ربات باز کن.'));
  }catch(e){await reportChain;$('status').innerHTML='<span class="bad">خطا در تست ('+esc(e&&e.message||e)+')؛ دوباره امتحان کن.</span>';}
  $('start').textContent='🔄 تست دوباره';$('start').disabled=false;running=false;batch=null;
@@ -4631,19 +4799,33 @@ export async function handleTestBatch(request, env, fetchImpl = fetch) {
   const limit = Math.min(500, Math.max(1,
     Number.isFinite(parsedLimit) ? parsedLimit : 300));
   try {
-    const catalog = await fetchCatalog(env, fetchImpl);
-    let all = extractCatalogTestTargets(catalog);
+    const [catalog, alivePayload] = await Promise.all([
+      fetchCatalog(env, fetchImpl),
+      fetchAliveCatalog(env, fetchImpl).catch(() => ({ items: [] }))]);
+    const aliveById = new Map();
+    for (const i of alivePayload.items || []) {
+      if (!aliveById.has(itemId(i))) aliveById.set(itemId(i), i);
+      if (i?.id && !aliveById.has(String(i.id))) {
+        aliveById.set(String(i.id), i);
+      }
+    }
+    let all = extractCatalogTestTargets(catalog, aliveById);
     if (!all.length) {
-      const payload = await fetchAliveCatalog(env, fetchImpl);
-      all = extractTestTargets(payload, 2000);
+      all = extractTestTargets(alivePayload, 2000);
     }
     const targets = all.slice(offset, offset + limit);
     return Response.json({ targets, exit, total: all.length, offset,
       next_offset: offset + targets.length < all.length
         ? offset + targets.length : null,
       generated_at: catalog.generated_at || null }, { headers: CORS });
-  } catch { return Response.json({ targets: [], exit, total: 0,
-    offset, next_offset: null }, { headers: CORS }); }
+  } catch {
+    // 503 (not empty 200): the page retries this batch, then
+    // skips it and resumes with the next offset instead of
+    // ending the whole test and losing the run.
+    return Response.json({ targets: [], exit, total: 0, offset,
+      next_offset: null, error: "catalog_unavailable" },
+      { status: 503, headers: CORS });
+  }
 }
 
 export async function handleTestReport(request, env, fetchImpl = fetch) {
@@ -4704,14 +4886,20 @@ export async function handleTestReport(request, env, fetchImpl = fetch) {
         if (!r.ref) return r;
         const item = resolveCatalogRef(catalog, r.ref, r.id);
         if (!item) return r;
-        const base = { ...r, pattern: configPattern(item) };
+        const base = { ...r, pattern: configPattern(item),
+          scanner_alive: isIranQualified(item),
+          youtube_ok: item.youtube_ok === true,
+          https_ok: item.https_ok === true,
+          quality_band: qualityBand(item),
+          speed_mbps: effectiveSpeed(item) >= 0
+            ? effectiveSpeed(item) : null };
         return r.outcome === "ok" ? { ...base, config: item.config,
           name: item.display_name || "", country: item.country_code || "",
           type: item.type || "" } : base;
       });
     } catch { /* ids still stored; catalog join fallback in bot */ }
   }
-  if (reports.some((r) => r.outcome === "ok" && !r.config)) {
+  if (reports.some((r) => r.outcome === "ok")) {
     try {
       const payload = await fetchAliveCatalog(env, fetchImpl);
       const byId = new Map();
@@ -4720,12 +4908,21 @@ export async function handleTestReport(request, env, fetchImpl = fetch) {
         if (i?.id) byId.set(String(i.id), i);
       }
       reports = reports.map((r) => {
-        if (r.outcome !== "ok" || r.config) return r;
+        if (r.outcome !== "ok") return r;
         const item = byId.get(r.id);
-        return item ? { ...r, config: item.config,
+        return item ? { ...r, config: r.config || item.config,
           pattern: configPattern(item),
-          name: item.display_name || "", country: item.country_code || "",
-          type: item.type || item.pattern || "" } : r;
+          scanner_alive: isIranQualified(item) || r.scanner_alive,
+          youtube_ok: item.youtube_ok === true || r.youtube_ok,
+          https_ok: item.https_ok === true || r.https_ok,
+          quality_band: Math.min(qualityBand(item),
+            r.quality_band ?? 9),
+          speed_mbps: Math.max(effectiveSpeed(item),
+            r.speed_mbps ?? -1) >= 0
+            ? Math.max(effectiveSpeed(item), r.speed_mbps ?? -1) : null,
+          name: r.name || item.display_name || "",
+          country: r.country || item.country_code || "",
+          type: r.type || item.type || item.pattern || "" } : r;
       });
     } catch { /* keep id-only */ }
   }
@@ -4780,6 +4977,13 @@ export async function handleTestReport(request, env, fetchImpl = fetch) {
                            .map((r) => ({ id: r.id, ms: r.ms,
                              score: r.score, evidence: r.evidence,
                              pattern: r.pattern, config: r.config,
+                             scanner_alive: Boolean(r.scanner_alive),
+                             youtube_ok: Boolean(r.youtube_ok),
+                             speed_mbps: r.speed_mbps ?? null,
+                             quality_band: r.quality_band ?? null,
+                             refined: Boolean(r.refined),
+                             successes: r.successes, loss: r.loss,
+                             verified: isVerifiedPersonal(r),
                              name: r.name || "", country: r.country || "",
                              type: r.type || "" })) : [] },
                        { status: res.ok ? 200 : 502, headers: CORS });

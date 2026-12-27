@@ -84,6 +84,9 @@ import {
   effectiveSpeed,
   speedIsCapped,
   MAX_REPORTED_MBPS,
+  isVerifiedPersonal,
+  scannerVerified,
+  myTop50Layout,
 } from "../telegram_webhook/worker.js";
 import { createHmac } from "node:crypto";
 
@@ -566,7 +569,9 @@ console.log("countries/feedback/status tests passed");
   assert.equal(targets.length, 1);
   assert.deepEqual(targets[0], { id: "abc123", host: "example.com", port: 9443,
     pattern: "plain_domain_sni", name: "فنلاند 1", country: "",
-    type: "plain_domain_sni", speed_mbps: 42.5 });
+    type: "plain_domain_sni", alive: false, youtube_ok: false,
+    https_ok: false, quality_band: 2, scanner_verified: false,
+    speed_mbps: 42.5 });
   assert.ok(!JSON.stringify(targets).includes("uuid-secret"));
   assert.ok(!JSON.stringify(targets).includes("vless://"));
   const many = extractTestTargets({ items: Array.from({ length: 600 },
@@ -757,7 +762,7 @@ console.log("test-target tests passed");
   assert.match(page, /MTProto/);
   assert.match(page, /Telegram\.WebApp\.initData/);
   assert.match(page, /Math\.min\(10/);
-  assert.match(page, /probeOnce\(t,1800/);
+  assert.match(page, /probeOnce\(t,2500/);
   assert.doesNotMatch(page, /ms<1800\?'ok'/);
   assert.match(page, /test-batch\?offset=/);
   assert.match(page, /barFill/);
@@ -929,7 +934,13 @@ console.log("vmess/catalog tests passed");
     get: async (k) => storage.get(k), put: async (k, v) => storage.set(k, v) } });
   const userHash = await hashUserId(456, "wh-secret");
   storage.set(`user:${userHash}`, { top: [
-    { id: "x1", ms: 50, config: "vless://55555555-5555-4555-8555-555555555555@mine.example.com:443#m" }] });
+    { id: "x1", ms: 300, score: 320, evidence: "tls", refined: true,
+      successes: 3, loss: 0, scanner_alive: true, youtube_ok: true,
+      speed_mbps: 8, quality_band: 0,
+      config: "vless://55555555-5555-4555-8555-555555555555@mine.example.com:443#m" },
+    { id: "x2", ms: 40, score: 100, evidence: "answered", refined: true,
+      successes: 3, loss: 0,
+      config: "vless://55555555-5555-4555-8555-555555555555@weak.example.com:443#w" }] });
   const env3 = { TELEGRAM_WEBHOOK_SECRET: "wh-secret",
     PROXY_STORE: { idFromName: () => "id", get: () => ({
       fetch: (url, options = {}) => store.fetch(new Request(url, options)) }) } };
@@ -938,8 +949,9 @@ console.log("vmess/catalog tests passed");
   const mineRes = await handleSubscription(
     new Request(`https://x/sub/mine/${token}`), env3);
   assert.equal(mineRes.headers.get("x-config-count"), "1");
-  assert.ok(Buffer.from(await mineRes.text(), "base64").toString()
-    .includes("mine.example.com"));
+  const mineBody = Buffer.from(await mineRes.text(), "base64").toString();
+  assert.ok(mineBody.includes("mine.example.com"));
+  assert.ok(!mineBody.includes("weak.example.com")); // unconfirmed excluded
   const badRes = await handleSubscription(
     new Request("https://x/sub/mine/bad"), env3);
   assert.equal(badRes.status, 404);
@@ -1023,8 +1035,9 @@ console.log("session-token/catalog-fallback tests passed");
     alive_pool: [
       { id: "a1", alive: true, country_code: "DE", display_name: "DE 1",
         protocol: "vless", transport: "tcp", security: "tls",
-        pattern: "plain_domain_sni",
-        config: "vless://11111111-1111-4111-8111-111111111111@de.example.com:443#d" },
+        pattern: "plain_domain_sni", youtube_ok: true, https_ok: true,
+        sustained_mbps: 8, quality_band: 0,
+        config: "vless://11111111-1111-4111-8111-111111111111@de.example.com:443?security=tls&type=tcp&sni=de.example.com#d" },
       { id: "a2", alive: true, country_code: "US", display_name: "US 1",
         protocol: "vless", transport: "tcp", security: "reality",
         pattern: "reality_tcp",
@@ -1060,7 +1073,8 @@ console.log("session-token/catalog-fallback tests passed");
   const reportReq = new Request("https://x/api/test-report", { method: "POST",
     body: JSON.stringify({ token, reports: batch.targets.map((t, i) => ({
       id: t.id, ref: t.ref, pattern: t.pattern,
-      outcome: i === 0 ? "ok" : "timeout", ms: 268 })) }) });
+      outcome: i === 0 ? "ok" : "timeout", ms: 268,
+      evidence: "tls", successes: 3, refined: true, loss: 0 })) }) });
   reportReq.cf = { country: "IR", asn: 58224 };
   const report = await (await handleTestReport(reportReq, envF, flowFetch)).json();
   assert.equal(report.personal, true);
@@ -1743,7 +1757,10 @@ console.log("qa2 unit regressions passed");
   assert.equal((await single(5)).action, "single_missing");
 
   // Personal sub tolerates a trailing slash.
-  storage.set(`user:${userHash}`, { top: [{ id: "cfgX", ms: 10,
+  storage.set(`user:${userHash}`, { top: [{ id: "cfgX", ms: 300,
+    score: 320, evidence: "tls", refined: true, successes: 3, loss: 0,
+    scanner_alive: true, youtube_ok: true, speed_mbps: 8,
+    quality_band: 0,
     ts: Date.now(), config: "vless://77777777-7777-4777-8777-777777777777@personal.example.com:443#p" }] });
   const tok = await personalSubToken(envS, userHash,
     Math.floor(Date.now() / 1000) + 3600);
@@ -2282,7 +2299,7 @@ console.log("configPattern tests passed");
   const page = testPageHtml();
   assert.match(page, /function classifyProbeSample/);
   assert.match(page, /function scoreProbeSamples/);
-  assert.match(page, /slice\(0,40\)/); // refine top 40 by score
+  assert.match(page, /slice\(0,60\)/); // refine top 60, verified-capable first
   assert.match(page, /failedChunks/); // save retry, not silent drop
   assert.doesNotMatch(page, /outcome=ms</);
   const script = page.slice(page.lastIndexOf("<script>") + 8,
@@ -2529,9 +2546,9 @@ console.log("proxy diagnostics/reserve/ordering tests passed");
   assert.equal(qualityBand({ speed_mbps: 6,
     speed_status: "ok" }), 2);
 
-  // Top50 keeps the scanner's tier/score order: fast plain beats
-  // slow Telegram plain (TG is not ahead of throughput) and a
-  // band-0 Reality does not head decent plain.
+  // Top50: plain tier first; inside it YouTube-verified before
+  // non-YouTube (user's YouTube failure), then scanner score;
+  // a band-0 Reality does not head decent plain.
   const pool = [
     { id: "tg-slow", config: cfg("a.example.com"), alive: true,
       pattern: "plain_domain_sni", source: "TG:x", speed_mbps: 2.1,
@@ -2551,7 +2568,7 @@ console.log("proxy diagnostics/reserve/ordering tests passed");
       recommendation_tier: 0, quality_score: 40 },
   ];
   assert.deepEqual(sortTop50Items(pool).map((i) => i.id),
-    ["fast", "plain-decent", "tg-slow", "reality-band0"]);
+    ["fast", "tg-slow", "plain-decent", "reality-band0"]);
   // Fallback tier derivation (old payload, no tier/score):
   // proven-strong non-plain rises to 1.75, weak sinks to 9.
   assert.equal(recommendationTier({ pattern: "reality_tcp",
@@ -2776,3 +2793,66 @@ console.log("round3 implicit SNI pattern tests passed");
   assert.match(status, /ساب گیت‌هاب: همه 11000، زنده 180/);
 }
 console.log("round4 sources/ui tests passed");
+
+// --- verified-only personal list + batch resilience ---
+{
+  const item = { config: "vless://u@de.example.com:443?security=tls&type=tcp&sni=de.example.com#x",
+    display_name: "verified-de", alive: true, youtube_ok: true,
+    https_ok: true, sustained_mbps: 8, quality_band: 0,
+    pattern: "plain_domain_sni" };
+  assert.equal(scannerVerified(item), true);
+  const good = { item, ms: 320, score: 340, evidence: "tls",
+    pattern: "plain_domain_sni", refined: true, successes: 3, loss: 0 };
+  assert.equal(isVerifiedPersonal(good, item), true);
+  // Browser-only / answered / unrefined / no-YouTube never verified.
+  assert.equal(isVerifiedPersonal({ ...good, evidence: "answered" }, item), false);
+  assert.equal(isVerifiedPersonal({ ...good, refined: false }, item), false);
+  assert.equal(isVerifiedPersonal({ ...good, successes: 1 }, item), false);
+  assert.equal(isVerifiedPersonal(good, { ...item, youtube_ok: false }), false);
+  assert.equal(isVerifiedPersonal(good, { ...item, alive: false }), false);
+  const weak = { item: { ...item, display_name: "weak-fast",
+      alive: false, youtube_ok: false, sustained_mbps: null },
+    ms: 40, score: 120, evidence: "answered",
+    pattern: "ss", refined: true, successes: 3, loss: 0 };
+  const layout = myTop50Layout([weak, good]);
+  assert.deepEqual(layout.list.map((e) => e.item.display_name),
+    ["verified-de", "weak-fast"]); // verified first despite slower ms
+  const msgs = formatMyTop50Messages([weak, good]);
+  assert.match(msgs[0], /1 کانفیگ تأییدشده/);
+  assert.match(msgs.join("\n"), /تأییدنشده‌ها — ممکنه پینگ ندن/);
+  assert.ok(msgs.join("\n").indexOf("verified-de")
+    < msgs.join("\n").indexOf("weak-fast"));
+  // No verified at all: honest header, not a fake top list.
+  assert.match(formatMyTop50Messages([weak])[0],
+    /هنوز هیچ کانفیگ تأییدشده‌ای نداری/);
+
+  // Page: batch fetch retries, skips a dead batch, resumes, and
+  // never prefetches with a short timeout that aborts mid-run
+  // (the "signal is aborted" after 100+ tests bug).
+  const page = testPageHtml();
+  assert.match(page, /fetchBatchRetry/);
+  assert.match(page, /attempt<4/);
+  assert.match(page, /skippedBatches\+\+;offset\+=150/);
+  assert.match(page, /muv2test-progress/);
+  assert.doesNotMatch(page, /prefetch/);
+  assert.match(page, /تأییدنشده — ممکنه تو v2ray پینگ نده/);
+  const script = page.slice(page.lastIndexOf("<script>") + 8,
+    page.lastIndexOf("</script>"));
+  new Function(script);
+
+  // Simulated long run of the batch loop logic: batch 2 fails
+  // all retries -> skipped; later batches still processed and
+  // earlier results kept.
+  {
+    const batches = { 0: ["a", "b"], 150: null, 300: ["c"] };
+    const got = []; let offset = 0; let skipped = 0;
+    while (offset <= 300) {
+      const b = batches[offset];
+      if (!b) { skipped++; offset += 150; continue; }
+      got.push(...b); offset += 150;
+    }
+    assert.deepEqual(got, ["a", "b", "c"]);
+    assert.equal(skipped, 1);
+  }
+}
+console.log("verified-personal + batch-resilience tests passed");

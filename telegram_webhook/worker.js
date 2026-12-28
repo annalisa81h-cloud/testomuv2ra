@@ -39,7 +39,8 @@
 // Durable Object; the proxy button serves the stored list instantly.
 
 const CALLBACK_DATA = "top10";
-const BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر";
+const BUTTON_TEXT = "ساب همه کانفیگ‌ها";
+const LEGACY_BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر";
 const PROXY_BUTTON_TEXT = "پروکسی";
 const TOP50_BUTTON_TEXT = "۵۰ کانفیگ";
 const MYTOP50_BUTTON_TEXT = "۵۰ تای برتر اینترنت من";
@@ -48,14 +49,20 @@ const TYPES_BUTTON_TEXT = "نوع کانفیگ";
 const TEST_BUTTON_TEXT = "تست از اینترنت من";
 const DEFAULT_TEST_PAGE_URL = "https://iran-config-scanner-bot.annalisa81h.workers.dev/test";
 const COUNTRY_CODES = ["US","GB","DE","FR","FI","NL","CA","SE","CH","TR"];
-export const PROXY_CHANNELS = ["lazzzyturtle", "iMTProto", "iRoProxy",
-  "proxy_teIegram", "telmtproto", "Myporoxy", "mtp_roto",
-  "ProxyMTProto_tel",
-  // Already-known Iran proxy/config channels from the scanner's
-  // source list (run_scan.py): weight 1, they only deepen the
-  // candidate pool when the proven channels post too few proxies.
-  "IranProxyPlus", "mtproxy_lists", "MTproxy22_v2ray", "axproxy",
-  "meliproxyy"];
+export const PROXY_CHANNELS = ["lazzzyturtle",
+  // میلاد's 10 named daily proxy channels (2026-12-29), verified
+  // active with proxy links in public preview the same night.
+  "TelMTProto", "ProxyMTProto", "iRoProxy", "Myporoxy",
+  "darkproxy", "proxymtprotoir", "PinkProxy", "proxy_teIegram",
+  "webproxy", "mtproxy_lists"];
+// GitHub-hosted MTProto proxy lists feeding the same Iran test
+// pipeline (candidates only; nothing is served untested).
+export const PROXY_LIST_SOURCES = [
+  { id: "radikal_ir", url: "https://raw.githubusercontent.com/0xRadikal/Free-Telegram-Proxy/main/countries/IR.txt" },
+  { id: "radikal_top100", url: "https://raw.githubusercontent.com/0xRadikal/Free-Telegram-Proxy/main/top100.txt" },
+  { id: "argh94_proxy", url: "https://raw.githubusercontent.com/Argh94/telegram-proxy-scraper/main/proxy.txt" },
+  { id: "zakky_ir", url: "https://zakky8.github.io/mtproto-proxy-pro/by_country/IR.txt" },
+];
 // Field results: most working proxies came from lazzzyturtle, and
 // already-confirmed previous/reserve proxies are the cheapest
 // source of a full list, so those two dominate candidate order.
@@ -64,8 +71,11 @@ export const PROXY_CHANNELS = ["lazzzyturtle", "iMTProto", "iRoProxy",
 // the proven channels (3) and newer channels (1) still represented
 // for pool depth/diversity. "__previous" is the stored list +
 // reserve being re-probed.
-export const PROXY_CHANNEL_WEIGHTS = { lazzzyturtle: 20, iMTProto: 3,
-  iRoProxy: 3, __previous: 20 };
+export const PROXY_CHANNEL_WEIGHTS = { lazzzyturtle: 40,
+  TelMTProto: 6, ProxyMTProto: 6, iRoProxy: 4, proxymtprotoir: 4,
+  Myporoxy: 3, darkproxy: 3, PinkProxy: 3, proxy_teIegram: 3,
+  webproxy: 2, mtproxy_lists: 2, radikal_ir: 4, zakky_ir: 4,
+  radikal_top100: 3, argh94_proxy: 2, __previous: 40 };
 export const PROXY_CANDIDATE_LIMIT = 140;
 // Globalping counts one "test" per probe: unauthenticated budget is
 // 250 tests/hour per IP (500 with a free account token). Live
@@ -119,8 +129,8 @@ const SEED_PROXIES = null;
 export const BOT_COMMANDS = [
   { command: "test", description: "📶 تست از اینترنت من" },
   { command: "mine", description: "🏆 کانفیگ‌های قبول‌شده اینترنت من" },
-  { command: "top50", description: "🔥 ۵۰ کانفیگ برتر" },
-  { command: "configs", description: "⭐ ۱۰ کانفیگ برتر" },
+  { command: "configs", description: "🔗 ساب همه کانفیگ‌ها" },
+  { command: "revokesub", description: "♻️ باطل کردن لینک ساب شخصی" },
   { command: "countries", description: "🌍 کانفیگ بر اساس کشور" },
   { command: "types", description: "🧩 نوع کانفیگ (Reality/TCP/…)" },
   { command: "proxy", description: "🔌 پروکسی تلگرام" },
@@ -137,6 +147,16 @@ export async function setupBotMenu(env, fetchImpl = fetch, chatId = null) {
       await telegram(env, "setMyCommands",
         { commands: BOT_COMMANDS }, fetchImpl);
       if (fetchImpl === fetch) botMenuSetupAt = Date.now();
+    }
+    // /users is owner-only: register it only in the owner's chat
+    // scope so friends never see it in their command menu.
+    const ownerId = configuredAdminId(env);
+    if (ownerId && String(chatId) === ownerId) {
+      await telegram(env, "setMyCommands", {
+        commands: [...BOT_COMMANDS,
+          { command: "users", description: "👥 کاربرهای ربات (فقط تو)" }],
+        scope: { type: "chat", chat_id: Number(ownerId) },
+      }, fetchImpl);
     }
   } catch { ok = false; }
   try {
@@ -167,9 +187,9 @@ export function replyKeyboard(env = {}, testUrl = "") {
   return {
     // Primary action full-width first; related lists paired below.
     keyboard: [[testButton],
-               [{ text: BUTTON_TEXT }, { text: TOP50_BUTTON_TEXT }],
-               [{ text: MYTOP50_BUTTON_TEXT }, { text: PROXY_BUTTON_TEXT }],
-               [{ text: COUNTRIES_BUTTON_TEXT }, { text: TYPES_BUTTON_TEXT }]],
+               [{ text: BUTTON_TEXT }, { text: PROXY_BUTTON_TEXT }],
+               [{ text: MYTOP50_BUTTON_TEXT }, { text: COUNTRIES_BUTTON_TEXT }],
+               [{ text: TYPES_BUTTON_TEXT }]],
     resize_keyboard: true,
     is_persistent: true,
     input_field_placeholder: "یه دکمه رو انتخاب کن…",
@@ -208,7 +228,8 @@ export async function replyKeyboardForUser(env, userId, chatId = null) {
 const FEEDBACK_PATTERNS = new Set([
   "plain_domain_sni", "plain_ip_no_sni", "reality_tcp",
   "reality_other", "tls_transport", "tls_other", "ss", "other",
-  ...PROXY_CHANNELS, "unknown",
+  ...PROXY_CHANNELS, ...PROXY_LIST_SOURCES.map((x) => x.id),
+  "unknown",
 ]);
 
 export function feedbackKeyboard(listType, pattern) {
@@ -1181,8 +1202,21 @@ export async function handleSubscription(request, env, fetchImpl = fetch) {
   if (mine) {
     let token = "";
     try { token = decodeURIComponent(mine[1]); } catch { /* 404 below */ }
-    const userHash = await verifyPersonalSubToken(env, token);
-    if (!userHash) return new Response("Not found", { status: 404 });
+    const verified = await verifyPersonalSubTokenFull(env, token);
+    if (!verified) return new Response("Not found", { status: 404 });
+    const userHash = verified.userHash;
+    const state = await personalSubState(env, userHash, "hit");
+    if (state.version !== verified.version) {
+      return new Response("This subscription link was revoked. Get a new one from the bot.", {
+        status: 410, headers: { "content-type": "text/plain; charset=utf-8",
+          "cache-control": "private, no-store" } });
+    }
+    if (state.limited) {
+      return new Response("Too many subscription updates. Try again in a minute.", {
+        status: 429, headers: { "content-type": "text/plain; charset=utf-8",
+          "retry-after": String(state.retry_after || 60),
+          "cache-control": "private, no-store" } });
+    }
     const stored = await getUserResults(env, userHash);
     const cutoff = Date.now() - 14 * 24 * 3600 * 1000;
     const items = [...(stored?.top || [])]
@@ -1815,7 +1849,7 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
   if (passing.length > 10) {
     const cutoff = passing[9].score - 15;
     let reserves = 0;
-    for (const channel of PROXY_CHANNELS.slice(1)) {
+    for (const channel of [...PROXY_CHANNELS.slice(1), ...PROXY_LIST_SOURCES.map((x) => x.id)]) {
       if (reserves >= 3) break;
       const best = passing.find((p) => p.channel === channel);
       if (best && best.score >= cutoff) { take(best, 2); reserves += 1; }
@@ -1854,7 +1888,9 @@ export function formatProxyMessages(result) {
       : "📭 از آخرین پروکسی‌های کانال‌ها هیچ‌کدوم از پروب‌های ایران تأیید نشدن.\nبعداً دوباره «پروکسی» رو بزن."];
   }
   const age = proxyAgeText(result.generated_at);
-  const messages = [`🔌 <b>${items.length} پروکسی تأییدشده از ایران</b>${age ? `\n${age}` : ""}\nروی هر لینک بزن تا در تلگرام وصل بشه:`];
+  const faNum = (x) => String(x).replace(/\d/g,
+    (d) => "۰۱۲۳۴۵۶۷۸۹"[Number(d)]);
+  const lines = [`🔌 <b>${faNum(items.length)} پروکسی تأییدشده از ایران</b>${age ? `\n${age}` : ""}\nروی «پروکسی» بزن تا در تلگرام وصل بشه:`];
   items.forEach((p, i) => {
     const latencies = [p.tcp?.latency, p.tcp2?.latency]
       .map((x) => finiteNumberOrNull(x)).filter((x) => x != null && x >= 0);
@@ -1866,19 +1902,21 @@ export function formatProxyMessages(result) {
     const rounds = p.tcp2?.tested
       ? `${num(p.tcp?.ok)}/${num(p.tcp?.tested)} + تأیید دوباره ${num(p.tcp2.ok)}/${num(p.tcp2.tested)}`
       : `${num(p.tcp?.ok)}/${num(p.tcp?.tested)}`;
-    messages.push(`<b>${i + 1}.</b> 🇮🇷✅ ${rounds} ${p.iranScope === "any" ? "پروب ایران" : "پروب خانگی ایران"}${latency}${tls} — @${escapeHtml(p.channel)}\n<a href="${escapeHtml(p.link)}">اتصال پروکسی ${i + 1}</a>`);
+    const src = PROXY_CHANNELS.includes(p.channel)
+      ? `@${escapeHtml(p.channel)}` : escapeHtml(p.channel);
+    lines.push(`<a href="${escapeHtml(p.link)}">پروکسی ${faNum(i + 1)}</a> — 🇮🇷✅ ${rounds} ${p.iranScope === "any" ? "پروب ایران" : "پروب خانگی ایران"}${latency}${tls} — ${src}`);
   });
   const carried = items.filter((p) => p.carried).length;
   if (carried) {
-    messages.push(`♻️ ${carried} تای آخر از لیست قبلی موندن تا لیست کوچیک نشه؛ تازه‌تست‌شده‌ها اولن.`);
+    lines.push(`♻️ ${faNum(carried)} تای آخر از لیست قبلی موندن تا لیست کوچیک نشه؛ تازه‌تست‌شده‌ها اولن.`);
   } else if (items.length < 10) {
-    messages.push(`فقط ${items.length} پروکسی از تست ایران رد شدن؛ با پروکسی فیلترشده پرش نکردم.`);
+    lines.push(`فقط ${faNum(items.length)} پروکسی از تست ایران رد شدن؛ با پروکسی فیلترشده پرش نکردم.`);
   }
-  return messages;
+  return [lines.join("\n")];
 }
 
-const PROXY_CHANNEL_PAGES = { lazzzyturtle: 8, iMTProto: 4,
-  iRoProxy: 4, proxy_teIegram: 4 };
+const PROXY_CHANNEL_PAGES = { lazzzyturtle: 8, TelMTProto: 4,
+  ProxyMTProto: 4, iRoProxy: 4, proxy_teIegram: 4 };
 // Per-channel fetch diagnostics are part of the refresh attempt
 // record: a channel yielding 0 because t.me throttled it must be
 // distinguishable from a channel that simply posted no proxies
@@ -1938,7 +1976,35 @@ async function fetchChannelProxies(fetchImpl, opts = {}) {
     channelFetch[channel] = diag;
     return { channel, items: all };
   }));
-  return { entries, channelCounts, channelFetch };
+  // GitHub proxy lists: same extraction/dedupe/diagnostics, capped
+  // per list so a 700-line list cannot flood the candidate pool.
+  const listEntries = await Promise.all(PROXY_LIST_SOURCES.map(
+    async (src) => {
+      const diag = { count: 0, pages_ok: 0, http_errors: 0,
+                     fetch_errors: 0, empty_pages: 0 };
+      let items = [];
+      try {
+        const res = await fetchWithTimeout(fetchImpl, src.url, {
+          headers: { "user-agent": "Mozilla/5.0 iran-config-scanner-webhook" },
+        }, Math.max(1000, Math.min(15000, deadline - Date.now())));
+        if (!res.ok) diag.http_errors += 1;
+        else {
+          diag.pages_ok = 1;
+          const seen = new Set();
+          for (const item of extractProxyLinks(await res.text(), src.id)) {
+            const key = `${item.server.toLowerCase()}:${item.port}`;
+            if (!seen.has(key)) { seen.add(key); items.push(item); }
+            if (items.length >= 120) break;
+          }
+        }
+      } catch { diag.fetch_errors += 1; }
+      diag.count = items.length;
+      channelCounts[src.id] = items.length;
+      channelFetch[src.id] = diag;
+      return { channel: src.id, items };
+    }));
+  return { entries: [...entries, ...listEntries],
+           channelCounts, channelFetch };
 }
 
 function proxyItemKey(item) {
@@ -2049,7 +2115,7 @@ export function sanitizeProxyAttempt(raw) {
   };
   const channelFetch = {};
   for (const [ch, d] of Object.entries(raw.channel_fetch || {})) {
-    if (!PROXY_CHANNELS.includes(ch) || !d) continue;
+    if (!(PROXY_CHANNELS.includes(ch) || PROXY_LIST_SOURCES.some((x) => x.id === ch)) || !d) continue;
     channelFetch[ch] = {
       count: num(d.count) || 0, pages_ok: num(d.pages_ok) || 0,
       http_errors: num(d.http_errors) || 0,
@@ -2067,7 +2133,7 @@ export function sanitizeProxyAttempt(raw) {
       ? raw.error : null,
     candidates: num(raw.candidates),
     channel_counts: counts(raw.channel_counts,
-                           new Set(PROXY_CHANNELS)),
+                           new Set([...PROXY_CHANNELS, ...PROXY_LIST_SOURCES.map((x) => x.id)])),
     channel_fetch: channelFetch,
     tested: num(raw.tested), passing: num(raw.passing),
     unavailable: num(raw.unavailable),
@@ -2510,6 +2576,37 @@ export class ProxyStore {
       if (!result) return Response.json({ ok: false }, { status: 404 });
       return Response.json({ ok: true, result });
     }
+    if (request.method === "POST" && path.endsWith("/personal-sub")) {
+      // Internal only: revocable personal-sub version + rate limit.
+      let body;
+      try { body = await request.json(); }
+      catch { return Response.json({ ok: false }, { status: 400 }); }
+      const userHash = String(body?.user_hash || "");
+      if (!/^[0-9a-f]{64}$/.test(userHash)) {
+        return Response.json({ ok: false }, { status: 400 });
+      }
+      const key = `psub:${userHash}`;
+      const cur = (await this.state.storage.get(key))
+        || { version: 1, hits: [] };
+      if (body?.action === "revoke") {
+        cur.version = (Number(cur.version) || 1) + 1;
+        cur.hits = [];
+        await this.state.storage.put(key, cur);
+        return Response.json({ ok: true, version: cur.version });
+      }
+      if (body?.action === "hit") {
+        const now = Date.now();
+        cur.hits = (cur.hits || []).filter((t) => now - t < 60000);
+        if (cur.hits.length >= 20) {
+          return Response.json({ ok: false, limited: true,
+            version: cur.version, retry_after: 60 }, { status: 429 });
+        }
+        cur.hits.push(now);
+        await this.state.storage.put(key, cur);
+        return Response.json({ ok: true, version: cur.version });
+      }
+      return Response.json({ ok: true, version: cur.version || 1 });
+    }
     if (request.method === "POST" && path.endsWith("/bot-user")) {
       // Internal only (DO stub): admin user registry. Never
       // included in /status or publicStatus.
@@ -2734,19 +2831,54 @@ function timingSafeEqualStr(a, b) {
   return diff === 0;
 }
 
-export async function personalSubToken(env, userHash, exp) {
+export async function personalSubState(env, userHash, action = "get") {
+  const stub = proxyStoreStub(env);
+  if (!stub) return { ok: true, version: 1, limited: false };
+  try {
+    const res = await stub.fetch("https://proxy-store/personal-sub", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ user_hash: userHash, action }) });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, version: Number(data?.version) || 1,
+             limited: Boolean(data?.limited),
+             retry_after: Number(data?.retry_after) || 60 };
+  } catch { return { ok: true, version: 1, limited: false }; }
+}
+export async function personalSubToken(env, userHash, exp, version = 1) {
   if (!env.TELEGRAM_WEBHOOK_SECRET) return "";
+  const v = Math.max(1, Number(version) || 1);
   const sig = bytesToHex(await hmacSha256(
     textEncoder.encode(env.TELEGRAM_WEBHOOK_SECRET),
-    `mine:${userHash}:${exp}`));
-  return `${userHash}.${exp}.${sig}`;
+    `mine:${userHash}:${exp}:v${v}`));
+  return `${userHash}.${exp}.${v}.${sig}`;
+}
+export async function verifyPersonalSubTokenFull(env, token) {
+  if (!env.TELEGRAM_WEBHOOK_SECRET) return null;
+  const raw = String(token || "");
+  let m = /^([0-9a-f]{64})\.(\d{10})\.(\d{1,6})\.([0-9a-f]{64})$/.exec(raw);
+  if (m) {
+    if (Number(m[2]) < Date.now() / 1000) return null;
+    return timingSafeEqualStr(
+      await personalSubToken(env, m[1], m[2], m[3]), raw)
+      ? { userHash: m[1], version: Number(m[3]) } : null;
+  }
+  // Legacy 3-part tokens count as version 1, so one revoke kills them.
+  m = /^([0-9a-f]{64})\.(\d{10})\.([0-9a-f]{64})$/.exec(raw);
+  if (!m || Number(m[2]) < Date.now() / 1000) return null;
+  const sig = bytesToHex(await hmacSha256(
+    textEncoder.encode(env.TELEGRAM_WEBHOOK_SECRET),
+    `mine:${m[1]}:${m[2]}`));
+  return timingSafeEqualStr(sig, m[3])
+    ? { userHash: m[1], version: 1 } : null;
 }
 export async function verifyPersonalSubToken(env, token) {
-  if (!env.TELEGRAM_WEBHOOK_SECRET) return null;
-  const m = /^([0-9a-f]{64})\.(\d{10})\.([0-9a-f]{64})$/.exec(String(token || ""));
-  if (!m || Number(m[2]) < Date.now() / 1000) return null;
-  return timingSafeEqualStr(await personalSubToken(env, m[1], m[2]), token)
-    ? m[1] : null;
+  return (await verifyPersonalSubTokenFull(env, token))?.userHash || null;
+}
+export async function issuePersonalSubUrl(env, userHash) {
+  const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
+  const { version } = await personalSubState(env, userHash, "get");
+  const token = await personalSubToken(env, userHash, exp, version);
+  return token ? subUrl(env, `mine/${token}`) : "";
 }
 // Signed personal-test session token issued by the bot in the
 // WebApp URL. Reply-keyboard WebApp buttons do not reliably carry
@@ -2838,7 +2970,7 @@ export function publicStatus(storeStatus) {
   const channels = {};
   for (const [ch, n] of Object.entries(
       storeStatus?.proxy_channels || {})) {
-    if (PROXY_CHANNELS.includes(ch)) {
+    if (PROXY_CHANNELS.includes(ch) || PROXY_LIST_SOURCES.some((x) => x.id === ch)) {
       channels[ch] = Math.max(0, Math.round(Number(n) || 0));
     }
   }
@@ -3325,6 +3457,27 @@ async function sendConfigMessages(env, chatId, messages, items, fetchImpl, userI
   }, userId);
 }
 
+export function formatAllSubMessage(payload, env) {
+  const all = payload?.subs?.all ?? payload?.catalog_total;
+  const alive = payload?.subs?.alive;
+  const fa = (x) => Number(x).toLocaleString("fa-IR");
+  return "🔗 <b>ساب همه کانفیگ‌ها</b>"
+    + (all != null ? `\nهمه: ${fa(all)} کانفیگ` : "")
+    + (alive != null ? ` — زنده تست‌شده: ${fa(alive)}` : "")
+    + `\n<code>${escapeHtml(subUrl(env, "all"))}</code>`
+    + `\n\n✅ فقط زنده‌ها:\n<code>${escapeHtml(subUrl(env, "alive"))}</code>`
+    + "\n\nلینک رو توی برنامه‌ت به‌عنوان Subscription اضافه کن؛ خودش با اسکن روزانه به‌روز می‌شه.";
+}
+async function sendAllSub(env, chatId, fetchImpl, userId = null) {
+  let payload = null;
+  try { payload = await fetchLatestTop10(env, fetchImpl); } catch { /* link still valid */ }
+  await telegram(env, "sendMessage", {
+    chat_id: chatId, text: formatAllSubMessage(payload, env),
+    parse_mode: "HTML", disable_web_page_preview: true,
+    reply_markup: await replyKeyboardForUser(env, userId, chatId),
+  }, fetchImpl);
+  return { ok: true, action: "all_sub" };
+}
 async function sendLatestTop10(env, chatId, fetchImpl, userId = null) {
   try {
     const payload = await fetchLatestTop10(env, fetchImpl);
@@ -3434,10 +3587,9 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
       return { ok: true, action: "mytop50_stale", count: 0 };
     }
     const messages = formatMyTop50Messages(entries, payload.generated_at);
-    const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
-    const token = await personalSubToken(env, userHash, exp);
-    if (token) {
-      messages[0] += `\n🔗 لینک ساب فقط کانفیگ‌های قبول‌شده تست تو:\n<code>${escapeHtml(subUrl(env, `mine/${token}`))}</code>`;
+    const personalUrl = await issuePersonalSubUrl(env, userHash);
+    if (personalUrl) {
+      messages[0] += `\n🔗 لینک ساب فقط کانفیگ‌های قبول‌شده تست تو:\n<code>${escapeHtml(personalUrl)}</code>\n♻️ اگه لینکت لو رفت /revokesub رو بزن تا باطل بشه.`;
     }
     const groups = myTop50Layout(entries).groups;
     const { failed } = await sendMessageList(
@@ -3746,7 +3898,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     await setupBotMenu(env, fetchImpl, chatId);
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "سلام! 👋\n\n📶 <b>تست از اینترنت من</b>: VPN رو خاموش کن و تست بگیر؛ قبول‌شده‌ها ذخیره می‌شن.\n🏆 <b>۵۰ تای برتر اینترنت من</b>: بهترین‌های تست خودت + ساب شخصی.\n⭐ <b>۱۰ کانفیگ برتر</b> و 🔥 <b>۵۰ کانفیگ</b>: آماده و تست‌شده، بدون تست شخصی.\n🌍 <b>کشورها</b> و 🧩 <b>نوع کانفیگ</b>: همه کانفیگ‌ها با لینک ساب جدا.\n🔌 <b>پروکسی</b>: پروکسی تلگرام تست‌شده از ایران.\n\nاز دکمه‌های پایین صفحه انتخاب کن؛ 📊 وضعیت اسکنر و ❓ راهنما توی منوی کنار کادر پیامه.",
+      text: "سلام! 👋\n\n📶 <b>تست از اینترنت من</b>: VPN رو خاموش کن و تست بگیر؛ قبول‌شده‌ها ذخیره می‌شن.\n🏆 <b>۵۰ تای برتر اینترنت من</b>: بهترین‌های تست خودت + ساب شخصی.\n🔗 <b>ساب همه کانفیگ‌ها</b>: لینک ساب کامل + فقط زنده‌ها.\n🌍 <b>کشورها</b> و 🧩 <b>نوع کانفیگ</b>: همه کانفیگ‌ها با لینک ساب جدا.\n🔌 <b>پروکسی</b>: پروکسی تلگرام تست‌شده از ایران.\n\nاز دکمه‌های پایین صفحه انتخاب کن؛ 📊 وضعیت اسکنر و ❓ راهنما توی منوی کنار کادر پیامه.",
       parse_mode: "HTML",
       reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
@@ -3755,19 +3907,36 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
 
   // Bottom reply-keyboard button: Telegram sends its label as text.
   if (message?.text?.trim() === BUTTON_TEXT ||
-      isBotCommand(message?.text, env, "configs")) {
+      message?.text?.trim() === LEGACY_BUTTON_TEXT ||
+      message?.text?.trim() === TOP50_BUTTON_TEXT ||
+      isBotCommand(message?.text, env, "configs", "top50")) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
-    return sendLatestTop10(env, chatId, fetchImpl, userId);
+    return sendAllSub(env, chatId, fetchImpl, userId);
   }
 
-  if (message?.text?.trim() === TOP50_BUTTON_TEXT ||
-      isBotCommand(message?.text, env, "top50")) {
+  if (isBotCommand(message?.text, env, "revokesub")) {
     const chatId = message.chat?.id;
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
-    return sendTop50(env, chatId, fetchImpl, userId);
+    if (!isPrivateChat(message.chat) || userId == null) {
+      await telegram(env, "sendMessage", { chat_id: chatId,
+        text: "ابطال ساب شخصی رو توی چت خصوصی ربات بزن." }, fetchImpl);
+      return { ok: true, action: "revokesub_private_only" };
+    }
+    const userHash = await hashUserId(
+      userId, env.TELEGRAM_WEBHOOK_SECRET || "");
+    await personalSubState(env, userHash, "revoke");
+    const url = await issuePersonalSubUrl(env, userHash);
+    await telegram(env, "sendMessage", {
+      chat_id: chatId,
+      text: "♻️ لینک ساب شخصی قبلی‌ت باطل شد."
+        + (url ? `\nلینک جدید:\n<code>${escapeHtml(url)}</code>` : ""),
+      parse_mode: "HTML", disable_web_page_preview: true,
+      reply_markup: await replyKeyboardForUser(env, userId, chatId),
+    }, fetchImpl);
+    return { ok: true, action: "revokesub" };
   }
 
   if (message?.text?.trim() === MYTOP50_BUTTON_TEXT ||
@@ -3948,9 +4117,9 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     }
     await telegram(env, "answerCallbackQuery", {
       callback_query_id: callback.id,
-      text: "دارم آخرین کانفیگ‌ها رو می‌فرستم…",
+      text: "دارم لینک ساب رو می‌فرستم…",
     }, fetchImpl);
-    return sendLatestTop10(env, chatId, fetchImpl, userId);
+    return sendAllSub(env, chatId, fetchImpl, userId);
   }
 
   if (isBotCommand(message?.text, env, "help")) {
@@ -3959,7 +4128,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "❓ راهنما\n\n📶 تست از اینترنت من — VPN رو خاموش کن، بعد تست بگیر\n🏆 ۵۰ تای برتر اینترنت من — تأییدشده‌ها اول (تونل+یوتیوب اسکنر + TLS تکراری اینترنت تو)، تأییدنشده‌ها جدا؛ ساب شخصی فقط تأییدشده‌ها\n⭐ ۱۰ کانفیگ برتر / 🔥 ۵۰ کانفیگ — آماده، بدون تست شخصی\n🌍 کشورها — کانفیگ و ساب هر کشور\n🧩 نوع کانفیگ — ساب Reality/TCP/WS و…\n🔌 پروکسی — پروکسی تلگرام تست‌شده از ایران\n📊 وضعیت اسکنر — آخرین اسکن و تعداد کانفیگ‌ها\n\n▶️ <b>تلگرام میاد ولی یوتیوب نه؟</b> توی v2rayNG: تنظیمات ← Routing رو روی «Bypass LAN and mainland» نذار؛ حالت Global یا Bypass LAN. Sniffing روشن، Enable IPv6 خاموش، FakeDNS خاموش، VPN MTU روی 1400، Block udp443 روشن، DNS رو 8.8.8.8 بذار. کانفیگ‌های دارای برچسب «▶️ یوتیوب ✅» توی لیست ۱۰/۵۰ برتر تست یوتیوب رو رد کردن؛ اونا رو اول امتحان کن.\n\n💡 لینک ساب رو کپی کن توی برنامه‌ت؛ زیر هر لیست هم با ✅/❌ بگو کار کرد یا نه تا لیست‌ها بهتر بشن.",
+      text: "❓ راهنما\n\n📶 تست از اینترنت من — VPN رو خاموش کن، بعد تست بگیر\n🏆 ۵۰ تای برتر اینترنت من — تأییدشده‌ها اول (تونل+یوتیوب اسکنر + TLS تکراری اینترنت تو)، تأییدنشده‌ها جدا؛ ساب شخصی فقط تأییدشده‌ها\n🔗 ساب همه کانفیگ‌ها — لینک ساب کامل و زنده‌ها\n♻️ /revokesub — باطل کردن لینک ساب شخصی لو رفته\n🌍 کشورها — کانفیگ و ساب هر کشور\n🧩 نوع کانفیگ — ساب Reality/TCP/WS و…\n🔌 پروکسی — پروکسی تلگرام تست‌شده از ایران\n📊 وضعیت اسکنر — آخرین اسکن و تعداد کانفیگ‌ها\n\n▶️ <b>تلگرام میاد ولی یوتیوب نه؟</b> توی v2rayNG: تنظیمات ← Routing رو روی «Bypass LAN and mainland» نذار؛ حالت Global یا Bypass LAN. Sniffing روشن، Enable IPv6 خاموش، FakeDNS خاموش، VPN MTU روی 1400، Block udp443 روشن، DNS رو 8.8.8.8 بذار. کانفیگ‌های دارای برچسب «▶️ یوتیوب ✅» توی لیست‌ها تست یوتیوب رو رد کردن؛ اونا رو اول امتحان کن.\n\n💡 لینک ساب رو کپی کن توی برنامه‌ت؛ زیر هر لیست هم با ✅/❌ بگو کار کرد یا نه تا لیست‌ها بهتر بشن.",
       reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: true, action: "help" };
@@ -5175,8 +5344,7 @@ export async function handleTestReport(request, env, fetchImpl = fetch) {
   let personalSubUrl = "";
   if (personal) {
     const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
-    const token = await personalSubToken(env, userHash, exp);
-    if (token) personalSubUrl = subUrl(env, `mine/${token}`);
+    personalSubUrl = await issuePersonalSubUrl(env, userHash);
   }
   const authNote = !userHash && body?.token ? "token_expired" : "";
   return Response.json({ ok: res.ok, recorded: data.recorded ?? reports.length,

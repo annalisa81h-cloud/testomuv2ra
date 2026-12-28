@@ -302,6 +302,10 @@ EXTRA_FREE_SOURCES = (
     # 14,239 config links, all parseable (4.1MB plain list).
     ("DukeMehdi-all (DukeMehdi/FreeList-V2ray-Configs)",
      "https://raw.githubusercontent.com/DukeMehdi/FreeList-V2ray-Configs/refs/heads/main/Configs/All-DukeMehdi-Configs.txt"),
+    # Added 2026-12-29: Iran top-100 checked list, live-verified
+    # 100 parseable configs (the all_valid files were empty).
+    ("sakha1370-iran-top100 (sakha1370/OpenRay)",
+     "https://raw.githubusercontent.com/sakha1370/OpenRay/main/output_iran/iran_top100.txt"),
 )
 FREE_SOURCES_SAFETY_NOTE = (
     "Free public configs run through unknown servers: node operators can "

@@ -4,7 +4,7 @@
 The scan runs on a GitHub runner, not on the user's system and not
 on Muse's server. The workflow attempts four times an hour but
 the schedule guard dedupes full scans to roughly one per 20h
-(manual runs and SCAN_VERSION bumps always run). It fetches 127
+(manual runs and SCAN_VERSION bumps always run). It fetches 128
 preset sources, builds the full country/type catalog, checks which
 configs actually open a tunnel, measures bounded download speed
 and sustained usability through finalist tunnels, and publishes
@@ -63,7 +63,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-29-full-fetch-dukemehdi"
+SCAN_VERSION = "2026-12-29-milad-list-v2"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -229,7 +229,7 @@ COUNTRY_TARGET_PER_COUNTRY = 10   # qualification coverage goal
 COUNTRY_TARGET_COUNTRIES = 10     # ...for at least this many
 LATEST_TOP10_TXT = "latest_top10.txt"
 TOP10_CALLBACK_DATA = "top10"
-TOP10_BUTTON_TEXT = "دریافت ۱۰ کانفیگ برتر"
+TOP10_BUTTON_TEXT = "ساب همه کانفیگ‌ها"
 PROXY_BUTTON_TEXT = "پروکسی"
 COUNTRIES_BUTTON_TEXT = "کشورها"
 
@@ -598,7 +598,7 @@ def ordered_preset_sources():
         "mohammadaz2": 4, "vorz1k": 4, "miladtahanian": 4,
         "taheri79-mix": 4,
         "Surfboard-mixed": 5, "kort0881-trojan": 5,
-        "DukeMehdi-all": 4,
+        "DukeMehdi-all": 4, "sakha1370-iran-top100": 2,
     }
     for name, url in core.EXTRA_FREE_SOURCES:
         if url not in used:
@@ -616,7 +616,7 @@ def ordered_preset_sources():
 
 
 FETCH_DEADLINE_SECONDS = 180
-FETCH_WORKERS = 127  # every source starts at once; none queues
+FETCH_WORKERS = 128  # every source starts at once; none queues
 # Per-subscription TOTAL fetch budget (connect+body). Mocked
 # timing simulation (126 sources, FIFO 48 workers): typical
 # GitHub-runner latencies finish in ~13s, a slow scenario ~22s,
@@ -801,6 +801,7 @@ OTHER_SOURCE_BONUSES = {
     # top100 and Telegram, above generic aggregators (0).
     "CAA-iran-verified": 35,
     "morpheus-verified-iran": 30,
+    "sakha1370-iran-top100": 30,
     "morpheus-verified": 25,
     "morpheus-top": 25,
     "lagzian-SS-Collector": 20,
@@ -4592,56 +4593,49 @@ def select_message_configs(clean, risky=None, use_state=False):
             "top_overall": top10, "top10": top10,
             "shown": top10, "nothing_new": False}
 
+def fetch_worker_proxy_count(opener=None):
+    """Best-effort proxy count from the Worker's public status.
+
+    The tested proxy list lives in the Worker Durable Object, not
+    in the scan; /status.json exposes only the aggregate count.
+    Returns None on any failure (message then omits the line
+    rather than printing a wrong zero)."""
+    base = os.environ.get("WORKER_URL", "").strip() or \
+        "https://iran-config-scanner-bot.annalisa81h.workers.dev"
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            base.rstrip("/") + "/status.json",
+            headers={"user-agent": "iran-config-scanner"})
+        open_fn = opener or urllib.request.urlopen
+        with open_fn(req, timeout=10) as res:
+            data = json.loads(res.read().decode("utf-8", "replace"))
+        count = data.get("proxy_count")
+        return int(count) if count is not None else None
+    except Exception:
+        return None
+
+
 def build_telegram_message(funnel, clean, risky=None, when="",
                            warp=None, use_state=False):
-    """Scan notification with compact stage counts (میلاد asked
-    to be told each stage count). Configs stay behind the button."""
-    usable = list(clean) + list(risky or [])
-    sel = select_message_configs(usable, use_state=False)
-    top10 = sel["top10"]
+    """Concise scan notification (میلاد, 2026-12-29): total
+    configs, count after dedupe, proxy count. Nothing else."""
     f = funnel or {}
-    if not f:
-        return "✅ اسکن انجام شد\nتعداد کانفیگ‌ها: %d\n" % len(top10)
     def n(key, fallback=0):
         try:
             return int(f.get(key, fallback) or 0)
         except Exception:
             return fallback
-    health = f.get("source_health") or {}
-    health_line = ""
-    if health.get("configured"):
-        health_line = (
-            "منابع: %d از %d منبع کانفیگ دادن"
-            " (%d خالی، %d خراب، %d نرسیدن به مهلت)\n" % (
-                int(health.get("with_configs") or 0),
-                int(health.get("configured") or 0),
-                int(health.get("empty") or 0),
-                int(health.get("failed") or 0),
-                int(health.get("deadline") or 0)))
-    subs = f.get("subs") or {}
-    subs_line = ""
-    if subs.get("all") is not None:
-        subs_line = ("ساب گیت‌هاب: همه %d، زنده %d کانفیگ"
-                     " قابل وارد کردن\n" % (
-                         int(subs.get("all") or 0),
-                         int(subs.get("alive") or 0)))
-    return ((
-        "✅ کاتالوگ روزانه همه کانفیگ‌ها به‌روز شد\n"
-        "همه کانفیگ‌ها: %d\n"
-        + health_line +
-        "بعد حذف تکراری: %d (حذف‌شده: %d)\n"
-        "کاتالوگ کامل بر اساس کشور: %d کانفیگ در %d کشور\n"
-        + subs_line +
-        "زنده تست‌شده (تونل کار می‌کند): %d\n"
-        "تست سرعت: %d/%d قبول\n"
-        "از دکمه «کشورها» بر اساس کشور بگیر.\n") % (
-            n("raw_fetched", n("raw_fetched_sources")),
-            n("deduped_count", n("after_dedup")),
-            n("duplicates_removed"),
-            n("catalog_total", n("deduped_count")),
-            n("catalog_countries"),
-            n("working"),
-            n("speed_passed", n("speed_ok")), n("speed_tested")))
+    if not f:
+        return "✅ اسکن انجام شد\nهمه کانفیگ‌ها: %d\n" % len(clean or [])
+    lines = ["✅ اسکن انجام شد",
+             "همه کانفیگ‌ها: %d" % n("raw_fetched",
+                                     n("raw_fetched_sources")),
+             "بعد حذف تکراری: %d" % n("deduped_count",
+                                       n("after_dedup"))]
+    if f.get("proxy_count") is not None:
+        lines.append("پروکسی‌ها: %d" % n("proxy_count"))
+    return "\n".join(lines) + "\n"
 
 def iran_status_label(res):
     """Human/machine label combining home and datacenter probes."""
@@ -6076,13 +6070,12 @@ def top10_reply_keyboard():
     stored top10 without starting another scan.
     """
     return {
-        "keyboard": [[{"text": TOP10_BUTTON_TEXT},
+        "keyboard": [[{"text": "تست از اینترنت من"}],
+                     [{"text": TOP10_BUTTON_TEXT},
                       {"text": PROXY_BUTTON_TEXT}],
-                     [{"text": "۵۰ کانفیگ"},
-                      {"text": "۵۰ تای برتر اینترنت من"}],
-                     [{"text": COUNTRIES_BUTTON_TEXT},
-                      {"text": "نوع کانفیگ"}],
-                     [{"text": "تست از اینترنت من"}]],
+                     [{"text": "۵۰ تای برتر اینترنت من"},
+                      {"text": COUNTRIES_BUTTON_TEXT}],
+                     [{"text": "نوع کانفیگ"}]],
         "resize_keyboard": True,
         "is_persistent": True,
     }
@@ -7001,6 +6994,7 @@ def main(argv=None):
             "%Y-%m-%d %H:%M")
     except Exception:
         when = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    funnel["proxy_count"] = fetch_worker_proxy_count()
     message = build_telegram_message(funnel, top10, when=when)
     shown = top10
     msg_path = os.path.join(output_dir, "telegram_message.txt")

@@ -69,6 +69,9 @@ import {
   testProxiesFromIran,
   validProxySecret,
   PROXY_CHANNELS,
+  PROXY_LIST_SOURCES,
+  formatAllSubMessage,
+  verifyPersonalSubTokenFull,
   PROXY_BUDGET_UNAUTH,
   classifyProbeSample,
   scoreProbeSamples,
@@ -96,9 +99,9 @@ import { createHmac } from "node:crypto";
 assert.equal(inlineKeyboard().inline_keyboard[0][0].callback_data, "top10");
 assert.deepEqual(replyKeyboard(), {
   keyboard: [[{ text: "تست از اینترنت من" }],
-             [{ text: "دریافت ۱۰ کانفیگ برتر" }, { text: "۵۰ کانفیگ" }],
-             [{ text: "۵۰ تای برتر اینترنت من" }, { text: "پروکسی" }],
-             [{ text: "کشورها" }, { text: "نوع کانفیگ" }]],
+             [{ text: "ساب همه کانفیگ‌ها" }, { text: "پروکسی" }],
+             [{ text: "۵۰ تای برتر اینترنت من" }, { text: "کشورها" }],
+             [{ text: "نوع کانفیگ" }]],
   resize_keyboard: true,
   is_persistent: true,
   input_field_placeholder: "یه دکمه رو انتخاب کن…",
@@ -176,7 +179,7 @@ const result = await handleUpdate({
   },
 }, env, fakeFetch);
 assert.equal(result.ok, true);
-assert.equal(result.count, 1);
+assert.equal(result.action, "all_sub");
 assert.ok(calls.some((call) => call.url.includes("answerCallbackQuery")));
 assert.ok(calls.some((call) => call.url.includes("api.github.com")));
 assert.ok(calls.some((call) => {
@@ -185,7 +188,7 @@ assert.ok(calls.some((call) => {
   return body.reply_markup?.keyboard?.[0]?.[0]?.text ===
       "تست از اینترنت من" &&
     body.reply_markup?.keyboard?.[1]?.[0]?.text ===
-      "دریافت ۱۰ کانفیگ برتر" &&
+      "ساب همه کانفیگ‌ها" &&
     body.reply_markup?.resize_keyboard === true &&
     body.reply_markup?.is_persistent === true;
 }));
@@ -207,7 +210,7 @@ assert.ok(calls.some((c) => c.url.includes("setChatMenuButton")));
   const cmdCall = calls.find((c) => c.url.includes("setMyCommands"));
   const cmds = JSON.parse(cmdCall.options.body).commands
     .map((c) => c.command);
-  assert.deepEqual(cmds, ["test", "mine", "top50", "configs",
+  assert.deepEqual(cmds, ["test", "mine", "configs", "revokesub",
     "countries", "types", "proxy", "status", "help", "start"]);
   const menuCall = calls.find((c) => c.url.includes("setChatMenuButton"));
   assert.equal(JSON.parse(menuCall.options.body).menu_button.type,
@@ -231,14 +234,11 @@ const buttonResult = await handleUpdate({
   },
 }, env, fakeFetch);
 assert.equal(buttonResult.ok, true);
-assert.equal(buttonResult.action, "top10");
-assert.equal(buttonResult.count, 1);
-assert.ok(calls.some((call) => call.url.includes("api.github.com")));
+assert.equal(buttonResult.action, "all_sub");
 assert.ok(calls.some((call) => {
   if (!call.url.includes("sendMessage")) return false;
   const body = JSON.parse(call.options.body);
-  return body.text.includes("🇩🇪 آلمان 1") &&
-    body.reply_markup?.inline_keyboard?.[0]?.[0]?.text === "✅ کار کرد";
+  return body.text.includes("subs/all");
 }));
 
 console.log("webhook tests passed");
@@ -256,7 +256,7 @@ const friendButton = await handleUpdate({
     chat: { id: 999 }, from: { id: 888 },
   },
 }, friendEnv, fakeFetch);
-assert.equal(friendButton.action, "top10");
+assert.equal(friendButton.action, "all_sub");
 
 // Fallback payload is clearly marked in the button response.
 assert.match(
@@ -291,7 +291,7 @@ assert.match(
   assert.match(formatProxyMessages({ selected: [{
     channel: "iRoProxy", link: links[0].link,
     tcp: { ok: 3, tested: 3, latency: 90 }, tls: null,
-  }] }).join("\n"), /اتصال پروکسی 1/);
+  }] }).join("\n"), /پروکسی ۱/);
 }
 
 // Proxy button end-to-end with fake channel pages + Globalping.
@@ -748,15 +748,14 @@ console.log("test-target tests passed");
   assert.match(bodies()[0].text, /uuid-5/);
   assert.doesNotMatch(bodies()[0].text, /uuid-2/);
 
-  // /top50 end-to-end: header + 1 chunk (qualified only).
+  // Removed 50-configs button / new all-sub button -> sub links.
   sent.length = 0;
   const top50 = await handleUpdate({
-    message: { text: "۵۰ کانفیگ", chat: { id: 123 }, from: { id: 456 } },
+    message: { text: "ساب همه کانفیگ‌ها", chat: { id: 123 }, from: { id: 456 } },
   }, userEnv, userFetch);
-  assert.equal(top50.action, "top50");
-  assert.equal(top50.count, 4);
-  assert.equal(top50.qualified, 4);
-  assert.equal(bodies().length, 2);
+  assert.equal(top50.action, "all_sub");
+  assert.equal(bodies().length, 1);
+  assert.match(bodies()[0].text, /subs\/all/);
 
   // Test page: RTL dark UI, progress, concurrency/timeout, identity.
   const page = testPageHtml();
@@ -1267,13 +1266,13 @@ console.log("qa unit regressions passed");
   const topRes = await handleUpdate({ callback_query: { id: "q1",
     data: "top10", from: { id: 6 }, message: { chat: { id: 5 } } } },
     ghEnv, fetchAns);
-  assert.equal(topRes.action, "top10");
+  assert.equal(topRes.action, "all_sub");
   // Feedback pattern follows the chunk's first item (item 6 = ss).
   const fbData = sent2.filter((c) => c.url.includes("sendMessage"))
     .map((c) => JSON.parse(c.options.body)
       .reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data)
     .filter(Boolean);
-  assert.deepEqual(fbData, ["fb:config:plain_domain_sni:ok", "fb:config:ss:ok"]);
+  assert.deepEqual(fbData, []);
 
   // Unknown callback + disallowed countrylist still get an answer.
   sent2.length = 0;
@@ -1557,8 +1556,8 @@ console.log("qa auth-note page regression passed");
   const emptyTop50 = await handleUpdate({ message: { text: "/top50",
     chat: { id: 5, type: "private" }, from: { id: 6 } } },
     envQ, mockFetch);
-  assert.equal(emptyTop50.count, 0);
-  assert.ok(!bodies()[0].text.includes("/sub/alive"));
+  assert.equal(emptyTop50.action, "all_sub");
+  assert.ok(bodies()[0].text.includes("subs/all"));
 
   // Empty countries: reply keyboard, never an empty inline_keyboard
   // (Telegram rejects it).
@@ -1617,10 +1616,8 @@ console.log("qa auth-note page regression passed");
     text: "دریافت ۱۰ کانفیگ برتر",
     chat: { id: 5, type: "private" }, from: { id: 6 } } },
     envQ, flakyFetch);
-  assert.equal(partial.action, "top10");
-  assert.equal(partial.failed, 1);
-  assert.ok(bodies().some((b) => b.text.includes("c0")));
-  assert.ok(bodies().some((b) => b.text.includes("ارسال نشدن")));
+  assert.equal(partial.action, "all_sub");
+  assert.ok(bodies().some((b) => b.text.includes("subs/all")));
 
   // A network-failed answerCallbackQuery must not block the action.
   sent.length = 0;
@@ -1634,7 +1631,7 @@ console.log("qa auth-note page regression passed");
   };
   assert.equal((await handleUpdate({ callback_query: { id: "q9",
     data: "top10", from: { id: 6 }, message: { chat: { id: 5 } } } },
-    envQ, ansFetch)).action, "top10");
+    envQ, ansFetch)).action, "all_sub");
 }
 console.log("qa2 update regressions passed");
 
@@ -1657,7 +1654,7 @@ console.log("qa2 update regressions passed");
     { channel: "c", link: "https://t.me/proxy?server=x.example.com&port=443&secret=aa",
       tcp: { ok: "x", tested: 5, latency: "y" } },
     { channel: "c" }] }).join("\n");
-  assert.match(proxyText, /1 پروکسی/);
+  assert.match(proxyText, /۱ پروکسی/);
   assert.doesNotMatch(proxyText, /NaN/);
 
   // Test-host hardening: octal IPv4, invalid/mapped/documentation
@@ -1866,9 +1863,13 @@ console.log("qa2 store/sub regressions passed");
   assert.equal(deduped[0].secretType, "ee");
   // Candidate selection: endpoint dedup + per-host cap + new channels
   // have feedback patterns; lazzzyturtle still dominates.
-  assert.ok(PROXY_CHANNELS.includes("telmtproto"));
-  assert.equal(feedbackKeyboard("proxy", "telmtproto")
-    .inline_keyboard[0][0].callback_data, "fb:proxy:telmtproto:ok");
+  for (const ch of ["TelMTProto","ProxyMTProto","iRoProxy","Myporoxy",
+      "darkproxy","proxymtprotoir","PinkProxy","proxy_teIegram",
+      "webproxy","mtproxy_lists","lazzzyturtle"]) {
+    assert.ok(PROXY_CHANNELS.includes(ch), ch);
+  }
+  assert.equal(feedbackKeyboard("proxy", "TelMTProto")
+    .inline_keyboard[0][0].callback_data, "fb:proxy:TelMTProto:ok");
   const hosty = Array.from({ length: 10 }, (_, i) => ({
     channel: "lazzzyturtle", server: "one.example", port: 443 + i,
     secret: "44".repeat(16) }));
@@ -2130,8 +2131,8 @@ console.log("qa3 proxy quantity/reliability tests passed");
     const cand = balancedProxyCandidates(entries, 140);
     const first12 = cand.slice(0, 12);
     assert.ok(first12.filter((c) => c.previous
-      || c.channel === "lazzzyturtle").length >= 9);
-    assert.equal(cand.slice(0, 24).filter((c) => c.previous).length, 9);
+      || c.channel === "lazzzyturtle").length >= 8);
+    assert.equal(cand.slice(0, 24).filter((c) => c.previous).length, 8);
     assert.equal(cand.slice(0, 48).filter((c) => c.previous).length, 10);
   }
   // Reserve seeding: a stored list with no reserve (pre-reserve
@@ -2431,7 +2432,7 @@ console.log("personal-test quality scoring tests passed");
   assert.equal(att.channel_counts.notachannel, undefined);
   assert.equal(att.error, null);
   assert.ok(!JSON.stringify(att).includes("secret"));
-  assert.ok(PROXY_CHANNELS.includes("IranProxyPlus"));
+  assert.ok(PROXY_LIST_SOURCES.length >= 4);
   assert.ok(PROXY_CHANNELS.includes("mtproxy_lists"));
 
   // Reserve recovery: previous shrank to 2, reserve (<=48h) has
@@ -2920,3 +2921,28 @@ console.log("verified-personal + batch-resilience tests passed");
   assert.equal(JSON.stringify(pub).includes("friend1"), false);
 }
 console.log("admin /users tests passed");
+
+// 2026-12-29 میلاد changes: all-sub button, linked proxy list,
+// revocable + rate-limited personal sub.
+{
+  assert.match(formatAllSubMessage({ subs: { all: 12345, alive: 678 } }, {}),
+    /ساب همه کانفیگ‌ها[\s\S]*subs\/all[\s\S]*subs\/alive/);
+  const pm = formatProxyMessages({ items: [
+    { channel: "TelMTProto", link: "https://t.me/proxy?server=a.example&port=443&secret=aa",
+      tcp: { ok: 2, tested: 2, latency: 80 } },
+    { channel: "radikal_ir", link: "https://t.me/proxy?server=b.example&port=443&secret=bb",
+      tcp: { ok: 2, tested: 2, latency: 90 } }] });
+  assert.equal(pm.length, 1);
+  assert.match(pm[0], /<a href="https:\/\/t\.me\/proxy\?server=a\.example[^"]*">پروکسی ۱<\/a>/);
+  assert.match(pm[0], />پروکسی ۲<\/a>/);
+  // Versioned token verifies; wrong version signature fails.
+  const envR = { TELEGRAM_WEBHOOK_SECRET: "s3cret" };
+  const uhR = await hashUserId(42, "s3cret");
+  const expR = Math.floor(Date.now() / 1000) + 3600;
+  const tokR = await personalSubToken(envR, uhR, expR, 3);
+  assert.deepEqual(await verifyPersonalSubTokenFull(envR, tokR),
+    { userHash: uhR, version: 3 });
+  assert.equal(await verifyPersonalSubTokenFull(envR,
+    tokR.replace(".3.", ".4.")), null);
+  console.log("all-sub/proxy-link/revocable-sub tests passed");
+}

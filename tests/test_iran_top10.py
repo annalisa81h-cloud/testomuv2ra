@@ -2888,7 +2888,7 @@ class Round4SourcesUiTests(unittest.TestCase):
         self.assertEqual(statuses.count("ok"), 1)  # Van-direct
         lines = []
         run_scan.log_source_stats(stats, log_fn=lines.append)
-        self.assertTrue(any(Source health: 129 configured, "
+        self.assertTrue(any("Source health: 129 configured, "
                             "0 with configs, 128 empty" in line
                             for line in lines))
 

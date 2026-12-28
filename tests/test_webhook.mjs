@@ -87,6 +87,9 @@ import {
   isVerifiedPersonal,
   scannerVerified,
   myTop50Layout,
+  isAdmin,
+  formatUsersMessages,
+  publicStatus as publicStatus2,
 } from "../telegram_webhook/worker.js";
 import { createHmac } from "node:crypto";
 
@@ -2856,3 +2859,64 @@ console.log("round4 sources/ui tests passed");
   }
 }
 console.log("verified-personal + batch-resilience tests passed");
+
+
+// --- Admin-only /users registry ---
+{
+  assert.equal(isAdmin({ OWNER_CHAT_ID: "111" }, 111, 111), true);
+  assert.equal(isAdmin({ OWNER_CHAT_ID: "111" }, 222, 222), false);
+  assert.equal(isAdmin({}, 111, 111), false); // fail closed
+  assert.equal(isAdmin({}, 111, 111, "111"), true);
+  assert.match(formatUsersMessages([{ first_name: "A<B>", username: "ab",
+    first_seen: "2026-12-28T10:00:00Z", last_seen: "2026-12-28T11:00:00Z",
+    count: 3 }]).join("\n"), /A&lt;B&gt;.*@ab/);
+  const storage = new Map();
+  const store = new ProxyStore({ storage: {
+    get: async (k) => storage.get(k),
+    put: async (k, v) => storage.set(k, v),
+  }});
+  const uEnv = { TELEGRAM_BOT_TOKEN: "t", TELEGRAM_WEBHOOK_SECRET: "s",
+    GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t",
+    OWNER_CHAT_ID: "111",
+    PROXY_STORE: { idFromName: () => "id", get: () => ({
+      fetch: (url, options = {}) => store.fetch(new Request(url, options)),
+    }) } };
+  const sent = [];
+  const uFetch = async (url, options = {}) => {
+    sent.push({ url: String(url), options });
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  // Friend opens bot -> recorded; friend /users -> denied, no list.
+  await handleUpdate({ message: { text: "/start",
+    chat: { id: 222, type: "private" },
+    from: { id: 222, first_name: "Friend", username: "friend1" } } },
+    uEnv, uFetch);
+  sent.length = 0;
+  const denied = await handleUpdate({ message: { text: "/users",
+    chat: { id: 222, type: "private" },
+    from: { id: 222, first_name: "Friend", username: "friend1" } } },
+    uEnv, uFetch);
+  assert.equal(denied.action, "users_denied");
+  assert.ok(!sent.some((c) => String(c.options.body || "")
+    .includes("friend1")));
+  // Admin /users -> list with friend, only to admin chat.
+  sent.length = 0;
+  const allowed = await handleUpdate({ message: { text: "/users",
+    chat: { id: 111, type: "private" },
+    from: { id: 111, first_name: "Owner" } } }, uEnv, uFetch);
+  assert.equal(allowed.action, "users");
+  const bodies = sent.filter((c) => c.url.includes("sendMessage"))
+    .map((c) => JSON.parse(c.options.body));
+  assert.ok(bodies.length >= 1 && bodies.every((b) => b.chat_id === 111));
+  assert.match(bodies.map((b) => b.text).join("\n"), /Friend.*@friend1/);
+  // Group /users even from admin: denied (private only).
+  const groupDenied = await handleUpdate({ message: { text: "/users",
+    chat: { id: -100, type: "supergroup" },
+    from: { id: 111, first_name: "Owner" } } }, uEnv, uFetch);
+  assert.equal(groupDenied.action, "users_denied");
+  // status.json surface never carries the registry.
+  const pub = publicStatus2({ proxy_count: 1,
+    bot_users: { 222: { username: "friend1" } } });
+  assert.equal(JSON.stringify(pub).includes("friend1"), false);
+}
+console.log("admin /users tests passed");

@@ -38,6 +38,7 @@ import subprocess
 import datetime
 import gzip
 import hashlib
+import hmac
 import html
 import inspect
 import ipaddress
@@ -6159,6 +6160,34 @@ def send_telegram(message, token, chat_id, opener=None,
         sent += 1
     return sent
 
+def register_owner_with_worker(token, chat_id, opener=None):
+    """Register owner chat id for admin-only /users in the Worker.
+
+    Signed with the bot token (held only by scanner + Worker);
+    the id is never printed. Best-effort: failure must not fail
+    the scan.
+    """
+    if not token or not chat_id:
+        return False
+    base = os.environ.get(
+        "WORKER_URL",
+        "https://iran-config-scanner-bot.annalisa81h.workers.dev"
+    ).rstrip("/")
+    sig = hmac.new(token.encode(), ("owner:%s" % chat_id).encode(),
+                   hashlib.sha256).hexdigest()
+    body = json.dumps({"chat_id": str(chat_id), "sig": sig}).encode()
+    req = urllib.request.Request(
+        base + "/api/owner-register", data=body,
+        headers={"Content-Type": "application/json"})
+    try:
+        open_fn = opener or urllib.request.urlopen
+        with open_fn(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        return bool(isinstance(data, dict) and data.get("ok"))
+    except Exception:
+        return False
+
+
 def parallel(items, fn, workers, deadline):
     """Run fn over items; return results completed by deadline.
 
@@ -6975,6 +7004,7 @@ def main(argv=None):
     if args.send_telegram:
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+        register_owner_with_worker(token, chat_id)
         try:
             sent = send_telegram(
                 message, token, chat_id,

@@ -16,6 +16,10 @@
 //   ALLOWED_CHAT_IDS=123,456     (optional allowlist)
 //   ALLOWED_USER_IDS=123,456     (optional allowlist)
 //   BOT_USERNAME=muv2tester_bot  (group commands addressed to
+//   OWNER_CHAT_ID=<numeric id>   (admin-only /users list; also
+//     accepted: ADMIN_CHAT_ID / TELEGRAM_CHAT_ID. If unset, the
+//     scanner registers its TELEGRAM_CHAT_ID via a bot-token-
+//     signed POST /api/owner-register on each scan.)
 //     another bot are ignored; set this if the bot is renamed)
 // If both ALLOWED_* vars are empty/unset, anyone who opens the bot
 // (owner + friends) can use /start and the button. If either is
@@ -236,6 +240,62 @@ export function isAllowed(env, chatId, userId) {
   const users = parseIdSet(env.ALLOWED_USER_IDS);
   if (chats.size === 0 && users.size === 0) return true;
   return chats.has(String(chatId)) || users.has(String(userId));
+}
+
+export function configuredAdminId(env) {
+  for (const key of ["OWNER_CHAT_ID", "ADMIN_CHAT_ID",
+                     "TELEGRAM_CHAT_ID"]) {
+    const v = String(env?.[key] || "").trim();
+    if (/^-?\d+$/.test(v)) return v;
+  }
+  return "";
+}
+export function isAdmin(env, chatId, userId, storedAdminId = "") {
+  const admin = configuredAdminId(env)
+    || (/^-?\d+$/.test(String(storedAdminId || ""))
+        ? String(storedAdminId) : "");
+  if (!admin) return false;  // fail closed: no admin configured
+  return String(chatId) === admin || String(userId) === admin;
+}
+export function sanitizeBotUser(raw, action, atIso) {
+  const id = String(raw?.id ?? "");
+  if (!/^\d+$/.test(id)) return null;
+  const clean = (v, n) => String(v || "").replace(/[\r\n]+/g, " ")
+    .trim().slice(0, n);
+  return { id, first_name: clean(raw?.first_name, 64),
+    last_name: clean(raw?.last_name, 64),
+    username: clean(raw?.username, 32).replace(/^@/, ""),
+    action: clean(action, 32) || "use",
+    at: atIso || new Date().toISOString() };
+}
+export function formatUsersMessages(users) {
+  const list = (Array.isArray(users) ? users : [])
+    .slice().sort((a, b) => String(b.last_seen || "")
+      .localeCompare(String(a.last_seen || "")));
+  if (!list.length) {
+    return ["👥 هنوز کاربری ثبت نشده. از وقتی این قابلیت فعال شد، هرکی ربات رو باز کنه یا دکمه بزنه اینجا میاد."];
+  }
+  const fmt = (iso) => {
+    const d = new Date(iso || "");
+    return Number.isNaN(d.getTime()) ? "نامشخص"
+      : d.toLocaleString("fa-IR", { timeZone: "Asia/Tehran",
+          dateStyle: "short", timeStyle: "short" });
+  };
+  const lines = list.map((u, i) => {
+    const name = [u.first_name, u.last_name].filter(Boolean).join(" ")
+      || "بدون اسم";
+    const uname = u.username ? ` (@${escapeHtml(u.username)})` : "";
+    return `${i + 1}. <b>${escapeHtml(name)}</b>${uname}\n   اولین: ${fmt(u.first_seen)} | آخرین: ${fmt(u.last_seen)} | ${Number(u.count) || 1} بار`;
+  });
+  const messages = [`👥 <b>کاربرهای ربات (${list.length} نفر)</b> — فقط برای تو`];
+  let cur = "";
+  for (const line of lines) {
+    if (cur && (cur + "\n\n" + line).length > 3500) {
+      messages.push(cur); cur = line;
+    } else cur = cur ? cur + "\n\n" + line : line;
+  }
+  if (cur) messages.push(cur);
+  return messages;
 }
 
 export function escapeHtml(value) {
@@ -2450,6 +2510,47 @@ export class ProxyStore {
       if (!result) return Response.json({ ok: false }, { status: 404 });
       return Response.json({ ok: true, result });
     }
+    if (request.method === "POST" && path.endsWith("/bot-user")) {
+      // Internal only (DO stub): admin user registry. Never
+      // included in /status or publicStatus.
+      let body;
+      try { body = await request.json(); }
+      catch { return Response.json({ ok: false }, { status: 400 }); }
+      const rec = sanitizeBotUser(body?.user, body?.action, body?.at);
+      if (!rec) return Response.json({ ok: false }, { status: 400 });
+      const users = (await this.state.storage.get("bot_users")) || {};
+      const old = users[rec.id];
+      users[rec.id] = { id: rec.id, first_name: rec.first_name,
+        last_name: rec.last_name, username: rec.username,
+        first_seen: old?.first_seen || rec.at, last_seen: rec.at,
+        last_action: rec.action, count: (Number(old?.count) || 0) + 1 };
+      const entries = Object.values(users)
+        .sort((a, b) => String(b.last_seen).localeCompare(
+          String(a.last_seen))).slice(0, 500);
+      await this.state.storage.put("bot_users",
+        Object.fromEntries(entries.map((u) => [u.id, u])));
+      return Response.json({ ok: true, count: entries.length });
+    }
+    if (path.endsWith("/bot-users")) {
+      const users = (await this.state.storage.get("bot_users")) || {};
+      return Response.json({ ok: true, users: Object.values(users) });
+    }
+    if (request.method === "POST" && path.endsWith("/admin-id")) {
+      let body;
+      try { body = await request.json(); }
+      catch { return Response.json({ ok: false }, { status: 400 }); }
+      const chatId = String(body?.chat_id ?? "");
+      if (!/^-?\d+$/.test(chatId)) {
+        return Response.json({ ok: false }, { status: 400 });
+      }
+      await this.state.storage.put("admin_chat_id", chatId);
+      return Response.json({ ok: true });
+    }
+    if (path.endsWith("/admin-id")) {
+      return Response.json({ ok: true,
+        admin_chat_id: (await this.state.storage.get(
+          "admin_chat_id")) || "" });
+    }
     if (path.endsWith("/status")) {
       const payload = await this.state.storage.get("latest");
       const reserve = await this.seedReserveFromStored();
@@ -2542,6 +2643,47 @@ export async function getStoreStatus(env) {
   } catch { return null; }
 }
 
+export async function recordBotUser(env, from, action) {
+  const stub = proxyStoreStub(env);
+  if (!stub || !from?.id) return false;
+  try {
+    const res = await stub.fetch("https://proxy-store/bot-user", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ user: from, action,
+        at: new Date().toISOString() }) });
+    return res.ok;
+  } catch { return false; }
+}
+export async function getBotUsers(env) {
+  const stub = proxyStoreStub(env);
+  if (!stub) return [];
+  try {
+    const res = await stub.fetch("https://proxy-store/bot-users");
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.users) ? data.users : [];
+  } catch { return []; }
+}
+export async function getStoredAdminId(env) {
+  if (configuredAdminId(env)) return configuredAdminId(env);
+  const stub = proxyStoreStub(env);
+  if (!stub) return "";
+  try {
+    const res = await stub.fetch("https://proxy-store/admin-id");
+    if (!res.ok) return "";
+    return String((await res.json())?.admin_chat_id || "");
+  } catch { return ""; }
+}
+export async function setStoredAdminId(env, chatId) {
+  const stub = proxyStoreStub(env);
+  if (!stub) return false;
+  try {
+    const res = await stub.fetch("https://proxy-store/admin-id", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: String(chatId) }) });
+    return res.ok;
+  } catch { return false; }
+}
 export async function recordProxyAttempt(env, attempt) {
   const stub = proxyStoreStub(env);
   if (!stub || !attempt) return false;
@@ -3555,6 +3697,46 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
       }, fetchImpl);
     }
     return { ok: true, ignored: true };
+  }
+
+  // Admin user registry: record name/username/time on /start and
+  // button/command use. Visible only via admin-only /users.
+  {
+    const from = message?.from || callback?.from;
+    const chatId0 = message?.chat?.id ?? callback?.message?.chat?.id;
+    if (from?.id && chatId0 != null
+        && isAllowed(env, chatId0, from.id)) {
+      const action = callback ? "button"
+        : isBotCommand(message?.text, env, "start") ? "start"
+        : String(message?.text || "").startsWith("/") ? "command"
+        : "button";
+      await recordBotUser(env, from, action);
+    }
+  }
+
+  if (isBotCommand(message?.text, env, "users")) {
+    const chatId = message.chat?.id;
+    const userId = message.from?.id;
+    const storedAdmin = await getStoredAdminId(env);
+    if (!isPrivateChat(message.chat)
+        || !isAdmin(env, chatId, userId, storedAdmin)) {
+      // Never expose the list (or confirm details) to others.
+      if (isPrivateChat(message.chat)) {
+        await telegram(env, "sendMessage", {
+          chat_id: chatId,
+          text: "این دستور فقط برای صاحب رباته.",
+        }, fetchImpl);
+      }
+      return { ok: true, action: "users_denied" };
+    }
+    for (const text of formatUsersMessages(await getBotUsers(env))) {
+      await telegram(env, "sendMessage", {
+        chat_id: chatId, text, parse_mode: "HTML",
+        disable_web_page_preview: true,
+        reply_markup: await replyKeyboardForUser(env, userId, chatId),
+      }, fetchImpl);
+    }
+    return { ok: true, action: "users" };
   }
 
   if (isBotCommand(message?.text, env, "start")) {
@@ -5066,6 +5248,26 @@ export default {
     }
     if (request.method !== "POST") {
       return new Response("Method not allowed", { status: 405 });
+    }
+    if (request.method === "POST" && path === "/api/owner-register") {
+      // Scanner (GitHub Actions) registers the owner's chat id:
+      // signed with the bot token, which only the scanner and
+      // this Worker hold. No id is ever returned.
+      let body;
+      try { body = await request.json(); } catch { body = null; }
+      const chatId = String(body?.chat_id ?? "");
+      const sig = String(body?.sig || "");
+      if (!env.TELEGRAM_BOT_TOKEN || !/^-?\d+$/.test(chatId)
+          || !/^[0-9a-f]{64}$/.test(sig)) {
+        return Response.json({ ok: false }, { status: 400 });
+      }
+      const expected = bytesToHex(await hmacSha256(
+        textEncoder.encode(env.TELEGRAM_BOT_TOKEN), `owner:${chatId}`));
+      if (!timingSafeEqualStr(expected, sig)) {
+        return Response.json({ ok: false }, { status: 403 });
+      }
+      const ok = await setStoredAdminId(env, chatId);
+      return Response.json({ ok }, { status: ok ? 200 : 503 });
     }
     const expectedSecret = env.TELEGRAM_WEBHOOK_SECRET || "";
     if (!expectedSecret) {

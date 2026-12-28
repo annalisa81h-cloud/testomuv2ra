@@ -1096,7 +1096,13 @@ export function subscriptionLines(items, limit = Infinity) {
     seen.add(cfg);
     // Unique short ASCII name: duplicate/Persian/emoji names break some clients.
     const name=`config-${lines.length+1}`;
-    lines.push(cfg.startsWith("vmess://")?cfg+"#"+name:cfg+"#"+name);
+    if(cfg.startsWith("vmess://")){
+      // v2rayNG base64-decodes everything after vmess://; a
+      // #name fragment makes it drop every VMess on import.
+      // Name goes in the JSON "ps" field, no fragment.
+      const j=JSON.parse(b64DecodeText(cfg.slice(8)));j.ps=name;
+      lines.push("vmess://"+b64EncodeText(JSON.stringify(j)));
+    }else lines.push(cfg+"#"+name);
     if(lines.length>=limit)break;
   }
   return lines;

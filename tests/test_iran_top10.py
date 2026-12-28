@@ -3010,6 +3010,22 @@ class AllSubPartsTest(unittest.TestCase):
         self.assertEqual(index["all"], 4500)
         self.assertEqual(index["all_parts"], counts)
 
+    def test_vmess_name_in_ps_no_fragment(self):
+        # v2rayNG drops VMess lines carrying a #name fragment
+        # (it base64-decodes the whole tail); name must be in ps.
+        raw = "vmess://" + base64.b64encode(json.dumps({
+            "v": "2", "ps": "x", "add": "a.example.com",
+            "port": "443",
+            "id": "11111111-1111-4111-8111-111111111111",
+            "aid": "0", "net": "tcp", "type": "none",
+            "tls": "tls", "sni": "a.example.com"}).encode()).decode()
+        lines = run_scan.subscription_lines([raw])
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn("#", lines[0])
+        j = json.loads(base64.b64decode(
+            lines[0][len("vmess://"):], validate=True))
+        self.assertEqual(j["ps"], "config-1")
+
     def test_vmess_standard_base64_with_padding(self):
         raw = "vmess://" + base64.b64encode(json.dumps({
             "v": "2", "ps": "x", "add": "a.example.com",

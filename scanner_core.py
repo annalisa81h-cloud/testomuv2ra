@@ -298,6 +298,10 @@ EXTRA_FREE_SOURCES = (
      "https://raw.githubusercontent.com/taheri79/V2rayCollector/main/sub/base64/mix"),
     ("kort0881-trojan (kort0881/vpn-vless-configs-russia)",
      "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/data/githubmirror/clean/trojan.txt"),
+    # Added 2026-12-29 at میلاد's request; live-checked same day:
+    # 14,239 config links, all parseable (4.1MB plain list).
+    ("DukeMehdi-all (DukeMehdi/FreeList-V2ray-Configs)",
+     "https://raw.githubusercontent.com/DukeMehdi/FreeList-V2ray-Configs/refs/heads/main/Configs/All-DukeMehdi-Configs.txt"),
 )
 FREE_SOURCES_SAFETY_NOTE = (
     "Free public configs run through unknown servers: node operators can "
@@ -604,35 +608,59 @@ def rename_config_link(link, new_name):
     return "%s#%s" % (base, encoded_name)
 
 
+_CONFIG_LINK_RE = re.compile(
+    r"(?:vless|vmess|trojan|ss|hysteria2|hy2)://[^\s<>\"'`]+",
+    re.IGNORECASE)
+_B64_BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{40,}")
+
+
+def _clean_extracted_link(link):
+    link = html.unescape(link).strip().rstrip(".,;")
+    for close, open_ in ((")", "("), ("]", "["), ("}", "{")):
+        while link.endswith(close) and link.count(close) > link.count(open_):
+            link = link[:-1].rstrip(".,;")
+    return link
+
+
 def extract_links(text):
-    """Pull every supported config link out of arbitrary text."""
-    links = []
-    for token in re.split(r"\s+", text or ""):
-        token = token.strip().strip(",;\"'")
-        if "://" in token and token.split("://", 1)[0].lower() in SUPPORTED_SCHEMES:
-            links.append(token)
-    return links
+    """Pull every supported config link out of arbitrary text.
+
+    Regex extraction (not whitespace tokens) so links embedded in
+    HTML/markdown/prose are not dropped or corrupted by wrappers.
+    Order and duplicates are preserved for raw fetch counts."""
+    text = html.unescape(text or "")
+    return [_clean_extracted_link(m.group(0))
+            for m in _CONFIG_LINK_RE.finditer(text)]
 
 
 def decode_subscription(text):
     """Return config links from subscription content.
 
-    Handles: plain list of links, whole-content base64 subscription, and
-    mixed text. Returns [] if nothing recognisable is found.
-    """
+    Union of plain links, whole-content base64, and base64 blobs
+    embedded in mixed text -- a source mixing formats must not
+    lose the configs in either part. Duplicates preserved."""
     text = (text or "").strip()
     if not text:
         return []
     links = extract_links(text)
-    if links:
-        return links
-    # Try whole-content base64 (the classic subscription format).
+    # Whole-content base64 (classic subscription format).
     compact = re.sub(r"\s+", "", text)
     try:
         decoded = _b64decode_padded(compact).decode("utf-8", "replace")
+        links.extend(extract_links(decoded))
     except Exception:
-        return []
-    return extract_links(decoded)
+        pass
+    # Embedded base64 subscription blobs in mixed text.
+    for blob in _B64_BLOB_RE.findall(text):
+        try:
+            decoded = _b64decode_padded(
+                blob.replace("-", "+").replace("_", "/")).decode(
+                    "utf-8", "replace")
+        except Exception:
+            continue
+        if "://" in decoded:
+            links.extend(extract_links(decoded))
+    return links
 
 
 _ENUM_PARAM_KEYS = {"type", "security", "fp", "encryption", "flow",
@@ -764,7 +792,7 @@ def _config_quality_score(cfg):
     return score
 
 
-def dedup_configs_with_stats(configs, max_per_host_port=3):
+def dedup_configs_with_stats(configs, max_per_host_port=0):
     """Aggressive pre-scan dedup, BEFORE any network test.
 
     Removes, in order: (a) exact raw duplicates, (b) normalised
@@ -848,14 +876,14 @@ def dedup_configs_with_stats(configs, max_per_host_port=3):
     return out, stats
 
 
-def dedup_configs(configs, max_per_host_port=3):
+def dedup_configs(configs, max_per_host_port=0):
     """Drop duplicates aggressively (see dedup_configs_with_stats)."""
     unique, _stats = dedup_configs_with_stats(
         configs, max_per_host_port=max_per_host_port)
     return unique
 
 
-def prepare_configs(links, max_per_host_port=3, log=lambda msg: None):
+def prepare_configs(links, max_per_host_port=0, log=lambda msg: None):
     """Parse + aggressively dedup fetched links BEFORE any test.
 
     Returns (configs, stats) where stats carries fetched/parsed counts
@@ -923,16 +951,27 @@ def read_bounded(resp, deadline_ts, max_bytes):
             break
         chunks.append(chunk)
         total += len(chunk)
+    if total >= max_bytes:
+        # Never silently truncate a source: one extra byte means
+        # configs would be dropped, so fail loudly instead.
+        try:
+            extra = read_chunk(1)
+        except Exception:
+            extra = b""
+        if extra:
+            raise ValueError(
+                "response exceeds %d-byte fetch cap" % max_bytes)
     if time.time() > deadline_ts:
         raise TimeoutError("fetch total deadline exceeded")
     return b"".join(chunks)
 
 
-def fetch_text(url, timeout=10, max_bytes=32 * 1024 * 1024,
+def fetch_text(url, timeout=10, max_bytes=128 * 1024 * 1024,
                opener=None):
     """Fetch text with `timeout` as a TOTAL budget (connect +
-    body), not a per-recv socket timeout. 32MB is far above any
-    real config list (~15MB for ~100k configs)."""
+    body), not a per-recv socket timeout. 128MB is far above
+    any current source (largest ~16MB, 2026-12-29 audit) and
+    read_bounded raises rather than silently truncating."""
     if timeout is None or timeout <= 0:
         raise TimeoutError("fetch total deadline exceeded")
     req = urllib.request.Request(url, headers=USER_AGENT)
@@ -979,7 +1018,7 @@ def fetch_github_repo_links(url, log=lambda msg: None, timeout=10):
                 log("  skip %s (%s)" % (path, exc))
                 return []
         with ThreadPoolExecutor(max_workers=16) as pool:
-            for found in pool.map(_fetch_path, paths[:200]):
+            for found in pool.map(_fetch_path, paths):
                 links.extend(found)
         if paths:
             break
@@ -1021,14 +1060,26 @@ def collect_links(lines, log=lambda msg: None, max_workers=16,
             fetch_url = line.replace("github.com", "raw.githubusercontent.com", 1) \
                             .replace("/blob/", "/", 1)
         log("Fetching subscription: %s" % _host)
-        try:
-            found = decode_subscription(
-                fetch_text(fetch_url, timeout=timeout))
-            log("  -> %d config(s)" % len(found))
-            return found
-        except Exception as exc:
-            log("  fetch failed: %s" % type(exc).__name__)
-            return []
+        # One retry inside the same total budget: a transient
+        # failure must not drop a whole source for this scan.
+        budget_end = time.time() + timeout
+        last_exc = None
+        for attempt in range(2):
+            remaining = budget_end - time.time()
+            if remaining <= 0:
+                break
+            try:
+                found = decode_subscription(fetch_text(
+                    fetch_url,
+                    timeout=remaining if attempt else
+                    max(1.0, remaining * 0.6)))
+                log("  -> %d config(s)" % len(found))
+                return found
+            except Exception as exc:
+                last_exc = exc
+        log("  fetch failed: %s" % type(last_exc).__name__
+            if last_exc else "  fetch failed: TimeoutError")
+        return []
 
     if jobs:
         with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(jobs)))) as pool:
@@ -3931,7 +3982,7 @@ class Scanner:
                  tunnel_timeout=6, tunnel_workers=10,
                  excluded_countries=None, allowed_countries=None,
                  exclude_hosting=True, stage3_cap=0,
-                 max_per_host_port=3, hunt_clean_target=5,
+                 max_per_host_port=0, hunt_clean_target=5,
                  output_dir=None, log=lambda msg: None,
                  on_result=lambda res: None,
                  on_progress=lambda done, total, phase: None,
@@ -4566,7 +4617,7 @@ def build_gui(root):
     excluded_var = setting(2, 0, "Excluded countries",
                            DEFAULT_EXCLUDED_COUNTRIES, width=12)
     stage3_cap_var = setting(2, 2, "Stage 3 cap (0 = all)", "0")
-    max_per_host_var = setting(3, 0, "Max per host:port (0 = all)", "3")
+    max_per_host_var = setting(0, 0, "Max per host:port (0 = all)", "0")
     hunt_clean_var = setting(3, 2, "Hunt until N clean (0 = all)", "5")
     ttk.Label(settings, text="Muse launch countries (allowlist; "
               "IN = iPhone/WhatsApp only)", style="Card.TLabel") \

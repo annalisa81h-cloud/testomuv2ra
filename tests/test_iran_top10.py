@@ -242,8 +242,8 @@ class IranTop10Tests(unittest.TestCase):
 
     def test_all_configured_sources_present_once(self):
         sources = run_scan.ordered_preset_sources()
-        self.assertEqual(len(sources), 126)
-        self.assertEqual(len({sid for *_rest, sid in sources}), 126)
+        self.assertEqual(len(sources), 127)
+        self.assertEqual(len({sid for *_rest, sid in sources}), 127)
         labels = [label for _p, label, _url, _sid in sources]
         self.assertEqual(labels.count("Van-sub"), 15)
         self.assertEqual(labels.count("Van-direct"), 1)
@@ -251,7 +251,7 @@ class IranTop10Tests(unittest.TestCase):
             sum(1 for label in labels if label.startswith("TG:")), 33)
         self.assertEqual(len(core.PRESET_SOURCES), 15)
         self.assertEqual(len(core.PRESET_CONFIGS), 20)
-        self.assertEqual(len(core.EXTRA_FREE_SOURCES), 77)
+        self.assertEqual(len(core.EXTRA_FREE_SOURCES), 78)
         # No duplicate subscription URL or Telegram channel
         # (case-insensitive) anywhere in the configured sources.
         urls = [url for _p, _l, url, _sid in sources if url]
@@ -1355,9 +1355,9 @@ class StrongFreshTests(unittest.TestCase):
 
 class RuntimeBudgetTests(unittest.TestCase):
     def test_total_budget_8_to_12_minutes(self):
-        self.assertLessEqual(run_scan.DEADLINE_SECONDS, 12 * 60)
-        self.assertLessEqual(run_scan.STAGE1_DEADLINE_SECONDS, 9 * 60)
-        self.assertLessEqual(run_scan.FETCH_DEADLINE_SECONDS, 90)
+        self.assertLessEqual(run_scan.DEADLINE_SECONDS, 14 * 60)
+        self.assertLessEqual(run_scan.STAGE1_DEADLINE_SECONDS, 10 * 60)
+        self.assertLessEqual(run_scan.FETCH_DEADLINE_SECONDS, 180)
         # Expanded, time-boxed speed/deep pools (see stage
         # budget test): caps alone do not set duration.
         self.assertLessEqual(run_scan.SPEED_PHASE_MAX, 600)
@@ -1721,7 +1721,7 @@ class AuditRegression2Tests(unittest.TestCase):
             "same.example.com:443?security=tls&type=tcp"
             "&sni=same.example.com#plain", "big", 5, "big"))
         out, _stats = run_scan.prepare_prioritized(
-            tagged, log_fn=lambda _m: None)
+            tagged, max_per_host_port=3, log_fn=lambda _m: None)
         self.assertEqual(len(out), 3)
         self.assertTrue(any(run_scan.is_plain_tcp_tls(c) for c in out))
 
@@ -1909,7 +1909,7 @@ class Sources126QaTests(unittest.TestCase):
                 collect_fn=collect_fn, telegram_fn=telegram_fn,
                 log_fn=lambda _m: None,
                 deadline=run_scan.time.time() + 600)
-        self.assertEqual(len(started), 125)  # +1 direct, no fetch
+        self.assertEqual(len(started), 126)  # +1 direct, no fetch
         urls = [u for kind, u, _t in started if kind == "sub"]
         caa = next(i for i, u in enumerate(urls)
                    if "iran-verified" in u)
@@ -2045,12 +2045,12 @@ class Sources126QaTests(unittest.TestCase):
         self.assertEqual(payload["catalog_total"], 400)
 
     def test_stage_budgets_fit_hard_deadline(self):
-        self.assertEqual(run_scan.FETCH_DEADLINE_SECONDS, 90)
-        self.assertEqual(run_scan.FETCH_WORKERS, 48)
-        self.assertLessEqual(run_scan.FETCH_SOURCE_TIMEOUT, 20)
-        self.assertEqual(run_scan.TCP_DEADLINE_SECONDS, 300)
-        self.assertEqual(run_scan.STAGE1_DEADLINE_SECONDS, 480)
-        self.assertEqual(run_scan.DEADLINE_SECONDS, 660)
+        self.assertEqual(run_scan.FETCH_DEADLINE_SECONDS, 180)
+        self.assertEqual(run_scan.FETCH_WORKERS, 127)
+        self.assertLessEqual(run_scan.FETCH_SOURCE_TIMEOUT, 60)
+        self.assertEqual(run_scan.TCP_DEADLINE_SECONDS, 390)
+        self.assertEqual(run_scan.STAGE1_DEADLINE_SECONDS, 570)
+        self.assertEqual(run_scan.DEADLINE_SECONDS, 780)
         # Tunnel window after a full TCP stage; speed+deep+save
         # window after a full tunnel stage (speed to +540, deep
         # reserve 75s to +615, save reserve 45s to +660).
@@ -2063,7 +2063,7 @@ class Sources126QaTests(unittest.TestCase):
         self.assertEqual(
             run_scan.DEADLINE_SECONDS
             - run_scan.IRAN_RESERVE_SECONDS
-            - run_scan.DEEP_RESERVE_SECONDS, 540)
+            - run_scan.DEEP_RESERVE_SECONDS, 660)
 
     def test_speed_skipped_is_not_failed(self):
         cands = [make_plain("skip-%d" % i, speed=-1)
@@ -2464,9 +2464,9 @@ class QualityRankingTests(unittest.TestCase):
         lines = base64.b64decode(
             files["subs/all.txt"]).decode().splitlines()
         self.assertIn("strong.example.com", lines[0])
-        # Same server capped at 2 credentials in catalog subs.
+        # No per-server cap: every distinct credential is kept.
         self.assertEqual(
-            sum(1 for l in lines if "strong.example.com" in l), 2)
+            sum(1 for l in lines if "strong.example.com" in l), 4)
         self.assertIn("weak", lines[-1])
 
     def test_stamp_pool_does_not_carry_stale_speed(self):
@@ -2836,7 +2836,7 @@ class Round4SourcesUiTests(unittest.TestCase):
             log_fn=lambda _m: None,
             deadline=run_scan.time.time() + 600,
             health_out=health)
-        self.assertEqual(len(health), 126)
+        self.assertEqual(len(health), 127)
         by_label = {row["label"]: row["status"]
                     for row in health.values()}
         self.assertEqual(by_label["Pawdroid"], "failed")
@@ -2846,17 +2846,17 @@ class Round4SourcesUiTests(unittest.TestCase):
         self.assertEqual(by_label["CNT-Cafe"], "ok")
         self.assertEqual(by_label["Van-direct"], "ok")
         summary = run_scan.source_health_summary(health)
-        self.assertEqual(summary["configured"], 126)
+        self.assertEqual(summary["configured"], 127)
         self.assertEqual(summary["empty"], 1)
         self.assertEqual(summary["failed"], 2)
         self.assertEqual(summary["partial"], 1)
-        self.assertEqual(summary["with_configs"], 123)
+        self.assertEqual(summary["with_configs"], 124)
         self.assertIn("aiboboxx", summary["empty_sources"])
         # Depth: primary channels 150, extra channels 100.
         for channel in run_scan.TELEGRAM_CHANNELS:
-            self.assertEqual(limits[channel], 150)
+            self.assertEqual(limits[channel], 500)
         for channel in run_scan.EXTRA_TELEGRAM_CHANNELS:
-            self.assertEqual(limits[channel], 100)
+            self.assertEqual(limits[channel], 300)
 
     def test_fetch_health_deadline_is_inconclusive(self):
         health = {}
@@ -2867,7 +2867,7 @@ class Round4SourcesUiTests(unittest.TestCase):
             deadline=run_scan.time.time() - 1,
             health_out=health)
         self.assertEqual(out, [])
-        self.assertEqual(len(health), 126)
+        self.assertEqual(len(health), 127)
         self.assertTrue(all(row["status"] == "deadline"
                             for row in health.values()))
 
@@ -2883,14 +2883,14 @@ class Round4SourcesUiTests(unittest.TestCase):
             [], [], [], [], [], [], [], health=health)
         # All 126 configured sources appear even with zero
         # fetched configs; dead ones are not silently absent.
-        self.assertEqual(len(stats), 126)
+        self.assertEqual(len(stats), 127)
         statuses = [row["status"] for row in stats.values()]
-        self.assertEqual(statuses.count("empty"), 125)
+        self.assertEqual(statuses.count("empty"), 126)
         self.assertEqual(statuses.count("ok"), 1)  # Van-direct
         lines = []
         run_scan.log_source_stats(stats, log_fn=lines.append)
-        self.assertTrue(any("Source health: 126 configured, "
-                            "0 with configs, 125 empty" in line
+        self.assertTrue(any("Source health: 127 configured, "
+                            "0 with configs, 126 empty" in line
                             for line in lines))
 
     def test_source_health_streaks_and_pruning(self):
@@ -2955,13 +2955,13 @@ class Round4SourcesUiTests(unittest.TestCase):
                   "duplicates_removed": 200, "catalog_total": 800,
                   "catalog_countries": 40, "working": 100,
                   "speed_ok": 50, "speed_tested": 60,
-                  "source_health": {"configured": 126,
+                  "source_health": {"configured": 127,
                                     "with_configs": 110,
                                     "empty": 9, "failed": 4,
                                     "deadline": 3},
                   "subs": {"all": 700, "alive": 90}}
         msg = run_scan.build_telegram_message(funnel, [])
-        self.assertIn("منابع: 110 از 126", msg)
+        self.assertIn("منابع: 110 از 127", msg)
         self.assertIn("کاتالوگ کامل بر اساس کشور: 800", msg)
         self.assertIn("ساب گیت‌هاب: همه 700، زنده 90", msg)
 
@@ -2969,3 +2969,27 @@ class Round4SourcesUiTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+
+class FullFetchCompletenessTests(unittest.TestCase):
+    def test_duke_mehdi_source_present_once(self):
+        urls = [u for _p, _l, u, _s in run_scan.ordered_preset_sources()]
+        self.assertEqual(sum("DukeMehdi" in (u or "") for u in urls), 1)
+
+    def test_mixed_plain_and_base64_source_loses_nothing(self):
+        import base64 as _b64
+        plain = "vless://11111111-1111-4111-8111-111111111111@a.example.com:443#x"
+        hidden = "trojan://pw@b.example.com:443#y"
+        blob = _b64.b64encode(hidden.encode()).decode()
+        found = core.decode_subscription(plain + "\n" + blob)
+        self.assertIn(plain, found)
+        self.assertIn(hidden, found)
+
+    def test_no_per_host_cap_by_default(self):
+        links = [
+            "vless://%08d-1111-4111-8111-111111111111@same.example.com:443#x" % i
+            for i in range(10)]
+        configs, stats = run_scan.prepare_prioritized(
+            [(x, "t", 5, "t:1") for x in links], log_fn=lambda _m: None)
+        self.assertEqual(len(configs), 10)
+        self.assertEqual(stats["per_host_removed"], 0)

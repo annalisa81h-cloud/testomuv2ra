@@ -4,7 +4,7 @@
 The scan runs on a GitHub runner, not on the user's system and not
 on Muse's server. The workflow attempts four times an hour but
 the schedule guard dedupes full scans to roughly one per 20h
-(manual runs and SCAN_VERSION bumps always run). It fetches 126
+(manual runs and SCAN_VERSION bumps always run). It fetches 127
 preset sources, builds the full country/type catalog, checks which
 configs actually open a tunnel, measures bounded download speed
 and sustained usability through finalist tunnels, and publishes
@@ -63,7 +63,7 @@ DEFAULT_CORE_PATH = os.path.join(BASE, "core", "sing-box")
 # Bump when probe/selection behaviour changes: the schedule guard
 # always runs once after a version change, then dedupes extra
 # schedule/dispatch attempts for roughly an hour.
-SCAN_VERSION = "2026-12-27-round4-sources-ui"
+SCAN_VERSION = "2026-12-29-full-fetch-dukemehdi"
 
 # Caps sized for GitHub Actions: TCP-check everything (cheap), then
 # spend the tunnel budget on prioritised survivors. Target total
@@ -72,7 +72,7 @@ SCAN_VERSION = "2026-12-27-round4-sources-ui"
 # from starving the stage-3 clean hunt.
 TCP_CONCURRENCY = 2000
 TCP_TIMEOUT = 0.8
-TCP_DEADLINE_SECONDS = 300  # fetch+geo+parse+TCP done by ~5m
+TCP_DEADLINE_SECONDS = 390  # fetch+geo+parse+TCP done by ~6.5m
 TUNNEL_WORKERS = 120
 STAGE1_TUNNEL_TIMEOUT = 4
 STAGE3_TUNNEL_TIMEOUT = 10
@@ -86,7 +86,7 @@ STAGE1_CAP = 12000      # prioritised cap: plain/TG/diverse first
 # configs, while speed/deep (the ranking evidence that decides
 # the shown lists) was squeezed into ~60s and deep-tested only
 # 60 configs. Quality evidence beats catalog alive count.
-STAGE1_DEADLINE_SECONDS = 480  # tunnel stage ends by ~8m
+STAGE1_DEADLINE_SECONDS = 570  # tunnel stage ends by ~9.5m
 FINALIST_CAP = 60       # legacy first-batch size / compatibility
 QUALIFICATION_POOL_CAP = 100000  # ALL foreign-passed configs
 QUALIFICATION_BATCH_SIZE = 160  # speed-test batch size
@@ -104,7 +104,7 @@ SPEED_RETRY_MAX_BYTES = 512 * 1024
 SPEED_RETRY_TIMEOUT = 5
 SPEED_RETRY_CAP = 40
 SPEED_DEADLINE_SECONDS = 180
-DEADLINE_SECONDS = 11 * 60  # hard cap: manual run ~8-12m total
+DEADLINE_SECONDS = 13 * 60  # hard cap: completeness first
 TOP_N = 10
 IRAN_TOP100 = 200       # Iran ping on 200 best speed-passed (reach 50 qualified)
 IRAN_RESERVE_SECONDS = 45  # save/telegram reserve (no Iran probing)
@@ -312,10 +312,10 @@ EXTRA_TELEGRAM_CHANNELS = (
 # behind 30 deep channel crawls. Freshness scoring already
 # decays to 0 past position 60, so depth past ~100 mainly fed
 # the catalog/TCP stage, not the shown lists.
-TELEGRAM_MESSAGES_PER_CHANNEL = 150
-TELEGRAM_EXTRA_MESSAGES_PER_CHANNEL = 100
-TELEGRAM_MAX_PAGES = 8       # ~20 messages/page -> 150 needs 8 pages
-TELEGRAM_FETCH_TIMEOUT = 8
+TELEGRAM_MESSAGES_PER_CHANNEL = 500
+TELEGRAM_EXTRA_MESSAGES_PER_CHANNEL = 300
+TELEGRAM_MAX_PAGES = 25      # ~20 messages/page -> 500 needs 25 pages
+TELEGRAM_FETCH_TIMEOUT = 15
 TELEGRAM_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -500,7 +500,7 @@ def fetch_telegram_channel(channel,
             with open_fn(req, timeout=page_timeout) as resp:
                 page_html = core.read_bounded(
                     resp, time.time() + page_timeout,
-                    8 * 1024 * 1024).decode("utf-8", "replace")
+                    32 * 1024 * 1024).decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
             log_fn("Telegram channel %s: HTTP %s, skipping%s"
                    % (channel, exc.code,
@@ -559,7 +559,7 @@ def ordered_preset_sources():
     3 primary + 30 extra Telegram channels, Alirewa top/full,
     morpheus-lite, all 15 PRESET_SOURCES, the 20 PRESET_CONFIGS as
     one direct source, and every remaining EXTRA_FREE_SOURCES entry
-    (126 sources total: 92 subscription URLs + 33 Telegram
+    (127 sources total: 93 subscription URLs + 33 Telegram
     channels + 1 direct).
     """
     out = []
@@ -598,6 +598,7 @@ def ordered_preset_sources():
         "mohammadaz2": 4, "vorz1k": 4, "miladtahanian": 4,
         "taheri79-mix": 4,
         "Surfboard-mixed": 5, "kort0881-trojan": 5,
+        "DukeMehdi-all": 4,
     }
     for name, url in core.EXTRA_FREE_SOURCES:
         if url not in used:
@@ -614,8 +615,8 @@ def ordered_preset_sources():
     return out
 
 
-FETCH_DEADLINE_SECONDS = 90
-FETCH_WORKERS = 48  # 126 sources; deadline unchanged (90s)
+FETCH_DEADLINE_SECONDS = 180
+FETCH_WORKERS = 127  # every source starts at once; none queues
 # Per-subscription TOTAL fetch budget (connect+body). Mocked
 # timing simulation (126 sources, FIFO 48 workers): typical
 # GitHub-runner latencies finish in ~13s, a slow scenario ~22s,
@@ -623,7 +624,7 @@ FETCH_WORKERS = 48  # 126 sources; deadline unchanged (90s)
 # 10s with every Telegram channel taking 8 pages x 8s finishes
 # in ~70s -- 90s/48 workers is realistic PROVIDED each fetch is
 # total-time bounded (see core.read_bounded).
-FETCH_SOURCE_TIMEOUT = 20
+FETCH_SOURCE_TIMEOUT = 60
 
 
 def _accepts_kw(fn, name):
@@ -1233,7 +1234,7 @@ def candidate_score(res):
             - min(latency, 1000) / 25.0)
 
 
-def prepare_prioritized(tagged, max_per_host_port=3, log_fn=None):
+def prepare_prioritized(tagged, max_per_host_port=0, log_fn=None):
     """Parse + dedup-first, keeping source priority on each config.
 
     Configs are ordered by (source priority, Iran-reachability)
@@ -5621,7 +5622,7 @@ def _sub_server_key(sanitized):
     return (core.norm_host(cfg.host), cfg.port)
 
 
-def subscription_lines(configs, max_per_server=2):
+def subscription_lines(configs, max_per_server=0):
     """Sanitized, deduped, one config per line, unique ASCII
     names, at most `max_per_server` credentials per server
     host:port (input order is ranked, so the best copies win;
@@ -5642,7 +5643,7 @@ def subscription_lines(configs, max_per_server=2):
     return lines
 
 
-def subscription_body(configs, max_per_server=2):
+def subscription_body(configs, max_per_server=0):
     """Standard base64 sub: one config per line inside, LF endings."""
     lines = subscription_lines(configs, max_per_server=max_per_server)
     if not lines:
@@ -5718,7 +5719,7 @@ def build_github_sub_files(payload):
         "subs/all.txt": subscription_body([r[3] for r in rows]),
         # Alive sub is a recommended list: one per server.
         "subs/alive.txt": subscription_body(
-            alive_configs, max_per_server=1),
+            alive_configs, max_per_server=0),
     }
     codes_by_name = {}
     for code in countries:
@@ -6565,7 +6566,7 @@ def main(argv=None):
         health_out=source_health)
     health_streaks = record_source_health(state, source_health)
     fetch_done_at = time.time()
-    configs, stats = prepare_prioritized(tagged, max_per_host_port=3)
+    configs, stats = prepare_prioritized(tagged, max_per_host_port=0)
     funnel = {"fetched": stats["fetched"],
               "raw_fetched": stats["fetched"],
               "raw_fetched_sources": max(0, stats["fetched"] - len(pool_links)),
@@ -6575,6 +6576,13 @@ def main(argv=None):
               "parsed": stats["parsed"],
               "after_dedup": len(configs),
               "duplicates_removed": stats["removed"],
+              "exact_duplicates_removed": stats.get("exact_removed", 0),
+              "normalized_duplicates_removed":
+                  stats.get("normalized_removed", 0),
+              "endpoint_duplicates_removed":
+                  stats.get("endpoint_removed", 0),
+              "per_host_removed": stats.get("per_host_removed", 0),
+              "unparsed": stats.get("unparsed", 0),
               "per_protocol": stats["per_protocol"],
               "total": len(configs), "tcp_alive": 0, "working": 0,
               "deduped": 0, "finalists": 0, "usable": 0,
@@ -6593,7 +6601,7 @@ def main(argv=None):
     # (TCP ends +300, tunnel +480, speed to +540, deep to
     # +615, save reserve to hard deadline +660).
     geo_map = classify_config_countries(
-        configs, state=state, deadline=started + 180)
+        configs, state=state, deadline=started + 270)
     funnel["geo_known"] = sum(1 for v in geo_map.values() if v)
     funnel["stage_seconds"] = {
         "fetch": round(fetch_done_at - started, 1),

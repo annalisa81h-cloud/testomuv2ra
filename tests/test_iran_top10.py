@@ -242,8 +242,8 @@ class IranTop10Tests(unittest.TestCase):
 
     def test_all_configured_sources_present_once(self):
         sources = run_scan.ordered_preset_sources()
-        self.assertEqual(len(sources), 128)
-        self.assertEqual(len({sid for *_rest, sid in sources}), 128)
+        self.assertEqual(len(sources), 129)
+        self.assertEqual(len({sid for *_rest, sid in sources}), 129)
         labels = [label for _p, label, _url, _sid in sources]
         self.assertEqual(labels.count("Van-sub"), 15)
         self.assertEqual(labels.count("Van-direct"), 1)
@@ -251,7 +251,7 @@ class IranTop10Tests(unittest.TestCase):
             sum(1 for label in labels if label.startswith("TG:")), 33)
         self.assertEqual(len(core.PRESET_SOURCES), 15)
         self.assertEqual(len(core.PRESET_CONFIGS), 20)
-        self.assertEqual(len(core.EXTRA_FREE_SOURCES), 79)
+        self.assertEqual(len(core.EXTRA_FREE_SOURCES), 80)
         # No duplicate subscription URL or Telegram channel
         # (case-insensitive) anywhere in the configured sources.
         urls = [url for _p, _l, url, _sid in sources if url]
@@ -1908,7 +1908,7 @@ class Sources126QaTests(unittest.TestCase):
                 collect_fn=collect_fn, telegram_fn=telegram_fn,
                 log_fn=lambda _m: None,
                 deadline=run_scan.time.time() + 600)
-        self.assertEqual(len(started), 127)  # +1 direct, no fetch
+        self.assertEqual(len(started), 128)  # +1 direct, no fetch
         urls = [u for kind, u, _t in started if kind == "sub"]
         caa = next(i for i, u in enumerate(urls)
                    if "iran-verified" in u)
@@ -2045,7 +2045,7 @@ class Sources126QaTests(unittest.TestCase):
 
     def test_stage_budgets_fit_hard_deadline(self):
         self.assertEqual(run_scan.FETCH_DEADLINE_SECONDS, 180)
-        self.assertEqual(run_scan.FETCH_WORKERS, 128)
+        self.assertEqual(run_scan.FETCH_WORKERS, 129)
         self.assertLessEqual(run_scan.FETCH_SOURCE_TIMEOUT, 60)
         self.assertEqual(run_scan.TCP_DEADLINE_SECONDS, 390)
         self.assertEqual(run_scan.STAGE1_DEADLINE_SECONDS, 570)
@@ -2835,7 +2835,7 @@ class Round4SourcesUiTests(unittest.TestCase):
             log_fn=lambda _m: None,
             deadline=run_scan.time.time() + 600,
             health_out=health)
-        self.assertEqual(len(health), 128)
+        self.assertEqual(len(health), 129)
         by_label = {row["label"]: row["status"]
                     for row in health.values()}
         self.assertEqual(by_label["Pawdroid"], "failed")
@@ -2845,11 +2845,11 @@ class Round4SourcesUiTests(unittest.TestCase):
         self.assertEqual(by_label["CNT-Cafe"], "ok")
         self.assertEqual(by_label["Van-direct"], "ok")
         summary = run_scan.source_health_summary(health)
-        self.assertEqual(summary["configured"], 128)
+        self.assertEqual(summary["configured"], 129)
         self.assertEqual(summary["empty"], 1)
         self.assertEqual(summary["failed"], 2)
         self.assertEqual(summary["partial"], 1)
-        self.assertEqual(summary["with_configs"], 125)
+        self.assertEqual(summary["with_configs"], 126)
         self.assertIn("aiboboxx", summary["empty_sources"])
         # Depth: primary channels 150, extra channels 100.
         for channel in run_scan.TELEGRAM_CHANNELS:
@@ -2866,7 +2866,7 @@ class Round4SourcesUiTests(unittest.TestCase):
             deadline=run_scan.time.time() - 1,
             health_out=health)
         self.assertEqual(out, [])
-        self.assertEqual(len(health), 128)
+        self.assertEqual(len(health), 129)
         self.assertTrue(all(row["status"] == "deadline"
                             for row in health.values()))
 
@@ -2882,14 +2882,14 @@ class Round4SourcesUiTests(unittest.TestCase):
             [], [], [], [], [], [], [], health=health)
         # All 126 configured sources appear even with zero
         # fetched configs; dead ones are not silently absent.
-        self.assertEqual(len(stats), 128)
+        self.assertEqual(len(stats), 129)
         statuses = [row["status"] for row in stats.values()]
-        self.assertEqual(statuses.count("empty"), 127)
+        self.assertEqual(statuses.count("empty"), 128)
         self.assertEqual(statuses.count("ok"), 1)  # Van-direct
         lines = []
         run_scan.log_source_stats(stats, log_fn=lines.append)
-        self.assertTrue(any("Source health: 128 configured, "
-                            "0 with configs, 127 empty" in line
+        self.assertTrue(any(Source health: 129 configured, "
+                            "0 with configs, 128 empty" in line
                             for line in lines))
 
     def test_source_health_streaks_and_pruning(self):

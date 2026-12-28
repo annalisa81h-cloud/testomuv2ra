@@ -306,6 +306,8 @@ EXTRA_FREE_SOURCES = (
     # 100 parseable configs (the all_valid files were empty).
     ("sakha1370-iran-top100 (sakha1370/OpenRay)",
      "https://raw.githubusercontent.com/sakha1370/OpenRay/main/output_iran/iran_top100.txt"),
+    ("sakha1370-iran-verified (sakha1370/OpenRay)",
+     "https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/site_access/aistudio_iran_verified.txt"),
 )
 FREE_SOURCES_SAFETY_NOTE = (
     "Free public configs run through unknown servers: node operators can "

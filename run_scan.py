@@ -4,7 +4,7 @@
 The scan runs on a GitHub runner, not on the user's system and not
 on Muse's server. The workflow attempts four times an hour but
 the schedule guard dedupes full scans to roughly one per 20h
-(manual runs and SCAN_VERSION bumps always run). It fetches 128
+(manual runs and SCAN_VERSION bumps always run). It fetches 129
 preset sources, builds the full country/type catalog, checks which
 configs actually open a tunnel, measures bounded download speed
 and sustained usability through finalist tunnels, and publishes
@@ -598,7 +598,7 @@ def ordered_preset_sources():
         "mohammadaz2": 4, "vorz1k": 4, "miladtahanian": 4,
         "taheri79-mix": 4,
         "Surfboard-mixed": 5, "kort0881-trojan": 5,
-        "DukeMehdi-all": 4, "sakha1370-iran-top100": 2,
+        "DukeMehdi-all": 4, "sakha1370-iran-top100": 2, "sakha1370-iran-verified": 2,
     }
     for name, url in core.EXTRA_FREE_SOURCES:
         if url not in used:
@@ -616,7 +616,7 @@ def ordered_preset_sources():
 
 
 FETCH_DEADLINE_SECONDS = 180
-FETCH_WORKERS = 128  # every source starts at once; none queues
+FETCH_WORKERS = 129  # every source starts at once; none queues
 # Per-subscription TOTAL fetch budget (connect+body). Mocked
 # timing simulation (126 sources, FIFO 48 workers): typical
 # GitHub-runner latencies finish in ~13s, a slow scenario ~22s,
@@ -802,6 +802,7 @@ OTHER_SOURCE_BONUSES = {
     "CAA-iran-verified": 35,
     "morpheus-verified-iran": 30,
     "sakha1370-iran-top100": 30,
+    "sakha1370-iran-verified": 30,
     "morpheus-verified": 25,
     "morpheus-top": 25,
     "lagzian-SS-Collector": 20,

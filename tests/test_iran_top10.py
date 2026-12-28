@@ -2101,7 +2101,7 @@ class GithubSubTest(unittest.TestCase):
         self.assertNotIn("اسم", lines[0])
         # Every sub is built: all/alive, country, all 10 types and
         # all 10 country+type combos (empty ones included).
-        self.assertEqual(len(files), 2 * (2 + 1 + 10 + 10) + 1)
+        self.assertEqual(len(files), 2 * (2 + 1 + 1 + 10 + 10) + 1)
         index = json.loads(files["subs/index.json"])
         self.assertEqual(index["all"], 1)
         self.assertIn("subs/type/reality.txt", index["empty"])
@@ -2988,3 +2988,39 @@ class FullFetchCompletenessTests(unittest.TestCase):
             [(x, "t", 5, "t:1") for x in links], log_fn=lambda _m: None)
         self.assertEqual(len(configs), 10)
         self.assertEqual(stats["per_host_removed"], 0)
+
+
+class AllSubPartsTest(unittest.TestCase):
+    def test_all_split_into_phone_sized_parts(self):
+        links = [
+            "vless://%08d-1111-4111-8111-111111111111@h%d.example.com:443#x"
+            % (i, i) for i in range(4500)]
+        payload = {"countries": {"DE": {
+            "links": "\n".join(links), "flags": "0" * len(links),
+            "types": "0" * len(links)}}, "alive_pool": []}
+        files = run_scan.build_github_sub_files(payload)
+        counts = []
+        for rel in ("subs/all-1.txt", "subs/all-2.txt",
+                    "subs/all-3.txt"):
+            counts.append(len(base64.b64decode(
+                files[rel]).decode().splitlines()))
+            self.assertIn(rel[:-4], files)  # no-extension alias
+        self.assertEqual(counts, [2000, 2000, 500])
+        index = json.loads(files["subs/index.json"])
+        self.assertEqual(index["all"], 4500)
+        self.assertEqual(index["all_parts"], counts)
+
+    def test_vmess_standard_base64_with_padding(self):
+        raw = "vmess://" + base64.b64encode(json.dumps({
+            "v": "2", "ps": "x", "add": "a.example.com",
+            "port": "443",
+            "id": "11111111-1111-4111-8111-111111111111",
+            "aid": "0", "net": "ws", "type": "none",
+            "host": "a.example.com", "path": "/ws?ed=2048",
+            "tls": "tls", "sni": "a.example.com",
+            "alpn": "h2,http/1.1", "fp": "chrome"}).encode()).decode()
+        out = run_scan.sanitize_config_for_sub(raw)
+        body = out[len("vmess://"):]
+        self.assertNotIn("-", body)
+        self.assertNotIn("_", body)
+        json.loads(base64.b64decode(body, validate=True))

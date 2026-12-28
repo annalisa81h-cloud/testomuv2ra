@@ -986,7 +986,8 @@ export const WORKER_BASE_URL =
 // Only the personal mine/<token> sub stays on this Worker.
 export function githubSubPath(path) {
   const p = String(path);
-  if (p === "all" || p === "alive") return `subs/${p}`;
+  if (p === "all" || p === "alive" || /^all-\d+$/.test(p))
+    return `subs/${p}`;
   let m = p.match(/^type\/([a-z0-9]+)$/);
   if (m && CONFIG_TYPES.some(([k]) => k === m[1]))
     return `subs/type/${m[1]}`;
@@ -1017,6 +1018,7 @@ export function subUrl(env, path) {
 }
 const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function b64urlEncodeText(text){const b=new TextEncoder().encode(text);let bin="";for(let i=0;i<b.length;i+=8192)bin+=String.fromCharCode(...b.subarray(i,i+8192));return btoa(bin).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}
+function b64EncodeText(text){const b=new TextEncoder().encode(text);let bin="";for(let i=0;i<b.length;i+=8192)bin+=String.fromCharCode(...b.subarray(i,i+8192));return btoa(bin);}
 function b64DecodeText(text){let x=String(text).replace(/-/g,"+").replace(/_/g,"/");x+="=".repeat((4-x.length%4)%4);const bin=atob(x);return new TextDecoder().decode(Uint8Array.from(bin,c=>c.charCodeAt(0)));}
 // Join key across catalog/alive-pool/personal entries: the same
 // config carries different ids and display fragments in each
@@ -1043,7 +1045,7 @@ export function sanitizeConfigForSub(raw) {
       if(!["tcp","ws","grpc","http","h2","quic","kcp"].includes(net))return "";
       const clean={v:"2",ps:"config",add:String(j.add),port:String(port),id:String(j.id),aid:String(Number(j.aid)||0),scy:String(j.scy||"auto"),net,type:String(j.type||"none"),host:String(j.host||""),path:String(j.path||""),tls:String(j.tls||""),sni:String(j.sni||""),alpn:String(j.alpn||""),fp:String(j.fp||"")};
       if(clean.fp&&!["chrome","firefox","safari","ios","android","edge","360","qq","random","randomized"].includes(clean.fp))clean.fp="";
-      return "vmess://"+b64urlEncodeText(JSON.stringify(clean));
+      return "vmess://"+b64EncodeText(JSON.stringify(clean));
     }catch{return "";}
   }
   let u;try{u=new URL(cfg);}catch{return "";}
@@ -3460,12 +3462,30 @@ async function sendConfigMessages(env, chatId, messages, items, fetchImpl, userI
 export function formatAllSubMessage(payload, env) {
   const all = payload?.subs?.all ?? payload?.catalog_total;
   const alive = payload?.subs?.alive;
+  let parts = Array.isArray(payload?.subs?.all_parts)
+    ? payload.subs.all_parts.filter((n) => Number(n) > 0) : [];
+  if (parts.length <= 1 && Number(all) > 2000) {
+    // Payload predates all_parts; parts are 2000-config chunks.
+    parts = [];
+    for (let left = Number(all); left > 0; left -= 2000)
+      parts.push(Math.min(2000, left));
+  }
   const fa = (x) => Number(x).toLocaleString("fa-IR");
-  return "🔗 <b>ساب همه کانفیگ‌ها</b>"
+  let text = "🔗 <b>ساب همه کانفیگ‌ها</b>"
     + (all != null ? `\nهمه: ${fa(all)} کانفیگ` : "")
     + (alive != null ? ` — زنده تست‌شده: ${fa(alive)}` : "")
-    + `\n<code>${escapeHtml(subUrl(env, "all"))}</code>`
-    + `\n\n✅ فقط زنده‌ها:\n<code>${escapeHtml(subUrl(env, "alive"))}</code>`
+    + `\n\n✅ فقط زنده‌ها (پیشنهادی):\n<code>${escapeHtml(subUrl(env, "alive"))}</code>`;
+  if (parts.length > 1) {
+    text += "\n\n📦 همه کانفیگ‌ها در چند بخش (هر بخش رو جدا اضافه کن؛"
+      + " ساب یک‌تکه برای گوشی سنگینه):";
+    parts.forEach((n, i) => {
+      text += `\nبخش ${fa(i + 1)} (${fa(n)} کانفیگ):`
+        + `\n<code>${escapeHtml(subUrl(env, `all-${i + 1}`))}</code>`;
+    });
+  } else {
+    text += `\n\n<code>${escapeHtml(subUrl(env, "all"))}</code>`;
+  }
+  return text
     + "\n\nلینک رو توی برنامه‌ت به‌عنوان Subscription اضافه کن؛ خودش با اسکن روزانه به‌روز می‌شه.";
 }
 async function sendAllSub(env, chatId, fetchImpl, userId = null) {

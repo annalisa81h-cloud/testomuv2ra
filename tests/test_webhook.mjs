@@ -2926,7 +2926,12 @@ console.log("admin /users tests passed");
 // revocable + rate-limited personal sub.
 {
   assert.match(formatAllSubMessage({ subs: { all: 12345, alive: 678 } }, {}),
-    /ساب همه کانفیگ‌ها[\s\S]*subs\/all[\s\S]*subs\/alive/);
+    /ساب همه کانفیگ‌ها[\s\S]*subs\/alive[\s\S]*subs\/all-1</);
+  const partsMsg = formatAllSubMessage(
+    { subs: { all: 4500, alive: 10, all_parts: [2000, 2000, 500] } }, {});
+  assert.match(partsMsg, /subs\/all-1/);
+  assert.match(partsMsg, /subs\/all-3/);
+  assert.doesNotMatch(partsMsg, /subs\/all</);
   const pm = formatProxyMessages({ items: [
     { channel: "TelMTProto", link: "https://t.me/proxy?server=a.example&port=443&secret=aa",
       tcp: { ok: 2, tested: 2, latency: 80 } },

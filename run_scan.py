@@ -5525,8 +5525,10 @@ def sanitize_config_for_sub(raw):
                      "fp": str(j.get("fp") or "")}
             if clean["fp"] and clean["fp"] not in _SUB_FP:
                 clean["fp"] = ""
-            return "vmess://" + _b64url_encode_text(
-                json.dumps(clean, separators=(",", ":")))
+            # v2rayNG expects standard base64 (with padding) for
+            # vmess payloads; urlsafe/no-padding breaks some imports.
+            return "vmess://" + base64.b64encode(json.dumps(
+                clean, separators=(",", ":")).encode()).decode()
         except Exception:
             return ""
     try:
@@ -5638,13 +5640,23 @@ def subscription_lines(configs, max_per_server=0):
     return lines
 
 
-def subscription_body(configs, max_per_server=0):
-    """Standard base64 sub: one config per line inside, LF endings."""
-    lines = subscription_lines(configs, max_per_server=max_per_server)
+def _body_from_lines(lines):
     if not lines:
         return ""
     return base64.b64encode(
         ("\n".join(lines) + "\n").encode()).decode()
+
+
+def subscription_body(configs, max_per_server=0):
+    """Standard base64 sub: one config per line inside, LF endings."""
+    return _body_from_lines(subscription_lines(
+        configs, max_per_server=max_per_server))
+
+
+# v2rayNG chokes on the full all-sub (11k+ configs, ~3 MB):
+# import/update stalls or fails on phones. Split it into
+# phone-sized parts; subs/all stays for clients that cope.
+ALL_SUB_PART_SIZE = 2000
 
 
 def build_github_sub_files(payload):
@@ -5710,8 +5722,9 @@ def build_github_sub_files(payload):
                      if isinstance(i, dict) and i.get("config")]
     if not alive_configs:
         alive_configs = [r[3] for r in rows if r[2]]
+    all_lines = subscription_lines([r[3] for r in rows])
     files = {
-        "subs/all.txt": subscription_body([r[3] for r in rows]),
+        "subs/all.txt": _body_from_lines(all_lines),
         # Alive sub is a recommended list: one per server.
         "subs/alive.txt": subscription_body(
             alive_configs, max_per_server=0),
@@ -5730,6 +5743,9 @@ def build_github_sub_files(payload):
     for type_key in CATALOG_TYPE_KEYS:
         files["subs/type/%s.txt" % type_key] = subscription_body(
             [r[3] for r in rows if r[1] == type_key])
+    for i in range(0, len(all_lines), ALL_SUB_PART_SIZE):
+        files["subs/all-%d.txt" % (i // ALL_SUB_PART_SIZE + 1)] = \
+            _body_from_lines(all_lines[i:i + ALL_SUB_PART_SIZE])
     # No-extension alias for every sub (…/subs/country/DE):
     # میلاد asked for URLs without .txt; .txt stays as the
     # confirmed-working form. Same body, both updated per scan.
@@ -5747,6 +5763,10 @@ def build_github_sub_files(payload):
     files["subs/index.json"] = json.dumps({
         "generated_at": payload.get("generated_at"),
         "all": counts.get("subs/all.txt", 0),
+        "all_parts": [counts[rel] for rel in sorted(
+            (r for r in counts
+             if re.fullmatch(r"subs/all-\d+\.txt", r)),
+            key=lambda r: int(r[9:-4]))],
         "alive": counts.get("subs/alive.txt", 0),
         "empty": sorted(rel for rel, n in counts.items() if n == 0),
         "counts": counts,
@@ -6023,6 +6043,10 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
                 payload, directory, allow_shrink=allow_sub_shrink)
             subs_info = {
                 "all": written.get("subs/all.txt", 0),
+                "all_parts": [written[rel] for rel in sorted(
+                    (r for r in written
+                     if re.fullmatch(r"subs/all-\d+\.txt", r)),
+                    key=lambda r: int(r[9:-4]))],
                 "alive": written.get("subs/alive.txt", 0),
                 "kept_previous": bool(written.get("_kept_previous")),
                 "empty_categories": sum(

@@ -5636,7 +5636,19 @@ def subscription_lines(configs, max_per_server=0):
                     continue
                 per_server[key] = per_server.get(key, 0) + 1
         seen.add(cfg)
-        lines.append("%s#config-%d" % (cfg, len(lines) + 1))
+        name = "config-%d" % (len(lines) + 1)
+        if cfg.startswith("vmess://"):
+            # v2rayNG base64-decodes everything after vmess://;
+            # a #name fragment makes every VMess line unparseable
+            # and it silently drops them on import (میلاد's parts
+            # imported short by exactly their VMess counts).
+            # The name belongs in the JSON "ps" field instead.
+            j = json.loads(_b64_decode_text(cfg[8:]))
+            j["ps"] = name
+            lines.append("vmess://" + base64.b64encode(json.dumps(
+                j, separators=(",", ":")).encode()).decode())
+        else:
+            lines.append("%s#%s" % (cfg, name))
     return lines
 
 

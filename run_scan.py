@@ -5670,6 +5670,7 @@ def subscription_body(configs, max_per_server=0):
 # import/update stalls or fails on phones. Split it into
 # phone-sized parts; subs/all stays for clients that cope.
 ALL_SUB_PART_SIZE = 2000
+SCAN_SUB_PART_SIZE = 5000  # میلاد scans these batch by batch himself
 
 
 def build_github_sub_files(payload, catalog=None):
@@ -5763,6 +5764,9 @@ def build_github_sub_files(payload, catalog=None):
     for i in range(0, len(all_lines), ALL_SUB_PART_SIZE):
         files["subs/all-%d.txt" % (i // ALL_SUB_PART_SIZE + 1)] = \
             _body_from_lines(all_lines[i:i + ALL_SUB_PART_SIZE])
+    for i in range(0, len(all_lines), SCAN_SUB_PART_SIZE):
+        files["subs/scan-%d.txt" % (i // SCAN_SUB_PART_SIZE + 1)] = \
+            _body_from_lines(all_lines[i:i + SCAN_SUB_PART_SIZE])
     # No-extension alias for every sub (…/subs/country/DE):
     # میلاد asked for URLs without .txt; .txt stays as the
     # confirmed-working form. Same body, both updated per scan.
@@ -5784,6 +5788,10 @@ def build_github_sub_files(payload, catalog=None):
             (r for r in counts
              if re.fullmatch(r"subs/all-\d+\.txt", r)),
             key=lambda r: int(r[9:-4]))],
+        "scan_parts": [counts[rel] for rel in sorted(
+            (r for r in counts
+             if re.fullmatch(r"subs/scan-\d+\.txt", r)),
+            key=lambda r: int(r[10:-4]))],
         "alive": counts.get("subs/alive.txt", 0),
         "empty": sorted(rel for rel, n in counts.items() if n == 0),
         "counts": counts,

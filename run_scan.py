@@ -598,7 +598,8 @@ def ordered_preset_sources():
         "mohammadaz2": 4, "vorz1k": 4, "miladtahanian": 4,
         "taheri79-mix": 4,
         "Surfboard-mixed": 5, "kort0881-trojan": 5,
-        "DukeMehdi-all": 4, "sakha1370-iran-top100": 2, "sakha1370-iran-verified": 2,
+        "DukeMehdi-all": 1,  # میلاد: mostly pinged (2026-12-29)
+        "sakha1370-iran-top100": 2, "sakha1370-iran-verified": 2,
     }
     for name, url in core.EXTRA_FREE_SOURCES:
         if url not in used:
@@ -5671,7 +5672,7 @@ def subscription_body(configs, max_per_server=0):
 ALL_SUB_PART_SIZE = 2000
 
 
-def build_github_sub_files(payload):
+def build_github_sub_files(payload, catalog=None):
     """{relative path: base64 body} for every sub, from the
     embedded catalog slice + alive pool in latest_top10 payload
     (same configs/counts the Worker /sub/* served). Every country,
@@ -5683,7 +5684,11 @@ def build_github_sub_files(payload):
     grouped by largest country as before, so subs/all and
     subs/type/plain start with the best configs overall and
     proven-weak alive configs tail their sub."""
-    countries = payload.get("countries") or {}
+    # Full catalog, NOT the embedded <=300/country slice in
+    # payload: that cap silently cut ~81k unique configs to
+    # ~11k in subs (میلاد, 2026-12-29). Embedded slice remains
+    # only for the bot's in-JSON lists.
+    countries = (catalog or payload).get("countries") or {}
     rows = []  # (code, type_key, alive, config, quality, order)
     order = 0
     for code, entry in countries.items():
@@ -5798,7 +5803,8 @@ def _sub_file_count(path):
         return 0
 
 
-def write_github_sub_files(payload, directory, allow_shrink=False):
+def write_github_sub_files(payload, directory, allow_shrink=False,
+                           catalog=None):
     """Write every GitHub sub file under directory; return counts.
     Stale sub files from a previous catalog are removed so a
     vanished country/type never keeps serving old configs.
@@ -5808,7 +5814,7 @@ def write_github_sub_files(payload, directory, allow_shrink=False):
     can collapse while catalog totals pass. A new all/alive sub
     far below the one on disk keeps the previous subs (and does
     not delete stale files) unless allow_shrink (forced run)."""
-    files = build_github_sub_files(payload)
+    files = build_github_sub_files(payload, catalog=catalog)
 
     def body_count(rel):
         body = files.get(rel) or ""
@@ -6052,7 +6058,8 @@ def write_latest_top10(top10, paths, generated_at=None, funnel=None,
     for _json_path, _txt_path, directory in directories:
         try:
             written = write_github_sub_files(
-                payload, directory, allow_shrink=allow_sub_shrink)
+                payload, directory, allow_shrink=allow_sub_shrink,
+                catalog=by_country)
             subs_info = {
                 "all": written.get("subs/all.txt", 0),
                 "all_parts": [written[rel] for rel in sorted(

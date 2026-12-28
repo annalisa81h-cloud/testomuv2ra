@@ -3010,6 +3010,22 @@ class AllSubPartsTest(unittest.TestCase):
         self.assertEqual(index["all"], 4500)
         self.assertEqual(index["all_parts"], counts)
 
+    def test_subs_built_from_full_catalog_not_embedded(self):
+        links = [
+            "vless://%08d-1111-4111-8111-111111111111@h%d.example.com:443#x"
+            % (i, i) for i in range(5000)]
+        catalog = {"countries": {"DE": {
+            "links": "\n".join(links), "flags": "0" * len(links),
+            "types": "0" * len(links)}}}
+        payload = {"countries": {"DE": {
+            "links": links[0], "flags": "0", "types": "0"}},
+            "alive_pool": []}
+        files = run_scan.build_github_sub_files(
+            payload, catalog=catalog)
+        index = json.loads(files["subs/index.json"])
+        self.assertEqual(index["all"], 5000)
+        self.assertEqual(index["all_parts"], [2000, 2000, 1000])
+
     def test_vmess_name_in_ps_no_fragment(self):
         # v2rayNG drops VMess lines carrying a #name fragment
         # (it base64-decodes the whole tail); name must be in ps.

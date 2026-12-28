@@ -85,6 +85,32 @@ MUSE_LAUNCH_COUNTRIES = (
 DEFAULT_ALLOWED_COUNTRIES = ",".join(MUSE_LAUNCH_COUNTRIES)
 MUSE_HOST = "muse.ai"
 AUTH_HOST = "auth.meta.com"
+# Sanity cap for reported download speeds. The bounded payloads
+# (1MB burst / 10MB sustained) saturate on fast datacenter
+# tunnels: the whole payload landing in well under a second
+# produced ~99Mbps "speeds" that are a payload-size artifact,
+# not a measurement distinguishing configs (and nothing like
+# what the user's ISP will see). Rates above the cap are stored
+# as the cap and flagged capped, to be labelled ">= 50 Mbps".
+MAX_REPORTED_MBPS = 50.0
+
+
+def clamp_reported_mbps(mbps):
+    """(reported_mbps, capped) for a raw measured rate.
+
+    Negative/unknown passes through uncapped; non-finite raw
+    rates (inf/nan from a near-zero elapsed time) become the
+    cap, flagged capped, instead of leaking into payloads."""
+    try:
+        value = float(mbps)
+    except (TypeError, ValueError):
+        return -1.0, False
+    if value < 0:
+        return value, False
+    if value != value or value in (float("inf"), float("-inf")) \
+            or value > MAX_REPORTED_MBPS:
+        return MAX_REPORTED_MBPS, True
+    return value, False
 
 # ---------------------------------------------------------------------------
 # Preset free-config sources (added in v5, kept since)
@@ -362,13 +388,23 @@ class Result:
     speed_bytes: int = 0
     speed_seconds: float = 0
     speed_status: str = "unknown"  # ok / failed / unknown
-    sustained_mbps: float = -1  # 3MB sustained download through tunnel
+    # True when the raw rate exceeded MAX_REPORTED_MBPS and the
+    # stored figure is the cap, to be labelled ">= cap" (the
+    # bounded payload saturates: 10MB in <1s on a datacenter
+    # runner reported ~99Mbps, which says nothing about the
+    # user's ISP and must not be shown as a precise speed).
+    speed_capped: bool = False
+    sustained_mbps: float = -1  # sustained download through tunnel
     sustained_bytes: int = 0
     sustained_seconds: float = 0
+    sustained_capped: bool = False
     youtube_ok: bool = False  # youtube.com reachable through tunnel
     youtube_status: int = 0
     https_ok: bool = False  # general HTTPS (google generate_204)
-    usability_status: str = "unknown"  # ok / failed / unknown
+    # unknown = not attempted, running = attempt in flight (or
+    # abandoned at a stage deadline), ok/failed = completed.
+    usability_status: str = "unknown"
+    deep_attempted: bool = False  # deep test started at least once
     # Real delay through the tunnel (ms): generate_204 request time
     # in the deep test, else download TTFB incl. SOCKS+TLS setup.
     # latency_ms alone is a plain-HTTP geo lookup and proved a poor
@@ -685,12 +721,30 @@ def _config_quality_score(cfg):
         transport = str(params.get("type") or params.get("network")
                         or params.get("net") or "tcp").lower()
         header = str(params.get("headertype") or "").lower()
-        sni = str(params.get("sni") or params.get("peer") or "")
+        # peer is Trojan's SNI spelling; build_outbound ignores
+        # it for VLESS (SNI falls back to the server host).
+        sni = str(params.get("sni")
+                  or (params.get("peer")
+                      if cfg.protocol == "trojan" else "")
+                  or "")
     transport = {"raw": "tcp", "websocket": "ws",
                  "splithttp": "xhttp",
                  "http-upgrade": "httpupgrade"}.get(transport, transport)
     host = norm_host(cfg.host)
     sni = norm_host(sni)
+    if not sni:
+        # Implicit SNI: with no explicit SNI, the core (and
+        # sing-box clients) present the server domain itself as
+        # SNI -- build_outbound does exactly this. A domain-host
+        # TCP+TLS config with no sni= is therefore the plain
+        # domain shape on the wire, not a lookalike; only a
+        # bare-IP host presents no SNI. Without this, dedup
+        # preferred an IP copy of the same server (plain bonus)
+        # over the domain copy (no bonus).
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            sni = host
     tls_ok = (security == "tls"
               or (cfg.protocol == "trojan" and security in ("", "tls")))
     if tls_ok and transport == "tcp" and header != "http" \
@@ -1150,8 +1204,10 @@ def discover_from_link(link, fetch=None, log=lambda msg: None):
         return []
     if kind in ("config", "subscription", "github_repo", "raw_file"):
         return [link]
-    # Ordinary web page: go look inside it.
-    log("Opening page to discover subscriptions: %s" % link)
+    # Ordinary web page: go look inside it. Log host only: the
+    # URL path/query can carry a subscription token.
+    log("Opening page to discover subscriptions: %s"
+        % (urllib.parse.urlsplit(link).netloc or "?"))
     content = fetch(link)
     discovered = discover_links_from_text(content, base_url=link)
     if discovered:
@@ -1233,7 +1289,11 @@ def discover_and_add(input_links, existing, fetch=None,
             for link, (found, exc) in zip(links_in, pool.map(_one, links_in)):
                 if exc is not None:
                     errors += 1
-                    log("  could not open %s (%s)" % (link, exc))
+                    # Host + error class only: link/exc text can
+                    # embed a token-bearing subscription URL.
+                    log("  could not open %s (%s)"
+                        % (urllib.parse.urlsplit(link).netloc or "?",
+                           type(exc).__name__))
                 candidates.extend(found)
     merged, added, skipped = merge_subscriptions(existing, candidates)
     stats = {"added": len(added), "added_urls": added,
@@ -2184,6 +2244,7 @@ class TunnelTester:
         result.speed_bytes = 0
         result.speed_seconds = 0
         result.speed_status = "failed"
+        result.speed_capped = False
         if path is None:
             path = "/__down?bytes=%d" % int(max_bytes)
         try:
@@ -2201,7 +2262,9 @@ class TunnelTester:
             if (measured["status"] != 200
                     or measured["bytes"] < min_bytes):
                 return result
-            result.speed_mbps = float(measured["mbps"])
+            (result.speed_mbps,
+             result.speed_capped) = clamp_reported_mbps(
+                 measured["mbps"])
             result.speed_status = "ok"
             return result
         except Exception:
@@ -2227,12 +2290,20 @@ class TunnelTester:
         result.sustained_mbps = -1
         result.sustained_bytes = 0
         result.sustained_seconds = 0
+        result.sustained_capped = False
         result.youtube_ok = False
         result.youtube_status = 0
         result.https_ok = False
         result.youtube_ms = -1
         result.https_ms = -1
-        result.usability_status = "failed"
+        # "running", not preset "failed": a stage-deadline
+        # snapshot used to count in-flight youtube_ok=True
+        # against deep_tested=usability-ok only, giving
+        # deep_youtube_ok (60) > deep_tested (52) in the funnel.
+        # Attempted-but-unfinished is its own state; the funnel
+        # counts attempted as the denominator.
+        result.deep_attempted = True
+        result.usability_status = "running"
         try:
             proc, port, tmp_path = self._start_core(result.config)
             delays = []
@@ -2285,7 +2356,9 @@ class TunnelTester:
                     result.sustained_bytes = int(measured["bytes"])
                     result.sustained_seconds = float(
                         measured["seconds"])
-                    result.sustained_mbps = float(measured["mbps"])
+                    (result.sustained_mbps,
+                     result.sustained_capped) = clamp_reported_mbps(
+                         measured["mbps"])
             except Exception:
                 pass
             if result.sustained_mbps >= 0:
@@ -2293,6 +2366,7 @@ class TunnelTester:
                 # Sustained figure replaces the burst figure as the
                 # speed of record for ranking/display.
                 result.speed_mbps = result.sustained_mbps
+                result.speed_capped = result.sustained_capped
                 result.speed_bytes = result.sustained_bytes
                 result.speed_seconds = result.sustained_seconds
                 result.speed_status = "ok"
@@ -2302,10 +2376,17 @@ class TunnelTester:
                 # not unknown. Ranking sinks it via band/score.
                 result.usability_status = "ok"
                 result.sustained_mbps = 0.0
+                result.sustained_capped = False
                 result.speed_mbps = 0.0
+                result.speed_capped = False
                 result.speed_status = "ok"
+            else:
+                # Completed attempt, no probe answered and no
+                # sustained download: a real failure result.
+                result.usability_status = "failed"
             return result
         except Exception:
+            result.usability_status = "failed"
             return result
         finally:
             self._stop_core(proc, tmp_path)

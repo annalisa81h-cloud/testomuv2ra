@@ -1,88 +1,83 @@
-# اسکنر ساعتی کانفیگ ایران + دکمه تلگرام
+# اسکنر کانفیگ ایران + ربات تلگرام
 
-این پروژه هر **یک ساعت** روی GitHub Actions اجرا می‌شود؛ نه روی سیستم تو و
-نه روی سرور Muse. کانفیگ‌ها از منابع موجود جمع می‌شوند، سالم‌بودن تونل
-تست می‌شود، فینالیست‌ها از پروب‌های داخل ایران تست می‌گیرند و سرعت
-دانلودشان از داخل تونل اندازه‌گیری می‌شود.
+این پروژه روی GitHub Actions اجرا می‌شود؛ نه روی سیستم تو و نه روی
+سرور Muse. Workflow در دقیقه‌های ۷، ۲۲، ۳۷ و ۵۲ هر ساعت تلاش
+می‌کند، ولی نگهبان داخلی اسکن را عملاً **روزانه** می‌کند: اگر اسکن
+نسخه فعلی (`SCAN_VERSION`) کمتر از حدود ۲۰ ساعت پیش تمام شده باشد،
+اجرای زمان‌بندی‌شده رد می‌شود. اجرای دستی از Actions همیشه اجرا
+می‌شود و تغییر `SCAN_VERSION` هم نگهبان را دور می‌زند.
 
-معیار انتخاب دیگر **Muse نیست**:
+کانفیگ‌ها از ۱۲۶ منبع جمع و dedup می‌شوند، برای همه کاتالوگ کامل
+بر اساس کشور/نوع ساخته می‌شود، زنده‌بودن تونل (از سرور GitHub) تست
+می‌شود و برای نامزدهای برتر سرعت دانلود و تست پایداری/YouTube از
+داخل تونل اندازه‌گیری می‌شود.
 
-1. اول نشانه وصل‌شدن از ایران؛ اینترنت خونگی ایران بالاتر از سرور
-   دیتاسنتری داخل ایران است.
-2. بعد سرعت دانلود اندازه‌گیری‌شده از داخل تونل.
-3. بعد پینگ تونل و امتیاز منبع/ترنسپورت مناسب ایران.
+معیار انتخاب فعلی **پروب ایران در اسکن نیست** (در `main` هر چهار
+بودجه پروب ایران صفر است؛ کد Globalping/check-host/check-host.one
+در پروژه هست ولی خاموش است):
 
-تست endpointهای Muse و فیلتر کشور مجاز Muse از مسیر انتخاب حذف شده‌اند.
-کشور خروجی و دیتاسنتری‌بودن IP فقط برای اطلاعات نگه داشته می‌شود و
-رتبه را تعیین نمی‌کند.
+1. زنده‌بودن تونل؛ شکل plain TCP+TLS اول (دامنه با SNI هم‌نام، بعد
+   IP بدون SNI)، بقیه بعد از آن.
+2. کیفیت اندازه‌گیری‌شده اسکنر: سرعت پایدار، YouTube/HTTPS و
+   تأخیر واقعی؛ بعد سرعت کوتاه و پینگ تونل.
+3. شواهد واقعی ایران از **تست از اینترنت من** در ربات می‌آید:
+   مرورگر خود کاربر فقط `host:port` را تست می‌کند و کانفیگ‌های
+   قبول‌شده همان کاربر جدا ذخیره می‌شوند.
+
+تست endpointهای Muse و فیلتر کشور مجاز Muse در انتخاب نیست.
+کشور خروجی فقط برای اسم/دسته‌بندی است.
 
 خروجی اصلی هر اجرا:
 
 - `latest_top10.json` و `latest_top10.txt` در ریشه ریپو؛ حداکثر ۱۰
-  کانفیگ برتر با رتبه، لینک، وضعیت ایران، پینگ، سرعت و زمان اسکن.
-  انتخاب سخت‌گیرانه است: فقط کانفیگ دارای نشانه مثبت وصل‌شدن از
-  ایران و تست سرعت موفق وارد لیست می‌شود. اگر کمتر از ۱۰ کانفیگ
-  واجد شرایط باشد، همان تعداد کمتر ذخیره می‌شود و لیست با کانفیگ
-  نامشخص/فیلترشده پر نمی‌شود. فقط اگر هیچ کانفیگ واجد شرایطی
-  نباشد، گزینه‌های جایگزین با `selection_mode=fallback_unknown`
-  و هشدار واضح ذخیره می‌شوند.
-  اسم نمایشی هر کانفیگ بر اساس کشور IP خروجی تونل تغییر می‌کند؛
-  مثل `🇩🇪 آلمان 1`. رتبه داخل اسم می‌ماند تا کانفیگ‌های هم‌کشور
-  بعد از واردکردن در برنامه با هم قاطی نشوند. اگر کشور IP خروجی
-  معلوم نباشد، اسم `🏳️ کشور نامشخص` با رتبه است. فقط remark لینک
-  عوض می‌شود و سرور، رمز، پورت و پارامترهای اتصال دست نمی‌خورند.
-- پیام ساعتی تلگرام فقط تعداد را می‌گوید؛ مثل:
-  `✅ اسکن انجام شد / تعداد کانفیگ‌ها: 10`
-- دکمه‌های ثابت **«دریافت ۱۰ کانفیگ برتر»** و **«پروکسی»** پایین چت
-  تلگرام قرار می‌گیرند. پروکسی‌ها هر ۶ ساعت با cron trigger خود
-  Worker از آخرین پیام‌های کانال‌های lazzzyturtle، iMTProto،
-  proxy_teIegram و iRoProxy خوانده، با پروب‌های اینترنت خانگی
-  ایران (Globalping) تست و در Durable Object ذخیره می‌شوند؛ دکمه
-  «پروکسی» لیست ذخیره‌شده را فوری و با سن تست می‌فرستد.
-  secret پروکسی هرگز برای API تست ارسال نمی‌شود.
-- `state.json` برای حافظه/تشخیص اسکن.
-- خروجی‌های کامل در Artifacts همان اجرای GitHub.
+  کانفیگ برتر زنده، plain اول. اسم نمایشی بر اساس کشور IP خروجی
+  تونل است؛ مثل `🇩🇪 آلمان 1`. فقط remark لینک عوض می‌شود و سرور،
+  رمز، پورت و پارامترهای اتصال دست نمی‌خورند.
+- `latest_by_country.json`: کاتالوگ کامل همه کانفیگ‌های dedup‌شده
+  بر اساس کشور/نوع (زنده‌ها اول، بقیه با برچسب تست‌نشده/TCP).
+  نسخه جاسازی‌شده در `latest_top10.json` سقف ۳۰۰ کانفیگ برای هر
+  کشور دارد.
+- `subs/`: فایل‌های اشتراک GitHub (همه/زنده/کشور/نوع/کشور-نوع،
+  با و بدون پسوند `.txt` و `subs/index.json` شمارشی). نوشتن ساب
+  ضدکوچک‌شدن است: افت شدید نسبت به فایل قبلی، ساب قبلی را نگه
+  می‌دارد مگر اجرای اجباری باشد.
+- پیام تلگرام بعد از اسکن فقط آمار مرحله‌ها را می‌گوید (منابع،
+  dedup، کاتالوگ، زنده، سرعت و ساب)؛ خود کانفیگ‌ها پشت دکمه‌اند.
+- دکمه‌های ثابت پایین چت: **تست از اینترنت من**، **دریافت ۱۰
+  کانفیگ برتر**، **۵۰ کانفیگ**، **۵۰ تای برتر اینترنت من**،
+  **پروکسی**، **کشورها** و **نوع کانفیگ**. زدن دکمه اسکن جدید
+  شروع نمی‌کند؛ Worker آخرین فایل ذخیره‌شده را می‌خواند.
+- پروکسی‌ها جدا از اسکن‌اند: cron ساعتی Worker از ۱۳ کانال
+  تلگرام می‌خواند، با پروب‌های ایران Globalping تست می‌کند و در
+  Durable Object ذخیره می‌کند؛ لیست کامل و تازه (<۵٫۵ ساعت) رد
+  می‌شود و لیست نازک ساعت بعد دوباره تلاش می‌کند. secret پروکسی
+  هرگز برای API تست ارسال نمی‌شود؛ فقط `server:port` و برای
+  fake-TLS همان SNI عمومی.
+- `state.json` برای حافظه/تشخیص اسکن (pool چرخان ۷۲ ساعته،
+  شواهد کش‌شده و سلامت منابع).
+- خروجی‌های کامل در Artifacts همان اجرای GitHub (۳ روز).
 
 ## همه منابع اسکن
 
-هر اجرا هر ۴۱ منبع تنظیم‌شده را fetch می‌کند و برای هر منبع در
-لاگ GitHub آمار جداگانه می‌نویسد: fetched، بعد از dedup، TCP-alive،
-انتخاب‌شده برای تست تونل، working، finalist و top10. در مرحله تست
-تونل برای هر منبع سهمیه رزروشده وجود دارد و فینالیست‌ها هم
-round-robin بین منابع انتخاب می‌شوند تا لیست‌های بزرگ منابع کوچک
-را حذف نکنند. پیام تلگرام همچنان فقط تعداد را می‌گوید.
-
-- منابع ایران/منتخب: CNT-Cafe، Alirewa top100، Alirewa full و
-  morpheus-lite.
-- کانال‌های تلگرام اصلی، ۵۰ پیام آخر هرکدام: ConfigX2ray،
-  SOSkeyNET و IranProxyPlus.
-- کانال‌های تلگرام اضافی، ۵۰ پیام آخر هرکدام: v2ray_outlineir،
-  free4allVPN، VlessConfig، configV2rayForFree، proxystore11،
-  DailyV2RY و foxrayiran.
-- ۱۵ اشتراک `PRESET_SOURCES`: zieng2/wl، barry-far Sub1 تا Sub8،
-  patterniha/Free-Configs، MahanKenway/Freedom-V2Ray،
-  0xRadikal top100، 0xRadikal iran، 0xRadikal verified و
-  free-nodes/v2rayfree.
-- ۲۰ کانفیگ مستقیم `PRESET_CONFIGS`.
-- بقیه `EXTRA_FREE_SOURCES`: Pawdroid، aiboboxx، ermaozi،
-  mheidari98، argh94، roosterkid، iboxz، V2RayRoot،
-  MohammadBahemmat، ALIILAPRO و peasoft. چهار منبع CNT-Cafe،
-  Alirewa top/full و morpheus-lite هم جزو همان ۱۵ منبع اضافی‌اند
-  و فقط یک بار fetch می‌شوند.
+هر اجرا هر ۱۲۶ منبع تنظیم‌شده را fetch می‌کند: ۹۲ اشتراک
+(۱۵ `PRESET_SOURCES` + ۷۷ `EXTRA_FREE_SOURCES`)، ۳۳ کانال تلگرام
+(۳ اصلی با ۱۵۰ پیام آخر، ۳۰ اضافی با ۱۰۰ پیام آخر) و ۱ منبع
+کانفیگ مستقیم (`PRESET_CONFIGS`، ۲۰ کانفیگ). برای هر منبع در لاگ
+و funnel آمار جداگانه ثبت می‌شود (fetched، dedup، TCP-alive،
+انتخاب‌شده برای تونل، working، finalist، top10 و سلامت
+`ok/partial/empty/failed/deadline`) و در مرحله تونل برای هر منبع
+سهمیه رزروشده هست تا لیست‌های بزرگ منابع کوچک را حذف نکنند.
+مهلت fetch ‏۹۰ ثانیه با ۴۸ worker است؛ هر اشتراک سقف مجموع
+۲۰ ثانیه دارد.
 
 ## دکمه پایین چت چطور کار می‌کند؟
 
-اسکن هر ساعت روی GitHub Actions انجام می‌شود و نتیجه در
-`latest_top10.json` و `latest_top10.txt` داخل ریپوی خصوصی ذخیره
-می‌شود. پیام ساعتی فقط تعداد کانفیگ‌ها را اعلام می‌کند و دکمه ثابت
-**«دریافت ۱۰ کانفیگ برتر»** را پایین چت می‌گذارد.
-
-با زدن دکمه پایین صفحه، تلگرام همان متن را برای ربات می‌فرستد.
-Cloudflare Worker آخرین `latest_top10.json` ذخیره‌شده را از ریپوی
-خصوصی می‌خواند و همان کانفیگ‌ها را با اسم کشور، وضعیت ایران، پینگ و
-سرعت می‌فرستد. **زدن دکمه اسکن جدید شروع نمی‌کند.** فرمان `/start`
-هم دکمه پایین صفحه را دوباره نشان می‌دهد. دکمه‌های اینلاین پیام‌های
-قدیمی هم بعد از وصل‌شدن webhook پشتیبانی می‌شوند.
+اسکن روی GitHub Actions انجام می‌شود و نتیجه در فایل‌های ریپوی
+خصوصی ذخیره می‌شود. با زدن دکمه پایین صفحه، تلگرام همان متن را
+برای ربات می‌فرستد و Cloudflare Worker آخرین لیست ذخیره‌شده را
+از ریپوی خصوصی می‌خواند و می‌فرستد. **زدن دکمه اسکن جدید شروع
+نمی‌کند.** فرمان `/start` هم دکمه‌ها را دوباره نشان می‌دهد و
+دکمه‌های اینلاین پیام‌های قدیمی هم پشتیبانی می‌شوند.
 
 > مهم: GitHub Actions نمی‌تواند پیام یا کلیک تلگرام دریافت کند.
 > فقط عوض‌کردن فایل‌های GitHub دکمه را فعال نمی‌کند. تا وقتی
@@ -101,14 +96,16 @@ run_scan.py
 scanner_core.py
 telegram_webhook/worker.js
 telegram_webhook/wrangler.toml.example
+docs/test.html
 tests/test_iran_top10.py
 tests/test_webhook.mjs
 README.md
 TRANSFER-GUIDE.md
 ```
 
-`latest_top10.json` و `latest_top10.txt` بعد از اولین اجرای موفق خودشان
-در ریشه ریپو ساخته و کامیت می‌شوند؛ دستی نسازشان.
+`latest_top10.json`، `latest_top10.txt`، `latest_by_country.json`
+و `subs/` بعد از اولین اجرای موفق خودشان ساخته و کامیت می‌شوند؛
+دستی نسازشان.
 
 ### ۲) Secretهای GitHub
 
@@ -122,20 +119,22 @@ TRANSFER-GUIDE.md
 | `TELEGRAM_CHAT_ID` | آی‌دی عددی چت تو با ربات |
 
 توکن را در فایل، چت یا README ننویس؛ فقط در GitHub Secrets و بعداً در
-Secretهای Cloudflare واردش کن.
+Secretهای Cloudflare واردش کن. اسکن به `GLOBALPING_TOKEN` نیاز
+ندارد و Workflow آن را پاس نمی‌دهد؛ آن Secret اختیاری فقط برای
+بودجه پروب پروکسی در Worker است.
 
-### ۳) زمان‌بندی ساعتی و cron-job.org
+### ۳) زمان‌بندی و cron-job.org
 
 GitHub اجرای ساعت دقیق (`0 * * * *`) را زیاد عقب می‌اندازد یا حذف
-می‌کند، برای همین Workflow در دقیقه‌های ۷، ۲۲، ۳۷ و ۵۲ هر ساعت
-تلاش می‌کند و نگهبان داخلی (`--guard-minutes 50`) باعث می‌شود اسکن
-و پیام تلگرام عملاً حدود هر ۱ ساعت یک بار انجام شود. dispatch
-قدیمی cron-job.org هم با همین نگهبان تکراری نمی‌شود، ولی بهتر است
-آن جاب را **غیرفعال** کنی تا اجرای اضافه و مصرف دقیقه Actions
-نداشته باشی.
+می‌کند، برای همین Workflow چهار بار در ساعت تلاش می‌کند و نگهبان
+داخلی (`--guard-minutes 50`، با کف ۲۰ ساعت در کد) اسکن و پیام را
+عملاً روزانه می‌کند. dispatch قدیمی cron-job.org هم با همین
+نگهبان تکراری نمی‌شود، ولی بهتر است آن جاب را **غیرفعال** کنی تا
+اجرای اضافه و مصرف دقیقه Actions نداشته باشی.
 
 برای اجرای فوری دستی: **Actions → Iran config scan → Run workflow**
-و گزینه **force** را فعال کن.
+(اجرای دستی همیشه اجرا می‌شود و گیت ضدکوچک‌شدن کاتالوگ/ساب را هم
+دور می‌زند؛ گزینه **force** قدیمی و بی‌اثر است).
 
 ## فعال‌کردن دکمه با داشبورد Cloudflare (روش ساده با گوشی)
 
@@ -147,6 +146,9 @@ GitHub اجرای ساعت دقیق (`0 * * * *`) را زیاد عقب می‌ا
   دسترسی **Contents: Read-only**
 - برای محدودکردن ربات به افراد مشخص: آی‌دی عددی چت/کاربر آن‌ها؛
   برای استفاده دوستان می‌توانی این دو Variable را خالی بگذاری
+- یک Durable Object با binding به اسم `PROXY_STORE` و cron
+  ساعتی برای پروکسی (در `wrangler.toml.example` هست؛ با داشبورد
+  باید binding و trigger را دستی اضافه کنی)
 
 توکن‌ها را در چت، فایل یا اسکرین‌شات نفرست؛ فقط در قسمت Secrets
 Cloudflare واردشان کن.
@@ -165,6 +167,9 @@ Cloudflare واردشان کن.
 8. آدرس Worker را نگه دار؛ شبیه این است:
    `https://iran-config-scanner-bot.<subdomain>.workers.dev`
 
+حجم Worker حدود ۲۲۹KB خام و ۶۷KB gzip است؛ خیلی زیر سقف حجم
+اسکریپت Cloudflare، و هیچ import خارجی ندارد.
+
 ### ۲) واردکردن Variables و Secrets
 
 در صفحه همان Worker برو به:
@@ -179,16 +184,26 @@ Cloudflare واردشان کن.
 | `GITHUB_REPO` | اسم ریپوی خصوصی اسکنر |
 | `GITHUB_BRANCH` | `main` |
 | `TOP10_PATH` | `latest_top10.json` |
+| `BY_COUNTRY_PATH` | `latest_by_country.json` |
 | `ALLOWED_CHAT_IDS` | خالی برای استفاده دوستان، یا آی‌دی‌ها با کاما |
 | `ALLOWED_USER_IDS` | خالی برای استفاده دوستان، یا آی‌دی‌ها با کاما |
 
-بعد این سه مورد را با نوع **Secret** اضافه کن:
+اختیاری: `SPEED_POOL_PATH` (پیش‌فرض `latest_speed_pool.json`، با
+fallback به pool جاسازی‌شده در `latest_top10.json`)،
+`BOT_USERNAME` (فقط اگر اسم ربات عوض شده) و `TEST_PAGE_URL`
+(فقط اگر صفحه تست جای دیگری است).
+
+بعد این موردها را با نوع **Secret** اضافه کن:
 
 | نام Secret | مقدار |
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | توکن ربات از BotFather |
 | `GITHUB_TOKEN` | Fine-grained PAT با دسترسی Contents: Read-only برای فقط همین ریپو |
 | `TELEGRAM_WEBHOOK_SECRET` | یک رشته تصادفی طولانی که خودت می‌سازی |
+| `GLOBALPING_TOKEN` | اختیاری؛ توکن حساب رایگان Globalping، بودجه پروب پروکسی را از ۱۵۰ به ۳۰۰ تست در هر refresh می‌رساند |
+
+بدون `TELEGRAM_WEBHOOK_SECRET`، Worker عمداً همه آپدیت‌های
+تلگرام را رد می‌کند (fail-closed).
 
 برای ساخت PAT در GitHub:
 
@@ -203,20 +218,20 @@ Fine-grained tokens → Generate new token**
 
 ### دسترسی صاحب ربات و دوستان
 
-پیام ساعتی فقط برای صاحب ربات ارسال می‌شود، چون GitHub آن را فقط
+پیام اسکن فقط برای صاحب ربات ارسال می‌شود، چون GitHub آن را فقط
 به `TELEGRAM_CHAT_ID` در GitHub Secrets می‌فرستد. برای اینکه
-دوستان هم بتوانند `/start` بزنند و از دکمه پایین صفحه استفاده
-کنند، در Cloudflare هر دو Variable زیر را حذف یا خالی کن:
+دوستان هم بتوانند `/start` بزنند و از دکمه‌ها استفاده کنند، در
+Cloudflare هر دو Variable زیر را حذف یا خالی کن:
 
 ```text
 ALLOWED_CHAT_IDS =
 ALLOWED_USER_IDS =
 ```
 
-در این حالت هر کسی که ربات را باز کند می‌تواند آخرین لیست را
-بگیرد. اگر فقط دوستان مشخصی مدنظرند، آی‌دی چت/کاربر خودت و آن‌ها
-را با کاما در همین دو Variable بگذار. اعتبارسنجی
-`TELEGRAM_WEBHOOK_SECRET` همچنان برقرار است.
+در این حالت هر کسی که ربات را باز کند می‌تواند آخرین لیست‌ها را
+بگیرد و تست شخصی بگیرد. اگر فقط دوستان مشخصی مدنظرند، آی‌دی
+چت/کاربر خودت و آن‌ها را با کاما در همین دو Variable بگذار.
+اعتبارسنجی `TELEGRAM_WEBHOOK_SECRET` همچنان برقرار است.
 
 ### ۳) وصل‌کردن webhook تلگرام
 
@@ -246,19 +261,19 @@ curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
 ### ۴) تست دکمه
 
 1. در تلگرام برای ربات `/start` بفرست.
-2. دکمه **«دریافت ۱۰ کانفیگ برتر»** باید پایین صفحه، بالای صفحه‌کلید
-   دیده شود.
-3. دکمه را بزن؛ Worker باید آخرین لیست ذخیره‌شده در
-   `latest_top10.json` را بفرستد، بدون اینکه اسکن جدید اجرا شود.
+2. دکمه‌ها باید پایین صفحه، بالای صفحه‌کلید دیده شوند.
+3. «دریافت ۱۰ کانفیگ برتر» را بزن؛ Worker باید آخرین لیست
+   ذخیره‌شده در `latest_top10.json` را بفرستد، بدون اینکه اسکن
+   جدید اجرا شود.
 4. دکمه‌های اینلاین پیام‌های قدیمی هم بعد از وصل‌شدن webhook کار
    می‌کنند.
 
 اگر دکمه جواب نداد، به‌ترتیب این‌ها را چک کن: Worker واقعاً Deploy
-شده باشد، هر سه Secret و دو مقدار `GITHUB_OWNER`/`GITHUB_REPO` درست
-باشند، پاسخ setWebhook برابر `ok:true` باشد و
-اگر ربات فقط برای افراد مشخص تنظیم شده،
-`ALLOWED_CHAT_IDS`/`ALLOWED_USER_IDS` آی‌دی تو/دوستان را اشتباه
-محدود نکرده باشند؛ برای دسترسی همه، هر دو را خالی کن.
+شده باشد، هر سه Secret اصلی و دو مقدار `GITHUB_OWNER`/`GITHUB_REPO`
+درست باشند، پاسخ setWebhook برابر `ok:true` باشد و اگر ربات فقط
+برای افراد مشخص تنظیم شده، `ALLOWED_CHAT_IDS`/`ALLOWED_USER_IDS`
+آی‌دی تو/دوستان را اشتباه محدود نکرده باشند؛ برای دسترسی همه، هر
+دو را خالی کن.
 
 برای حذف webhook در صورت نیاز:
 
@@ -266,47 +281,43 @@ curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
 curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/deleteWebhook"
 ```
 
-## تست سرعت و تست ایران
+## بودجه زمان و تست اسکن
 
-- صلاحیت‌سنجی دسته‌ای است: از حداکثر ۲۴۰ کانفیگ سالم و
-  round-robin بین منابع، اول دسته‌های ۳۰تایی تست سرعت می‌گیرند و
-  فقط سرعت‌موفق‌ها پروب ایران می‌گیرند. پروب‌ها در دسته‌های
-  ۱۵تایی انجام می‌شوند و تا رسیدن به ۱۰ کانفیگ واجد شرایط،
-  دسته بعدی ادامه پیدا می‌کند؛ سقف هر اجرا ۶۰ تست دیتاسنتر ایران
-  و ۶۰ تست Globalping است و با رسیدن به ۱۰ یا پاسخ 429 زودتر
-  متوقف می‌شود. شواهد یک `host:port` برای کانفیگ‌های هم‌سرور
-  دوباره استفاده می‌شود. شکست سرعت برای نامزدهای امیدوارکننده
-  یک بار با دانلود کوچک‌تر ۲۵۶KB دوباره تست می‌شود.
-- لاگ و funnel تعداد qualified، دسته‌ها، تست‌های ایران/سرعت و
-  دلیل حذف‌ها (`iran_unknown`، `iran_unreachable`،
-  `speed_failed` و...) را ثبت می‌کند؛ پیام تلگرام همچنان فقط
-  تعداد نهایی را می‌گوید.
-- تست ایران با check-host.net از نودهای دیتاسنتری داخل ایران و با
-  Globalping از پروب‌های خونگی/اداری ایران انجام می‌شود. ارائه‌دهنده
-  سوم check-host.one (API مستند، بدون کلید، سقف حدود ۲۰۰ چک در روز)
-  با بودجه کوچک ۸ چک در هر اجرا کاندیداهایی را که دو ارائه‌دهنده اول
-  ضعیف/نامشخص گذاشته‌اند نجات می‌دهد؛ فقط host:port ارسال می‌شود.
-  این‌ها نشانه قوی‌اند، ولی تضمین نمی‌کنند از ISP و اینترنت خانه تو
-  هم وصل شود.
-- کانفیگ‌های UDP مثل Hysteria2 با پروب TCP ایران سنجیده نمی‌شوند و
-  وضعیتشان `unknown` می‌ماند؛ سرعتشان اندازه‌گیری می‌شود، اما در
-  لیست سخت‌گیرانه بالاتر از کانفیگ TCP تأییدشده از ایران قرار
-  نمی‌گیرند و فقط در حالت fallbackِ صفر کانفیگ واجد شرایط ممکن
-  است دیده شوند.
-- تست سرعت، دانلود محدود حداکثر ۱ مگابایت از
-  `speed.cloudflare.com` از داخل همان تونل و از سرور GitHub است.
-  عدد Mbps واقعیِ اندازه‌گیری‌شده است، اما سرعت اینترنت خانه تو نیست.
-- اگر تست سرعت شکست بخورد، `speed_mbps` خالی/`null` می‌ماند و عدد
-  ساختگی نوشته نمی‌شود.
+سقف سخت هر اجرا ۱۱ دقیقه است و مرحله‌ها به زمان شروع لنگرند:
+fetch تا ثانیه ۹۰، geo تا ۱۸۰، TCP تا ۳۰۰، تونل تا ۴۸۰، تست سرعت
+تا ۵۴۰، تست عمیق تا ۶۱۵ و ۴۵ ثانیه آخر برای ذخیره/تلگرام.
+
+- TCP روی همه کانفیگ‌های dedup‌شده (Hysteria2 چون UDP است رد
+  نمی‌شود)، بعد حداکثر ۱۲۰۰۰ نامزد اولویت‌دار تست تونل می‌گیرند؛
+  در بدترین حالت مهلت مرحله این سقف را می‌بُرد و plainها اول‌اند.
+- تست سرعت: حداکثر ۶۰۰ نامزد در دسته‌های ۱۶۰تایی، دانلود حداکثر
+  ۱MB از `speed.cloudflare.com` از داخل تونل؛ برای حداکثر ۴۰
+  شکست امیدوارکننده یک retry با ۵۱۲KB. تست‌نشده «skipped» است،
+  نه «failed». اگر سرعت شکست بخورد عدد ساختگی نوشته نمی‌شود.
+- تست عمیق: حداکثر ۲۰۰ نامزد برتر، دانلود پایدار تا ۱۰MB در
+  پنجره ۸ ثانیه‌ای + تأخیر واقعی YouTube/HTTPS.
+- پروب ایران در اسکن خاموش است (بودجه صفر)؛ سقف‌های خاموش کد
+  برای اگر روزی دوباره روشن شود: Globalping ‏۷۰×۳ + TLS ‏۱۲×۳ =
+  ۲۴۶ تست از سقف ۲۵۰ در ساعت، check-host حداکثر ۴۰ (با فاصله
+  ۶ ثانیه‌ای عملاً حدود ۳۰ در مهلت ۱۸۰ ثانیه) و check-host.one
+  ‏۱۲ در هر اجرا. در همه آن‌ها فقط `host:port` و SNI عمومی ارسال
+  می‌شود، نه credential کانفیگ.
+- عدد Mbps از سرور GitHub و داخل تونل است، نه سرعت اینترنت خانه
+  تو. وصل‌شدن از ISP تو را فقط «تست از اینترنت من» نشان می‌دهد.
+
+بودجه پروب پروکسی در Worker: هر refresh حداکثر ۱۵۰ تست
+Globalping بدون توکن (۳۰۰ با توکن)، یعنی ۶۰٪ سقف ساعتی؛ هر
+اندازه‌گیری ۲ پروب و موج‌ها ۳تایی‌اند و اگر استخر پروب ایران
+خشک باشد زود abort می‌شود تا بودجه نسوزد.
 
 ## دقیقه‌های GitHub
 
-اسکن ساعتی یعنی حدود ۲۴ اجرا در روز و حدود ۷۲۰ اجرا در ماه. در ریپوی
-خصوصی رایگان، سقف معمول ۲۰۰۰ دقیقه در ماه است؛ اگر هر اجرا میانگین
-بیش از حدود ۲٫۷ دقیقه طول بکشد، سقف ماهانه تمام می‌شود. مدت واقعی را
-در تب Actions ببین. ریپوی عمومی دقیقه بیشتری دارد، ولی لاگ و
-`latest_top10.json` عمومی می‌شوند؛ برای کانفیگ و حریم خصوصی، ریپوی
-خصوصی انتخاب امن‌تری است.
+اسکن روزانه یعنی حدود ۳۰ اجرای کامل در ماه؛ با سقف ۱۱ دقیقه‌ای هر
+اجرا حداکثر حدود ۳۳۰ دقیقه در ماه، زیر سقف معمول ۲۰۰۰ دقیقه
+ریپوی خصوصی رایگان. تلاش‌های ساعتی Workflow که نگهبان ردشان
+می‌کند فقط چند ثانیه طول می‌کشند. ریپوی عمومی دقیقه بیشتری دارد،
+ولی لاگ و فایل‌های کانفیگ عمومی می‌شوند؛ برای کانفیگ و حریم
+خصوصی، ریپوی خصوصی انتخاب امن‌تری است.
 
 ## تست‌های محلی
 
@@ -323,11 +334,22 @@ python3 -m py_compile run_scan.py scanner_core.py
 
 - کانفیگ‌های رایگان از سرورهای ناشناس رد می‌شوند؛ صاحب سرور می‌تواند
   متادیتای ترافیک را ببیند. برای بانک و ورودهای حساس استفاده نکن.
-- `latest_top10.json` لینک کامل کانفیگ دارد؛ ریپو را خصوصی نگه دار.
+- `latest_top10.json` و `subs/` لینک کامل کانفیگ دارند؛ ریپو را
+  خصوصی نگه دار. لینک‌های ساب Worker هم برای هر کسی که لینک را
+  داشته باشد قابل استفاده‌اند.
 - PAT گیت‌هاب Worker فقط خواندن Contents همان یک ریپو را داشته باشد.
+- در لاگ اسکن فقط شمارش و برچسب منبع نوشته می‌شود؛ URL اشتراک
+  فقط با host لاگ می‌شود چون path/query می‌تواند توکن داشته باشد.
+  هدف‌های تست مرورگر فقط `id/host/port/pattern`‌اند و credential
+  کانفیگ به مرورگر نمی‌رسد؛ `/status.json` فقط آمار تجمیعی است.
 - اگر توکن ربات لو رفت، در BotFather با `/revoke` باطلش کن و مقدار جدید
   را در GitHub Secrets و Cloudflare Secrets عوض کن.
 
+## تاریخچه تغییرات
+
+بخش‌های تاریخ‌دار زیر گزارش همان روزند و ممکن است اعدادشان با
+رفتار فعلی بالا فرق داشته باشد؛ مرجع رفتار فعلی همین بخش‌های
+بالا و خود کد است.
 
 ## 2026-12-26 strong Iran evidence update
 
@@ -398,6 +420,10 @@ country lists accumulate across scans. Sources expanded to 64
 (barry-far Sub9-17, MahanKenway trojan/vless/ss, 0xRadikal trojan +
 per-country files); Telegram channels read 100 messages. Optional
 GLOBALPING_TOKEN secret raises Globalping budget 70 -> 120.
+(Correction, final QA 2026-12-27: that raise was never wired --
+the token only authenticates scanner requests, the workflow does
+not pass it, and scan-side Iran probing is now budget-0 anyway.
+The Worker proxy budget is the one the token raises, 150 -> 300.)
 
 ## 2026-12-26 top-50 + speed pool + self-test upgrade
 
@@ -501,3 +527,159 @@ hourly but adaptive: full lists <5.5h are skipped, thin lists retry
 next hour; a thin stored list also background-refreshes on button
 press after 1h. Not deployed by this change; deploy needs the new
 hourly cron in wrangler.toml (see wrangler.toml.example).
+
+
+## 2026-12-27 proxy/subs/catalog/UI audit
+
+Proxy list was thin (2) with no diagnostics in `/status.json`.
+Root cause of the missing diagnostics: they lived only inside a
+successfully stored payload, so an empty/failed refresh (or a
+missing DO binding) left status showing the previous attempt or
+nothing, and the cron swallowed errors. Now every refresh path
+(stored / kept-previous-empty / skipped-fresh / store-failed /
+error / live) records a sanitized aggregate attempt in the DO
+(`proxy_last_attempt` + `proxy_last_refresh`, so a skip cannot
+mask the last real refresh), exposed in `/status.json` and the
+bot `/status` message: outcome, candidates, per-channel counts
+and fetch diagnostics (pages_ok/http_errors/fetch_errors, so a
+throttled channel is distinguishable from an empty one), tested/
+passing/unavailable, Globalping diagnostics, probe spent/budget.
+No links, hosts or secrets are recorded.
+
+Anti-shrink: a rolling reserve of the last 30 confirmed proxies
+is kept in the DO (re-probed as candidates for 7 days, carry
+fill <=48h marked carried), so a list that shrank to 2 can
+recover to 10 instead of being capped at the previous count.
+Candidate expansion: 13 channels (added IranProxyPlus,
+mtproxy_lists, MTproxy22_v2ray, axproxy, meliproxyy from the
+scanner source list, weight 1), deeper paging (lazzzyturtle 8),
+candidate limit 140, 45s channel-fetch deadline, and any-scope
+unknowns are no longer re-probed (budget goes to fresh
+candidates).
+
+Subs/catalog: one ordering everywhere (tunnel-alive, TCP-only,
+untested; plain first inside each tier, scanner quality order
+preserved) for all/type/country lists and Worker subs; GitHub
+subs add the TCP tier and a counts-only `subs/index.json`
+(empty categories listed; 423/1070 country-type subs were empty
+files, AG/EC country subs empty). Sub writes are anti-shrink
+gated against the files on disk (all <50% or alive <25% keeps
+previous subs unless forced), write failures and publish
+failures are logged and recorded in the payload/funnel instead
+of swallowed. The bot only advertises sub links that would
+import non-empty, and country buttons show configs actually
+available, not full-catalog totals.
+
+UI: scanner latency/speed are labelled «پینگ اسکنر» / «سرعت
+دانلود» (not the user's ping/speed), catalog rows omit unknown
+metrics, and list headers state the ordering basis. Not
+deployed or pushed by this change.
+
+
+## 2026-12-27 round-4 sources/UI audit
+
+Configured sources verified: 126 total (92 subscription URLs =
+15 preset + 77 extra, 33 Telegram channels = 3 primary + 30
+extra, 1 direct), no duplicate URLs/channels (case-insensitive).
+Dead sources were invisible before: the funnel only listed
+sources that produced configs. Fetch now records per-source
+health (`ok`/`partial`/`empty`/`failed`/`deadline`, from the
+fetch log so an HTTP-dead source differs from an emptied one),
+`build_source_stats` seeds all 126 configured sources, the
+funnel/log/Telegram scan message report empty/failed/deadline
+counts with labels, and `state.json` keeps consecutive
+empty/failed streaks (deadline misses are inconclusive;
+unconfigured/stale entries pruned; streak >= 3 listed as
+manual prune candidates -- fetching is never auto-disabled).
+
+Telegram depth vs the 90s fetch budget: primary channels keep
+150 messages, the 30 extra channels now fetch 100 (~5 preview
+pages instead of 8), so subscription fetches queue less behind
+deep channel crawls; freshness already decays to 0 past
+position 60.
+
+Bot UI honesty: sustained vs burst download speed are labelled
+separately («پایدار» vs «تست کوتاه»), a measured 0 reads as
+download-failed not `0.00 Mbps`, the capped `≥` flag belongs
+to the figure shown (sustained preferred, in bot and
+latest_top10.txt alike), negative latency never renders as a
+ping, and real delay is labelled «تأخیر واقعی اسکنر», distinct
+from «پینگ اسکنر» and from the user's own connection time /
+quality label. List headers say ordering is plain-first then
+scanner quality/download speed, not the user's ping.
+
+Counts vs subs: country sub links now advertise the sub's
+actual line count (sanitized + deduped + per-server cap, like
+the GitHub files) instead of the raw catalog count; the
+catalog-fallback dedupes by sanitized config identity so the
+same config in the embedded slice and alive/speed pools is
+counted once (alive evidence upgraded); status and the scan
+message label full-catalog counts separately from GitHub sub
+counts, and the funnel records embedded-slice and sub totals
+next to full country/type counts. SCAN_VERSION bumped to
+2026-12-27-round4-sources-ui. Not deployed or pushed by this
+change.
+
+
+## 2026-12-27 proxy probe-economy fix
+
+Live refresh 10:01Z: candidates 140, tested 64, passing 0,
+unavailable 64, probe_spent 210/210, outcome kept_previous_empty,
+reserve 0. Reconstruction: 48 round-1 candidates + 6 eyeball
+retries + 16 unconditional "still short" fresh candidates = 70
+measurements x 3 probes. Every measurement was unavailable (no
+probe evidence, not TCP failures): the Iran eyeball pool was dry,
+the any-Iran pool was dry too, and the refresh kept feeding it
+candidates until the budget was gone. Retest/TLS spent nothing
+(nothing passed). Candidate order also diluted previous winners
++ lazzzyturtle to 5 of the first 12, and the reserve was never
+seeded from a stored list that predated it / only survived via
+kept-previous refreshes.
+
+Now: 2 probes/measurement first pass (2/2 passes; 1/2 borderline
+confirmed once, capped at 8, only when short; winners still get
+a 2-probe retest, confirmed borderlines are not retested), waves
+of 3 concurrent measurements, per-refresh cap 150 tests unauth /
+300 with token (60% of the hourly budget), eyeball->any switch
+after one dry wave with only that wave retried as canary, early
+abort on a dry any-Iran pool (>=75% unavailable over >=9 attempts
+or 9 consecutive unavailable; `diagnostics.early_abort`,
+`probe_aborted` in the attempt record, retest/TLS/unknown-retry
+skipped, budget preserved), unknown retries capped at 6
+(previous/lazzzyturtle first), screening extension only while
+the pool is healthy (<50% unavailable), TLS capped at 4 and
+skipped when the pool is unhealthy, previous/lazzzyturtle
+weights 20/20 (9 of first 12 candidates; fresh posts of a
+previous/reserve endpoint no longer displace the previous copy),
+and the DO seeds/tops up the reserve from the currently stored
+list on reserve/status reads and kept-previous PUTs (honest
+seen_at from confirmed_at/generated_at, 7d window). Replay of
+the live failure now tests 6, spends 18/150, and aborts. Not
+deployed or pushed by this change.
+
+
+## 2026-12-27 final QA sweep (no deploy/push)
+
+Both suites run twice, before and after the fixes below, all
+green and deterministic: Python 127 tests OK (~2.4s each),
+`node --check` OK, JS webhook suite 32 test groups OK (~22s
+each, identical output). Worker is 229,824 bytes raw /
+67,564 bytes gzip, no imports, no `console.*`, no TODO/FIXME
+in code. Budget arithmetic verified: scan timeline anchors
+90/180/300/480/540/615/660s; scan-side Iran probing is
+budget-0 in `main()` (dormant ceilings 70x3+12x3=246<250
+Globalping, check-host ~30 effective, check-host.one 12/run);
+proxy refresh hard-caps at 150 probe tests unauth / 300 with
+token (2 probes/measurement, waves of 3, reserves enforced by
+`affordable()`). Credential sweep: logs carry counts/labels
+and host-only subscription URLs; external probe payloads are
+host/port/SNI only; browser test targets are id/host/port/
+pattern only; `/status.json` is aggregate-only. Fixes in this
+sweep: README/TRANSFER-GUIDE/workflow/docstring brought in line
+with current behaviour (daily guard, 126 sources, no scan-side
+Iran probing, 13 proxy channels, current buttons/outputs);
+two `scanner_core` discovery logs now print host + error class
+instead of a possibly token-bearing URL/exception;
+`publicStatus` rebuilds count maps instead of passing stored
+objects through raw (regression test added); stale pack zip
+regenerated from the current tree. Not deployed or pushed.

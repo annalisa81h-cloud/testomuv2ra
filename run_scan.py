@@ -17,7 +17,7 @@ ranking is plain TCP+TLS shape first, then measured quality/speed.
 Real Iran evidence comes from the bot's personal browser test.
 
 The Telegram message reports stage counts and attaches a
-persistent bottom reply-keyboard.
+collapsible bottom reply-keyboard.
 GitHub Actions cannot answer Telegram button presses by itself;
 telegram_webhook/worker.js is the small deployable handler that
 reads latest_top10.json from the private repo and sends the latest
@@ -6138,11 +6138,14 @@ def top10_inline_keyboard():
 
 
 def top10_reply_keyboard():
-    """Persistent button shown at the bottom of the Telegram chat.
+    """Collapsible buttons shown at the bottom of the Telegram chat.
 
-    Pressing it sends TOP10_BUTTON_TEXT as a normal message; the
-    webhook Worker recognizes that exact text and returns the latest
-    stored top10 without starting another scan.
+    Pressing one sends its label as a normal message; the webhook
+    Worker recognizes the exact text (including "⬇️ بستن دکمه‌ها",
+    which removes the keyboard; /start brings it back) and answers
+    without starting another scan. is_persistent False lets the
+    user minimize the keyboard with Telegram's own toggle, matching
+    the Worker's replyKeyboard.
     """
     return {
         "keyboard": [[{"text": "تست از اینترنت من"}],
@@ -6150,9 +6153,10 @@ def top10_reply_keyboard():
                       {"text": PROXY_BUTTON_TEXT}],
                      [{"text": "۵۰ تای برتر اینترنت من"},
                       {"text": COUNTRIES_BUTTON_TEXT}],
-                     [{"text": "نوع کانفیگ"}]],
+                     [{"text": "نوع کانفیگ"},
+                      {"text": "⬇️ بستن دکمه‌ها"}]],
         "resize_keyboard": True,
-        "is_persistent": True,
+        "is_persistent": False,
     }
 
 
@@ -6191,7 +6195,7 @@ def send_telegram(message, token, chat_id, opener=None,
                   reply_markup=None):
     """Send message (split if needed) via Bot API.
 
-    The persistent bottom reply keyboard is attached to the last
+    The collapsible bottom reply keyboard is attached to the last
     chunk by default. Returns the number of messages sent. Raises
     RuntimeError with a redacted message on failure.
     """

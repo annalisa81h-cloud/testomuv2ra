@@ -103,9 +103,11 @@ assert.deepEqual(replyKeyboard(), {
   keyboard: [[{ text: "تست از اینترنت من" }],
              [{ text: "ساب همه کانفیگ‌ها" }, { text: "پروکسی" }],
              [{ text: "۵۰ تای برتر اینترنت من" }, { text: "کشورها" }],
-             [{ text: "نوع کانفیگ" }]],
+             [{ text: "نوع کانفیگ" }, { text: "⬇️ بستن دکمه‌ها" }]],
   resize_keyboard: true,
-  is_persistent: true,
+  // Not persistent: Telegram's own toggle can collapse it, and the
+  // hide button / /hide removes it (see hide tests below).
+  is_persistent: false,
   input_field_placeholder: "یه دکمه رو انتخاب کن…",
 });
 // Every menu entry carries an icon; empty states name the next step.
@@ -192,7 +194,9 @@ assert.ok(calls.some((call) => {
     body.reply_markup?.keyboard?.[1]?.[0]?.text ===
       "ساب همه کانفیگ‌ها" &&
     body.reply_markup?.resize_keyboard === true &&
-    body.reply_markup?.is_persistent === true;
+    body.reply_markup?.is_persistent === false &&
+    body.reply_markup?.keyboard?.flat()
+      .some((b) => b.text === "⬇️ بستن دکمه‌ها");
 }));
 
 // /start sends short text + bottom keyboard, without fetching configs.
@@ -213,7 +217,7 @@ assert.ok(calls.some((c) => c.url.includes("setChatMenuButton")));
   const cmds = JSON.parse(cmdCall.options.body).commands
     .map((c) => c.command);
   assert.deepEqual(cmds, ["test", "mine", "configs", "revokesub",
-    "countries", "types", "proxy", "status", "help", "start"]);
+    "countries", "types", "proxy", "status", "hide", "help", "start"]);
   const menuCall = calls.find((c) => c.url.includes("setChatMenuButton"));
   assert.equal(JSON.parse(menuCall.options.body).menu_button.type,
     "commands");
@@ -224,7 +228,34 @@ assert.ok(calls.some((c) => c.url.includes("setChatMenuButton")));
     .find((b) => b.text === "تست از اینترنت من");
   assert.match(kbTest.web_app.url,
     /\/test\?t=[0-9a-f]{64}\.\d+\.[0-9a-f]{64}$/);
+  // /start restores the (collapsible) keyboard incl. the hide button.
+  assert.equal(body.reply_markup.is_persistent, false);
+  assert.ok(body.reply_markup.keyboard.flat()
+    .some((b) => b.text === "⬇️ بستن دکمه‌ها"));
+  assert.match(body.text, /\/hide/);
 }
+
+// Hide button and /hide remove the keyboard; /start brings it back.
+for (const hideText of ["⬇️ بستن دکمه‌ها", "/hide"]) {
+  calls.length = 0;
+  const hideResult = await handleUpdate({
+    message: { text: hideText, chat: { id: 123 }, from: { id: 456 } },
+  }, env, fakeFetch);
+  assert.equal(hideResult.action, "hide");
+  const sends = calls.filter((c) => c.url.includes("sendMessage"));
+  assert.equal(sends.length, 1);
+  const body = JSON.parse(sends[0].options.body);
+  assert.deepEqual(body.reply_markup, { remove_keyboard: true });
+  assert.match(body.text, /\/start/);
+  assert.ok(!calls.some((c) => c.url.includes("api.github.com")));
+}
+// Disallowed chat cannot hide (no message sent at all).
+calls.length = 0;
+const hideDenied = await handleUpdate({
+  message: { text: "/hide", chat: { id: 999 }, from: { id: 999 } },
+}, env, fakeFetch);
+assert.equal(hideDenied.ignored, true);
+assert.equal(calls.length, 0);
 
 // Pressing bottom button sends its exact text; worker returns stored list.
 calls.length = 0;
@@ -2063,8 +2094,12 @@ console.log("qa3 proxy quantity/reliability tests passed");
     assert.equal(r.diagnostics.probe_attempts, 9);
     assert.equal(r.diagnostics.unavailable_attempts, 9);
   }
-  // Mostly-dry any pool with one pass: abort still fires, the
-  // pass is kept, and no retest/TLS budget is burned on it.
+  // Mostly-dry any pool with one pass: the pool is intermittent,
+  // not dead, so it gets the double canary (18 any-scope
+  // attempts) before aborting; the pass is kept and no
+  // retest/TLS budget is burned on it. Live 2026-12-29 15:01Z
+  // aborted at 14 attempts / 28 of 150 spent with 1 pass and
+  // the list shrank 10 -> 4 as carried items expired.
   {
     let posts = 0;
     const fetchFn = async (url, options = {}) => {
@@ -2082,8 +2117,8 @@ console.log("qa3 proxy quantity/reliability tests passed");
     assert.equal(r.passing, 1);
     assert.equal(r.selected.length, 1);
     assert.equal(r.selected[0].tcp2, null); // retest skipped
-    assert.equal(posts, 12);
-    assert.equal(r.spent, 24);
+    assert.equal(posts, 21); // 3 eyeball + 18 any-scope canary
+    assert.equal(r.spent, 42);
   }
   // Borderline 1/2 first pass: confirmed once (combined 3/4)
   // when the list is short, capped, and not retested again.
@@ -2965,4 +3000,84 @@ console.log("admin /users tests passed");
   assert.equal(await verifyPersonalSubTokenFull(envR,
     tokR.replace(".3.", ".4.")), null);
   console.log("all-sub/proxy-link/revocable-sub tests passed");
+}
+
+// Perf/UX: typing indicator, parallel sub-index fetch, and
+// non-blocking bot-user registry (2026-12-29 audit).
+{
+  const { sendTyping } = await import("../telegram_webhook/worker.js");
+  const tEnv = { TELEGRAM_BOT_TOKEN: "t", TELEGRAM_WEBHOOK_SECRET: "s",
+    GITHUB_TOKEN: "g", GITHUB_OWNER: "o", GITHUB_REPO: "r" };
+  // Typing is best-effort: network failure resolves, never throws.
+  assert.deepEqual(
+    await sendTyping(tEnv, 123, async () => { throw new Error("down"); }),
+    { ok: false });
+  // A 429 on typing must not sleep/retry in front of real messages.
+  let typingCalls = 0;
+  const rateLimited = await sendTyping(tEnv, 123, async () => {
+    typingCalls += 1;
+    return { ok: false, status: 429,
+      json: async () => ({ ok: false, parameters: { retry_after: 5 } }) };
+  });
+  assert.deepEqual(rateLimited, { ok: false });
+  assert.equal(typingCalls, 1);
+  // Happy path posts sendChatAction with action=typing.
+  let typingBody = null;
+  await sendTyping(tEnv, 123, async (url, options) => {
+    assert.match(String(url), /sendChatAction$/);
+    typingBody = JSON.parse(options.body);
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  });
+  assert.deepEqual(typingBody, { chat_id: 123, action: "typing" });
+
+  // sendAllSub fetches latest_top10.json and subs/index.json in
+  // parallel (both requested before either resolves), and the
+  // typing indicator goes out before the first real message.
+  const seen = [];
+  const pending = [];
+  const deferredFetch = (url, options = {}) => {
+    seen.push(String(url));
+    if (String(url).includes("api.github.com")) {
+      return new Promise((resolve) => pending.push({ url: String(url), resolve }));
+    }
+    return Promise.resolve({ ok: true, status: 200,
+      json: async () => ({ ok: true }) });
+  };
+  const allSubPromise = handleUpdate({
+    message: { text: "ساب همه کانفیگ‌ها", chat: { id: 123 },
+      from: { id: 456 } },
+  }, tEnv, deferredFetch);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(seen.some((u) => u.includes("latest_top10.json")),
+    "top10 fetch started");
+  assert.ok(seen.some((u) => u.includes("subs/index.json")),
+    "sub index fetch started in parallel, not after top10");
+  for (const { url, resolve } of pending) {
+    resolve({ ok: true, status: 200, json: async () => (
+      url.includes("subs/index.json")
+        ? { all: 20, alive: 7, all_parts: [20] }
+        : { subs: { all: 10, alive: 5 } }) });
+  }
+  const allSubResult = await allSubPromise;
+  assert.equal(allSubResult.action, "all_sub");
+  const typingAt = seen.findIndex((u) => u.includes("sendChatAction"));
+  const messageAt = seen.findIndex((u) => u.includes("sendMessage"));
+  assert.ok(typingAt !== -1 && messageAt !== -1 && typingAt < messageAt,
+    "typing indicator precedes the first message");
+
+  // Registry write goes to ctx.waitUntil: even a hung DO write
+  // must not block the pressed action.
+  const waited = [];
+  const hungEnv = { ...tEnv, PROXY_STORE: {
+    idFromName: () => "latest",
+    get: () => ({ fetch: () => new Promise(() => {}) }),
+  } };
+  const helpResult = await handleUpdate({
+    message: { text: "/help", chat: { id: 123 }, from: { id: 456 } },
+  }, hungEnv, async () => ({ ok: true, status: 200,
+    json: async () => ({ ok: true }) }),
+  { waitUntil: (p) => waited.push(p) });
+  assert.equal(helpResult.action, "help");
+  assert.equal(waited.length, 1);
+  console.log("typing/parallel-fetch/waitUntil tests passed");
 }

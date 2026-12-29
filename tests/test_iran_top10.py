@@ -362,7 +362,11 @@ class IranTop10Tests(unittest.TestCase):
         button = markup["keyboard"][0][0]
         self.assertEqual(button["text"], "تست از اینترنت من")
         self.assertTrue(markup["resize_keyboard"])
-        self.assertTrue(markup["is_persistent"])
+        # Collapsible, matching the Worker's replyKeyboard; the
+        # hide button removes it and /start restores it.
+        self.assertFalse(markup["is_persistent"])
+        labels = [b["text"] for row in markup["keyboard"] for b in row]
+        self.assertIn("⬇️ بستن دکمه‌ها", labels)
         self.assertNotIn("inline_keyboard", markup)
         # Legacy inline keyboard remains available for old messages.
         legacy = run_scan.top10_inline_keyboard()

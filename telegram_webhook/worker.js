@@ -29,7 +29,7 @@
 // when TELEGRAM_WEBHOOK_SECRET is set.
 //
 // GitHub Actions sends a stage-count scan notification with a
-// persistent bottom reply keyboard, but Actions cannot receive
+// collapsible bottom reply keyboard, but Actions cannot receive
 // Telegram updates. This Worker is the always-on piece that reads
 // latest_top10.json from the private repo and sends the latest stored
 // configs when the bottom button (or an old inline button) is pressed.
@@ -46,6 +46,7 @@ const TOP50_BUTTON_TEXT = "۵۰ کانفیگ";
 const MYTOP50_BUTTON_TEXT = "۵۰ تای برتر اینترنت من";
 const COUNTRIES_BUTTON_TEXT = "کشورها";
 const TYPES_BUTTON_TEXT = "نوع کانفیگ";
+export const HIDE_BUTTON_TEXT = "⬇️ بستن دکمه‌ها";
 const TEST_BUTTON_TEXT = "تست از اینترنت من";
 const DEFAULT_TEST_PAGE_URL = "https://iran-config-scanner-bot.annalisa81h.workers.dev/test";
 const COUNTRY_CODES = ["US","GB","DE","FR","FI","NL","CA","SE","CH","TR"];
@@ -137,6 +138,7 @@ export const BOT_COMMANDS = [
   { command: "types", description: "🧩 نوع کانفیگ (Reality/TCP/…)" },
   { command: "proxy", description: "🔌 پروکسی تلگرام" },
   { command: "status", description: "📊 وضعیت اسکنر" },
+  { command: "hide", description: "⬇️ بستن دکمه‌ها" },
   { command: "help", description: "❓ راهنما" },
   { command: "start", description: "👋 شروع و دکمه‌ها" },
 ];
@@ -179,23 +181,31 @@ export function inlineKeyboard() {
 }
 
 export function replyKeyboard(env = {}, testUrl = "") {
-  // Persistent keyboard at the bottom of the chat. The test button
-  // MUST be a web_app button carrying the per-user signed token:
-  // as plain text it only sends its label, the page then opens
-  // without identity and personal results are lost (field bug).
+  // Collapsible keyboard at the bottom of the chat: is_persistent
+  // false lets the user minimize it with Telegram's own keyboard
+  // toggle, and the hide button (or /hide) removes it entirely;
+  // /start re-sends it. The test button MUST be a web_app button
+  // carrying the per-user signed token: as plain text it only
+  // sends its label, the page then opens without identity and
+  // personal results are lost (field bug).
   const testButton = testUrl
     ? { text: TEST_BUTTON_TEXT, web_app: { url: testUrl } }
     : { text: TEST_BUTTON_TEXT };
   return {
     // Primary action full-width first; related lists paired below.
+    // Hide shares the last row so minimizing adds no extra height.
     keyboard: [[testButton],
                [{ text: BUTTON_TEXT }, { text: PROXY_BUTTON_TEXT }],
                [{ text: MYTOP50_BUTTON_TEXT }, { text: COUNTRIES_BUTTON_TEXT }],
-               [{ text: TYPES_BUTTON_TEXT }]],
+               [{ text: TYPES_BUTTON_TEXT }, { text: HIDE_BUTTON_TEXT }]],
     resize_keyboard: true,
-    is_persistent: true,
+    is_persistent: false,
     input_field_placeholder: "یه دکمه رو انتخاب کن…",
   };
+}
+
+export function removeKeyboard() {
+  return { remove_keyboard: true };
 }
 
 export async function testPageUrlForUser(env, userId) {
@@ -1303,6 +1313,13 @@ export function githubContentsUrl(env, filePath) {
 }
 
 async function telegram(env, method, payload, fetchImpl = fetch, retried = false) {
+  // Best-effort methods must never block or fail the action the
+  // user asked for: a callback answer (expired query etc.) and
+  // the typing indicator (pure UX garnish). Typing also skips
+  // the 429 retry sleep -- waiting out a rate limit to show
+  // "typing..." would delay the real messages behind it.
+  const bestEffort = method === "answerCallbackQuery"
+    || method === "sendChatAction";
   let response;
   try {
     response = await fetchWithTimeout(fetchImpl,
@@ -1314,25 +1331,32 @@ async function telegram(env, method, payload, fetchImpl = fetch, retried = false
       }, 15000,
     );
   } catch (error) {
-    // A callback answer is best-effort even on network failure;
-    // the requested action itself must still run.
-    if (method === "answerCallbackQuery") return { ok: false };
+    if (bestEffort) return { ok: false };
     throw error;
   }
   const data = await response.json().catch(() => ({}));
   if (!response.ok || data.ok === false) {
     const retryAfter = Number(data?.parameters?.retry_after || 0);
     if (response.status === 429 && retryAfter >= 0 && retryAfter <= 30
-        && !retried) {
+        && !retried && method !== "sendChatAction") {
       await sleep(retryAfter * 1000);
       return telegram(env, method, payload, fetchImpl, true);
     }
-    // A failed callback answer (expired query etc.) must not block
-    // the actual action the user asked for.
-    if (method === "answerCallbackQuery") return { ok: false };
+    if (bestEffort) return { ok: false };
     throw new Error(`Telegram ${method} failed (${response.status}): ${data?.description || ""}`);
   }
   return data;
+}
+
+// Fire-and-forget "typing..." while a slow GitHub/catalog fetch
+// runs, so a button press does not look dead for seconds. Not
+// awaited by callers: it races the fetch in parallel instead of
+// adding a Telegram round trip in front of it, and it can never
+// reject (telegram() already swallows sendChatAction failures).
+export function sendTyping(env, chatId, fetchImpl = fetch) {
+  return telegram(env, "sendChatAction",
+    { chat_id: chatId, action: "typing" }, fetchImpl)
+    .catch(() => ({ ok: false }));
 }
 
 
@@ -1660,8 +1684,19 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
   const checkPoolDead = () => {
     if (aborted || scope !== "any") return;
     const a = scopeAttempts.any;
-    const dead = (a >= 9 && scopeUnavailable.any / a >= 0.75)
-      || consecutiveUnavailable >= 9;
+    // A pool with zero probe evidence is dead: abort at 9 as
+    // before. A pool that produced some evidence is only
+    // intermittent (live 2026-12-29 15:01Z: 14 attempts, 13
+    // unavailable, 1 pass, spent 28/150, and the served list
+    // shrank 10 -> 4 as carried items expired): the hourly
+    // budget resets before the next cron, so unspent budget is
+    // wasted -- give an intermittent pool a double canary
+    // (18 any-scope attempts, ~42/150 spent) before aborting.
+    const evidenceAny = a - scopeUnavailable.any;
+    const dead = evidenceAny === 0
+      ? (a >= 9 || consecutiveUnavailable >= 9)
+      : ((a >= 18 && scopeUnavailable.any / a >= 0.75)
+        || consecutiveUnavailable >= 18);
     if (dead) {
       aborted = true;
       diagnostics.early_abort = 1;
@@ -3537,16 +3572,20 @@ export function applySubIndex(payload, index) {
   if (Array.isArray(index.all_parts)) subs.all_parts = index.all_parts;
   return { ...payload, subs };
 }
-async function withSubIndex(env, payload, fetchImpl) {
-  try {
-    const index = await fetchGithubJson(env, "subs/index.json", fetchImpl);
-    return applySubIndex(payload, index);
-  } catch { return payload; }
+// subs/index.json is independent of the scan payload, so fetch
+// it in parallel with latest_top10.json instead of after it:
+// the button waits for the slower of the two, not their sum.
+function fetchSubIndex(env, fetchImpl) {
+  return fetchGithubJson(env, "subs/index.json", fetchImpl)
+    .catch(() => null);
 }
 async function sendAllSub(env, chatId, fetchImpl, userId = null) {
-  let payload = null;
-  try { payload = await fetchLatestTop10(env, fetchImpl); } catch { /* link still valid */ }
-  payload = await withSubIndex(env, payload, fetchImpl);
+  void sendTyping(env, chatId, fetchImpl);
+  const [rawPayload, index] = await Promise.all([
+    fetchLatestTop10(env, fetchImpl).catch(() => null),
+    fetchSubIndex(env, fetchImpl),
+  ]);
+  const payload = applySubIndex(rawPayload, index);
   const messages = formatAllSubMessages(payload, env);
   for (let i = 0; i < messages.length; i++) {
     await telegram(env, "sendMessage", {
@@ -3621,6 +3660,7 @@ async function sendTop50(env, chatId, fetchImpl, userId = null) {
 }
 
 async function sendMyTop50(env, chatId, userId, fetchImpl) {
+  void sendTyping(env, chatId, fetchImpl);
   const userHash = await hashUserId(
     userId, env.TELEGRAM_WEBHOOK_SECRET || "");
   const stored = await getUserResults(env, userHash);
@@ -3633,6 +3673,13 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
     return { ok: true, action: "mytop50_empty", count: 0 };
   }
   try {
+    // The personal sub URL depends only on userHash, not on the
+    // catalog: issue it in parallel with the GitHub fetch
+    // instead of after formatting. Read-only (state "get"), and
+    // the catch keeps the empty-list early return below from
+    // leaving an unhandled rejection behind.
+    const personalUrlPromise = issuePersonalSubUrl(env, userHash)
+      .catch(() => "");
     const payload = await fetchAliveCatalog(env, fetchImpl).catch(() => ({ items: [] }));
     const byId = new Map();
     for (const i of payload.items || []) {
@@ -3668,7 +3715,7 @@ async function sendMyTop50(env, chatId, userId, fetchImpl) {
       return { ok: true, action: "mytop50_stale", count: 0 };
     }
     const messages = formatMyTop50Messages(entries, payload.generated_at);
-    const personalUrl = await issuePersonalSubUrl(env, userHash);
+    const personalUrl = await personalUrlPromise;
     if (personalUrl) {
       messages[0] += `\n🔗 لینک ساب فقط کانفیگ‌های قبول‌شده تست تو:\n<code>${escapeHtml(personalUrl)}</code>\n♻️ اگه لینکت لو رفت /revokesub رو بزن تا باطل بشه.`;
     }
@@ -3738,6 +3785,7 @@ async function sendSingle(env, chatId, id, fetchImpl, userId = null) {
 }
 
 async function sendCountries(env, chatId, fetchImpl, userId = null, offset = 0) {
+  void sendTyping(env, chatId, fetchImpl);
   try {
     const payload = await fetchByCountry(env, fetchImpl);
     const available = Object.entries(payload.countries || {})
@@ -3767,6 +3815,7 @@ async function sendCountries(env, chatId, fetchImpl, userId = null, offset = 0) 
 }
 
 async function sendCountry(env, chatId, code, fetchImpl, offset = 0, userId = null) {
+  void sendTyping(env, chatId, fetchImpl);
   try {
     const payload = await fetchByCountry(env, fetchImpl);
     const all = catalogEntryItems(payload.countries?.[code], code);
@@ -3814,6 +3863,7 @@ async function sendCountry(env, chatId, code, fetchImpl, offset = 0, userId = nu
 }
 
 async function sendTypes(env, chatId, fetchImpl, userId = null) {
+  void sendTyping(env, chatId, fetchImpl);
   try {
     const payload = await fetchCatalog(env, fetchImpl);
     const items = catalogAllItems(payload);
@@ -3839,6 +3889,7 @@ async function sendTypes(env, chatId, fetchImpl, userId = null) {
 }
 
 async function sendType(env, chatId, type, fetchImpl, offset = 0, userId = null) {
+  void sendTyping(env, chatId, fetchImpl);
   try {
     const payload = await fetchCatalog(env, fetchImpl);
     const items = catalogAllItems(payload, { type });
@@ -3872,11 +3923,13 @@ async function sendType(env, chatId, type, fetchImpl, offset = 0, userId = null)
 }
 
 async function sendStatus(env, chatId, fetchImpl, userId = null) {
-  const [rawTop10, storeStatus] = await Promise.all([
+  void sendTyping(env, chatId, fetchImpl);
+  const [rawTop10, storeStatus, index] = await Promise.all([
     fetchLatestTop10(env, fetchImpl).catch(() => null),
     getStoreStatus(env),
+    fetchSubIndex(env, fetchImpl),
   ]);
-  const top10 = await withSubIndex(env, rawTop10, fetchImpl);
+  const top10 = applySubIndex(rawTop10, index);
   await telegram(env, "sendMessage", {
     chat_id: chatId,
     text: formatStatusMessage(top10, storeStatus),
@@ -3944,7 +3997,13 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
         : isBotCommand(message?.text, env, "start") ? "start"
         : String(message?.text || "").startsWith("/") ? "command"
         : "button";
-      await recordBotUser(env, from, action);
+      // Registry bookkeeping must not delay the action the user
+      // pressed: in production ctx.waitUntil lets the DO write
+      // finish after the response. Without ctx (tests, direct
+      // calls) keep awaiting so recording stays deterministic.
+      // recordBotUser never throws.
+      if (ctx?.waitUntil) ctx.waitUntil(recordBotUser(env, from, action));
+      else await recordBotUser(env, from, action);
     }
   }
 
@@ -3980,11 +4039,26 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     await setupBotMenu(env, fetchImpl, chatId);
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "سلام! 👋\n\n📶 <b>تست از اینترنت من</b>: VPN رو خاموش کن و تست بگیر؛ قبول‌شده‌ها ذخیره می‌شن.\n🏆 <b>۵۰ تای برتر اینترنت من</b>: بهترین‌های تست خودت + ساب شخصی.\n🔗 <b>ساب همه کانفیگ‌ها</b>: لینک ساب کامل + فقط زنده‌ها.\n🌍 <b>کشورها</b> و 🧩 <b>نوع کانفیگ</b>: همه کانفیگ‌ها با لینک ساب جدا.\n🔌 <b>پروکسی</b>: پروکسی تلگرام تست‌شده از ایران.\n\nاز دکمه‌های پایین صفحه انتخاب کن؛ 📊 وضعیت اسکنر و ❓ راهنما توی منوی کنار کادر پیامه.",
+      text: "سلام! 👋\n\n📶 <b>تست از اینترنت من</b>: VPN رو خاموش کن و تست بگیر؛ قبول‌شده‌ها ذخیره می‌شن.\n🏆 <b>۵۰ تای برتر اینترنت من</b>: بهترین‌های تست خودت + ساب شخصی.\n🔗 <b>ساب همه کانفیگ‌ها</b>: لینک ساب کامل + فقط زنده‌ها.\n🌍 <b>کشورها</b> و 🧩 <b>نوع کانفیگ</b>: همه کانفیگ‌ها با لینک ساب جدا.\n🔌 <b>پروکسی</b>: پروکسی تلگرام تست‌شده از ایران.\n\nاز دکمه‌های پایین صفحه انتخاب کن؛ 📊 وضعیت اسکنر و ❓ راهنما توی منوی کنار کادر پیامه. برای بستن دکمه‌ها «⬇️ بستن دکمه‌ها» یا /hide رو بزن؛ با /start برمی‌گردن.",
       parse_mode: "HTML",
       reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: true, action: "start" };
+  }
+
+  // Minimize: hide button / /hide removes the reply keyboard;
+  // /start (above) is what brings it back.
+  if (message?.text?.trim() === HIDE_BUTTON_TEXT ||
+      isBotCommand(message?.text, env, "hide")) {
+    const chatId = message.chat?.id;
+    const userId = message.from?.id;
+    if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
+    await telegram(env, "sendMessage", {
+      chat_id: chatId,
+      text: "⬇️ دکمه‌ها بسته شدن. برای برگردوندنشون /start رو بزن.",
+      reply_markup: removeKeyboard(),
+    }, fetchImpl);
+    return { ok: true, action: "hide" };
   }
 
   // Bottom reply-keyboard button: Telegram sends its label as text.
@@ -4231,7 +4305,7 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
     await telegram(env, "sendMessage", {
       chat_id: chatId,
-      text: "❓ راهنما\n\n📶 تست از اینترنت من — VPN رو خاموش کن، بعد تست بگیر\n🏆 ۵۰ تای برتر اینترنت من — تأییدشده‌ها اول (تونل+یوتیوب اسکنر + TLS تکراری اینترنت تو)، تأییدنشده‌ها جدا؛ ساب شخصی فقط تأییدشده‌ها\n🔗 ساب همه کانفیگ‌ها — لینک ساب کامل و زنده‌ها\n♻️ /revokesub — باطل کردن لینک ساب شخصی لو رفته\n🌍 کشورها — کانفیگ و ساب هر کشور\n🧩 نوع کانفیگ — ساب Reality/TCP/WS و…\n🔌 پروکسی — پروکسی تلگرام تست‌شده از ایران\n📊 وضعیت اسکنر — آخرین اسکن و تعداد کانفیگ‌ها\n\n▶️ <b>تلگرام میاد ولی یوتیوب نه؟</b> توی v2rayNG: تنظیمات ← Routing رو روی «Bypass LAN and mainland» نذار؛ حالت Global یا Bypass LAN. Sniffing روشن، Enable IPv6 خاموش، FakeDNS خاموش، VPN MTU روی 1400، Block udp443 روشن، DNS رو 8.8.8.8 بذار. کانفیگ‌های دارای برچسب «▶️ یوتیوب ✅» توی لیست‌ها تست یوتیوب رو رد کردن؛ اونا رو اول امتحان کن.\n\n💡 لینک ساب رو کپی کن توی برنامه‌ت؛ زیر هر لیست هم با ✅/❌ بگو کار کرد یا نه تا لیست‌ها بهتر بشن.",
+      text: "❓ راهنما\n\n📶 تست از اینترنت من — VPN رو خاموش کن، بعد تست بگیر\n🏆 ۵۰ تای برتر اینترنت من — تأییدشده‌ها اول (تونل+یوتیوب اسکنر + TLS تکراری اینترنت تو)، تأییدنشده‌ها جدا؛ ساب شخصی فقط تأییدشده‌ها\n🔗 ساب همه کانفیگ‌ها — لینک ساب کامل و زنده‌ها\n♻️ /revokesub — باطل کردن لینک ساب شخصی لو رفته\n🌍 کشورها — کانفیگ و ساب هر کشور\n🧩 نوع کانفیگ — ساب Reality/TCP/WS و…\n🔌 پروکسی — پروکسی تلگرام تست‌شده از ایران\n📊 وضعیت اسکنر — آخرین اسکن و تعداد کانفیگ‌ها\n⬇️ /hide — بستن دکمه‌های پایین صفحه (برگردوندن با /start)\n\n▶️ <b>تلگرام میاد ولی یوتیوب نه؟</b> توی v2rayNG: تنظیمات ← Routing رو روی «Bypass LAN and mainland» نذار؛ حالت Global یا Bypass LAN. Sniffing روشن، Enable IPv6 خاموش، FakeDNS خاموش، VPN MTU روی 1400، Block udp443 روشن، DNS رو 8.8.8.8 بذار. کانفیگ‌های دارای برچسب «▶️ یوتیوب ✅» توی لیست‌ها تست یوتیوب رو رد کردن؛ اونا رو اول امتحان کن.\n\n💡 لینک ساب رو کپی کن توی برنامه‌ت؛ زیر هر لیست هم با ✅/❌ بگو کار کرد یا نه تا لیست‌ها بهتر بشن.",
       reply_markup: await replyKeyboardForUser(env, userId, chatId),
     }, fetchImpl);
     return { ok: true, action: "help" };

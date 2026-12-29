@@ -72,6 +72,7 @@ import {
   PROXY_LIST_SOURCES,
   formatAllSubMessage,
   formatAllSubMessages,
+  applySubIndex,
   verifyPersonalSubTokenFull,
   PROXY_BUDGET_UNAUTH,
   classifyProbeSample,
@@ -2062,8 +2063,12 @@ console.log("qa3 proxy quantity/reliability tests passed");
     assert.equal(r.diagnostics.probe_attempts, 9);
     assert.equal(r.diagnostics.unavailable_attempts, 9);
   }
-  // Mostly-dry any pool with one pass: abort still fires, the
-  // pass is kept, and no retest/TLS budget is burned on it.
+  // Mostly-dry any pool with one pass: the pool is intermittent,
+  // not dead, so it gets the double canary (18 any-scope
+  // attempts) before aborting; the pass is kept and no
+  // retest/TLS budget is burned on it. Live 2026-12-29 15:01Z
+  // aborted at 14 attempts / 28 of 150 spent with 1 pass and
+  // the list shrank 10 -> 4 as carried items expired.
   {
     let posts = 0;
     const fetchFn = async (url, options = {}) => {
@@ -2081,8 +2086,8 @@ console.log("qa3 proxy quantity/reliability tests passed");
     assert.equal(r.passing, 1);
     assert.equal(r.selected.length, 1);
     assert.equal(r.selected[0].tcp2, null); // retest skipped
-    assert.equal(posts, 12);
-    assert.equal(r.spent, 24);
+    assert.equal(posts, 21); // 3 eyeball + 18 any-scope canary
+    assert.equal(r.spent, 42);
   }
   // Borderline 1/2 first pass: confirmed once (combined 3/4)
   // when the list is short, capped, and not retested again.
@@ -2924,6 +2929,10 @@ console.log("admin /users tests passed");
 // 2026-12-29 میلاد changes: all-sub button, linked proxy list,
 // revocable + rate-limited personal sub.
 {
+  assert.deepEqual(
+    applySubIndex({ subs: { all: 1, alive: 2 } },
+      { all: 73327, alive: 349, all_parts: [2000, 1327] }).subs,
+    { all: 73327, alive: 349, all_parts: [2000, 1327] });
   assert.match(formatAllSubMessage({ subs: { all: 12345, alive: 678 } }, {}),
     /ساب همه کانفیگ‌ها[\s\S]*subs\/alive[\s\S]*subs\/all-1</);
   const partsMsg = formatAllSubMessage(

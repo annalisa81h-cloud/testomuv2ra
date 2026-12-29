@@ -1660,8 +1660,19 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
   const checkPoolDead = () => {
     if (aborted || scope !== "any") return;
     const a = scopeAttempts.any;
-    const dead = (a >= 9 && scopeUnavailable.any / a >= 0.75)
-      || consecutiveUnavailable >= 9;
+    // A pool with zero probe evidence is dead: abort at 9 as
+    // before. A pool that produced some evidence is only
+    // intermittent (live 2026-12-29 15:01Z: 14 attempts, 13
+    // unavailable, 1 pass, spent 28/150, and the served list
+    // shrank 10 -> 4 as carried items expired): the hourly
+    // budget resets before the next cron, so unspent budget is
+    // wasted -- give an intermittent pool a double canary
+    // (18 any-scope attempts, ~42/150 spent) before aborting.
+    const evidenceAny = a - scopeUnavailable.any;
+    const dead = evidenceAny === 0
+      ? (a >= 9 || consecutiveUnavailable >= 9)
+      : ((a >= 18 && scopeUnavailable.any / a >= 0.75)
+        || consecutiveUnavailable >= 18);
     if (dead) {
       aborted = true;
       diagnostics.early_abort = 1;
@@ -3526,9 +3537,27 @@ export function formatAllSubMessages(payload, env) {
 export function formatAllSubMessage(payload, env) {
   return formatAllSubMessages(payload, env).join("\n");
 }
+export function applySubIndex(payload, index) {
+  // subs/index.json is updated with the sub files themselves
+  // (incl. manual alive imports between scans), so its counts
+  // win over the scan payload's snapshot.
+  if (!payload || !index || typeof index !== "object") return payload;
+  const subs = { ...(payload.subs || {}) };
+  if (Number.isFinite(Number(index.all))) subs.all = Number(index.all);
+  if (Number.isFinite(Number(index.alive))) subs.alive = Number(index.alive);
+  if (Array.isArray(index.all_parts)) subs.all_parts = index.all_parts;
+  return { ...payload, subs };
+}
+async function withSubIndex(env, payload, fetchImpl) {
+  try {
+    const index = await fetchGithubJson(env, "subs/index.json", fetchImpl);
+    return applySubIndex(payload, index);
+  } catch { return payload; }
+}
 async function sendAllSub(env, chatId, fetchImpl, userId = null) {
   let payload = null;
   try { payload = await fetchLatestTop10(env, fetchImpl); } catch { /* link still valid */ }
+  payload = await withSubIndex(env, payload, fetchImpl);
   const messages = formatAllSubMessages(payload, env);
   for (let i = 0; i < messages.length; i++) {
     await telegram(env, "sendMessage", {
@@ -3854,10 +3883,11 @@ async function sendType(env, chatId, type, fetchImpl, offset = 0, userId = null)
 }
 
 async function sendStatus(env, chatId, fetchImpl, userId = null) {
-  const [top10, storeStatus] = await Promise.all([
+  const [rawTop10, storeStatus] = await Promise.all([
     fetchLatestTop10(env, fetchImpl).catch(() => null),
     getStoreStatus(env),
   ]);
+  const top10 = await withSubIndex(env, rawTop10, fetchImpl);
   await telegram(env, "sendMessage", {
     chat_id: chatId,
     text: formatStatusMessage(top10, storeStatus),

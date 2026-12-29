@@ -5671,9 +5671,25 @@ def subscription_body(configs, max_per_server=0):
 # phone-sized parts; subs/all stays for clients that cope.
 ALL_SUB_PART_SIZE = 2000
 SCAN_SUB_PART_SIZE = 5000  # میلاد scans these batch by batch himself
+MANUAL_ALIVE_FILE = "manual_alive.txt"
 
 
-def build_github_sub_files(payload, catalog=None):
+def load_manual_alive_configs(directory):
+    """Configs میلاد verified himself (laptop real-delay test),
+    one link per line in manual_alive.txt. They head subs/alive
+    on every scan so a scheduled run never drops them; sanitize
+    + dedupe in subscription_lines drops invalid/duplicates."""
+    try:
+        with open(os.path.join(directory, MANUAL_ALIVE_FILE),
+                  encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except Exception:
+        return []
+    return re.findall(
+        r"(?:vless|vmess|trojan|ss|hysteria2|hy2)://[^\s]+", text)
+
+
+def build_github_sub_files(payload, catalog=None, manual_configs=None):
     """{relative path: base64 body} for every sub, from the
     embedded catalog slice + alive pool in latest_top10 payload
     (same configs/counts the Worker /sub/* served). Every country,
@@ -5740,6 +5756,10 @@ def build_github_sub_files(payload, catalog=None):
                      if isinstance(i, dict) and i.get("config")]
     if not alive_configs:
         alive_configs = [r[3] for r in rows if r[2]]
+    # میلاد's own real-delay-verified configs first (ranked by
+    # his test), then scanner alive pool; dedupe downstream.
+    manual_configs = list(manual_configs or [])
+    alive_configs = manual_configs + alive_configs
     all_lines = subscription_lines([r[3] for r in rows])
     files = {
         "subs/all.txt": _body_from_lines(all_lines),
@@ -5793,6 +5813,7 @@ def build_github_sub_files(payload, catalog=None):
              if re.fullmatch(r"subs/scan-\d+\.txt", r)),
             key=lambda r: int(r[10:-4]))],
         "alive": counts.get("subs/alive.txt", 0),
+        "manual_alive": len(subscription_lines(manual_configs)),
         "empty": sorted(rel for rel, n in counts.items() if n == 0),
         "counts": counts,
     }, ensure_ascii=False, sort_keys=True) + "\n"
@@ -5822,7 +5843,9 @@ def write_github_sub_files(payload, directory, allow_shrink=False,
     can collapse while catalog totals pass. A new all/alive sub
     far below the one on disk keeps the previous subs (and does
     not delete stale files) unless allow_shrink (forced run)."""
-    files = build_github_sub_files(payload, catalog=catalog)
+    files = build_github_sub_files(
+        payload, catalog=catalog,
+        manual_configs=load_manual_alive_configs(directory))
 
     def body_count(rel):
         body = files.get(rel) or ""

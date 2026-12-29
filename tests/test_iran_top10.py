@@ -2153,6 +2153,23 @@ class GithubSubTest(unittest.TestCase):
             self.assertNotIn("_kept_previous", forced)
             self.assertLess(forced["subs/all.txt"], 100)
 
+    def test_manual_alive_heads_alive_sub_and_dedupes(self):
+        u = "11111111-1111-4111-8111-111111111111"
+        manual = ("vless://%s@manual.example.com:443?type=tcp"
+                  "&security=tls&sni=manual.example.com#x" % u)
+        pool = ("vless://%s@pool.example.com:443?type=tcp"
+                "&security=tls&sni=pool.example.com#x" % u)
+        payload = {"countries": {}, "alive_pool": [{"config": pool}]}
+        files = run_scan.build_github_sub_files(
+            payload, manual_configs=[manual, manual, "ss://broken"])
+        lines = base64.b64decode(
+            files["subs/alive.txt"]).decode().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("manual.example.com", lines[0])
+        index = json.loads(files["subs/index.json"])
+        self.assertEqual(index["manual_alive"], 1)
+        self.assertEqual(index["alive"], 2)
+
     def test_subs_tcp_only_before_untested(self):
         u = "11111111-1111-4111-8111-111111111111"
         payload = {"countries": {"DE": {

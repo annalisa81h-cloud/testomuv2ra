@@ -1660,19 +1660,8 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
   const checkPoolDead = () => {
     if (aborted || scope !== "any") return;
     const a = scopeAttempts.any;
-    // A pool with zero probe evidence is dead: abort at 9 as
-    // before. A pool that produced some evidence is only
-    // intermittent (live 2026-12-29 15:01Z: 14 attempts, 13
-    // unavailable, 1 pass, spent 28/150, and the served list
-    // shrank 10 -> 4 as carried items expired): the hourly
-    // budget resets before the next cron, so unspent budget is
-    // wasted -- give an intermittent pool a double canary
-    // (18 any-scope attempts, ~42/150 spent) before aborting.
-    const evidenceAny = a - scopeUnavailable.any;
-    const dead = evidenceAny === 0
-      ? (a >= 9 || consecutiveUnavailable >= 9)
-      : ((a >= 18 && scopeUnavailable.any / a >= 0.75)
-        || consecutiveUnavailable >= 18);
+    const dead = (a >= 9 && scopeUnavailable.any / a >= 0.75)
+      || consecutiveUnavailable >= 9;
     if (dead) {
       aborted = true;
       diagnostics.early_abort = 1;

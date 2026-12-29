@@ -2063,12 +2063,8 @@ console.log("qa3 proxy quantity/reliability tests passed");
     assert.equal(r.diagnostics.probe_attempts, 9);
     assert.equal(r.diagnostics.unavailable_attempts, 9);
   }
-  // Mostly-dry any pool with one pass: the pool is intermittent,
-  // not dead, so it gets the double canary (18 any-scope
-  // attempts) before aborting; the pass is kept and no
-  // retest/TLS budget is burned on it. Live 2026-12-29 15:01Z
-  // aborted at 14 attempts / 28 of 150 spent with 1 pass and
-  // the list shrank 10 -> 4 as carried items expired.
+  // Mostly-dry any pool with one pass: abort still fires, the
+  // pass is kept, and no retest/TLS budget is burned on it.
   {
     let posts = 0;
     const fetchFn = async (url, options = {}) => {
@@ -2086,8 +2082,8 @@ console.log("qa3 proxy quantity/reliability tests passed");
     assert.equal(r.passing, 1);
     assert.equal(r.selected.length, 1);
     assert.equal(r.selected[0].tcp2, null); // retest skipped
-    assert.equal(posts, 21); // 3 eyeball + 18 any-scope canary
-    assert.equal(r.spent, 42);
+    assert.equal(posts, 12);
+    assert.equal(r.spent, 24);
   }
   // Borderline 1/2 first pass: confirmed once (combined 3/4)
   // when the list is short, capped, and not retested again.

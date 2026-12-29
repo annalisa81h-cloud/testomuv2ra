@@ -3108,7 +3108,8 @@ console.log("admin /users tests passed");
     }
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
   };
-  const users = [{ id: "111" }, { id: "222" }, { id: "333" },
+  // Owner (111) is not in the registry but must still receive it.
+  const users = [{ id: "222" }, { id: "333" },
                  { id: "222" }, { id: "bad" }];
   const sleeps = [];
   const r1 = await broadcastToUsers(bEnv, "سلام", {
@@ -3120,9 +3121,14 @@ console.log("admin /users tests passed");
   assert.deepEqual(sleeps, [1100]);  // pause between batches
   const r2 = await broadcastToUsers(bEnv, "سلام", {
     id: "test-b1", users, fetchImpl: bFetch, delayMs: 0 });
-  assert.equal(r2.sent + r2.failed, 0);  // retry: nobody twice
-  assert.equal(r2.already, 3);
-  assert.equal(sentTo.length, 3);
+  // Retry: successes are never messaged twice, the recorded
+  // failure (333, blocked) is retried once.
+  assert.equal(r2.sent, 0);
+  assert.equal(r2.failed, 1);
+  assert.equal(r2.already, 2);
+  assert.equal(r2.retried_failed, 1);
+  assert.equal(sentTo.length, 4);
+  assert.equal(sentTo.filter((x) => x === 111).length, 1);
   // Non-owner /broadcast is denied; owner usage message works.
   const denied = await handleUpdate({
     message: { text: "/broadcast سلام", chat: { id: 222 },

@@ -2851,12 +2851,15 @@ async function broadcastLedger(env, id, record = null) {
   } catch { return { sent: [], failed: [] }; }
 }
 
-// Owner broadcast to every recorded bot user. Telegram allows
-// roughly 30 messages/second in bulk; stay under it with batches
-// of 20 and a pause between batches (telegram() also waits out a
-// 429 retry_after). Delivery is recorded per broadcast id in the
-// DO after every batch, so re-running the same id only reaches
-// users not yet attempted -- never a duplicate.
+// Owner broadcast to every recorded bot user, plus the owner
+// even if the registry somehow has no row for them. Telegram
+// allows roughly 30 messages/second in bulk; stay under it with
+// batches of 20 and a pause between batches (telegram() also
+// waits out a 429 retry_after). Delivery is recorded per
+// broadcast id in the DO after every batch. Re-running the same
+// id skips everyone already sent to (never a duplicate) but
+// retries recorded failures, so a transient failure on the first
+// attempt does not silently drop that user forever.
 export async function broadcastToUsers(env, text, opts = {}) {
   const fetchImpl = opts.fetchImpl || fetch;
   const sleepImpl = opts.sleepImpl || sleep;
@@ -2864,12 +2867,14 @@ export async function broadcastToUsers(env, text, opts = {}) {
   const delayMs = opts.delayMs ?? 1100;
   const id = String(opts.id || `b-${Date.now()}`);
   const users = opts.users || await getBotUsers(env);
-  const ids = [...new Set((Array.isArray(users) ? users : [])
-    .map((u) => String(u?.id ?? u ?? ""))
+  const ownerId = configuredAdminId(env)
+    || await getStoredAdminId(env).catch(() => "");
+  const ids = [...new Set([...(Array.isArray(users) ? users : [])
+    .map((u) => String(u?.id ?? u ?? "")), String(ownerId || "")]
     .filter((x) => /^\d+$/.test(x)))];
   const ledger = await broadcastLedger(env, id);
-  const attempted = new Set([...ledger.sent, ...ledger.failed]);
-  const todo = ids.filter((x) => !attempted.has(x));
+  const alreadySent = new Set(ledger.sent);
+  const todo = ids.filter((x) => !alreadySent.has(x));
   let sent = 0, failed = 0;
   for (let i = 0; i < todo.length; i += batchSize) {
     const batch = todo.slice(i, i + batchSize);
@@ -2893,7 +2898,10 @@ export async function broadcastToUsers(env, text, opts = {}) {
     }
   }
   return { ok: true, id, total: ids.length,
-           already: ids.length - todo.length, sent, failed };
+           already: ids.length - todo.length,
+           retried_failed: todo.filter(
+             (x) => ledger.failed.includes(x)).length,
+           sent, failed };
 }
 export async function getStoredAdminId(env) {
   if (configuredAdminId(env)) return configuredAdminId(env);

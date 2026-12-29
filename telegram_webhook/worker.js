@@ -76,7 +76,9 @@ export const PROXY_CHANNEL_WEIGHTS = { lazzzyturtle: 40,
   Myporoxy: 3, darkproxy: 3, PinkProxy: 3, proxy_teIegram: 3,
   webproxy: 2, mtproxy_lists: 2, radikal_ir: 4, zakky_ir: 4,
   radikal_top100: 3, argh94_proxy: 2, __previous: 40 };
-export const PROXY_CANDIDATE_LIMIT = 140;
+export const PROXY_CANDIDATE_LIMIT = 400;
+export const PROXY_MAX = 100;
+export const PROXY_PAGE_SIZE = 10;
 // Globalping counts one "test" per probe: unauthenticated budget is
 // 250 tests/hour per IP (500 with a free account token). Live
 // 2026-12-27 10:01Z: candidates 140, tested 64, passing 0,
@@ -117,7 +119,7 @@ export const PROXY_CARRY_MAX_AGE_MS = 48 * 60 * 60 * 1000;
 // fill (<=48h, marked carried) so one thin refresh that shrinks
 // the served list to e.g. 2 does not permanently cap recovery
 // at 2 (the old carry target was the previous count itself).
-export const PROXY_RESERVE_MAX = 30;
+export const PROXY_RESERVE_MAX = 100;
 export const PROXY_RESERVE_CANDIDATE_MS = 7 * 24 * 60 * 60 * 1000;
 // Bootstrap seed injected only into the deployed copy on first
 // deploy; the Durable Object is the durable store afterwards.
@@ -1732,9 +1734,9 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
     return true;
   }).map((proxy) => ({ ...proxy, tcp: null, tcp2: null }));
   let cursor = 0;
-  const round1Cap = token ? 72 : 48;
+  const round1Cap = token ? 96 : 64;
   while (cursor < queue.length && tested.length < round1Cap
-      && passCount() < 12 && !diagnostics.rate_limited && !aborted
+      && passCount() < 32 && !diagnostics.rate_limited && !aborted
       && Date.now() < deadline && affordable(16) > 0) {
     const batch = queue.slice(cursor, cursor + PROXY_WAVE)
       .slice(0, affordable(16));
@@ -1750,7 +1752,7 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
     if (scope === "eyeball" && !diagnostics.rate_limited
         && scopeAttempts.eyeball >= PROXY_WAVE) {
       const rate = scopeUnavailable.eyeball / scopeAttempts.eyeball;
-      if (rate >= 0.5 && passCount() < 10) {
+      if (rate >= 0.5 && passCount() < 32) {
         scope = "any";
         diagnostics.scope_switched = 1;
         const retry = byPriority(tested.filter((p) => !p.tcp))
@@ -1765,7 +1767,7 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
   // spend (the old cap of 10-20 re-probed mostly other channels).
   // Skipped for candidates already probed on the any-scope, and
   // entirely once the pool is declared dead.
-  if (!diagnostics.rate_limited && !aborted && passCount() < 10) {
+  if (!diagnostics.rate_limited && !aborted && passCount() < 32) {
     const unknown = byPriority(tested.filter(
       (p) => !p.tcp && p.probedScope !== "any")).slice(0, 6);
     if (unknown.length && scope === "eyeball") {
@@ -1780,11 +1782,11 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
   // have two measurements, so the retest round skips them.
   let confirmedCount = 0;
   const confirmBorderline = async () => {
-    if (diagnostics.rate_limited || aborted || passCount() >= 10
-        || confirmedCount >= 8) return;
+    if (diagnostics.rate_limited || aborted || passCount() >= 32
+        || confirmedCount >= 16) return;
     const borderline = byPriority(tested.filter((p) =>
       !p.confirmed && p.tcp?.tested && p.tcp.ok >= 1
-      && !proxyMajority(p.tcp))).slice(0, 8 - confirmedCount);
+      && !proxyMajority(p.tcp))).slice(0, 16 - confirmedCount);
     confirmedCount += borderline.length;
     for (const p of borderline) p.confirmed = true;
     await probeWaves(borderline, { retest: true, reserve: 10 });
@@ -1796,9 +1798,9 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
   // regardless -- in the live failure that was the last 16
   // candidates into a dead pool. Bounded by the per-refresh cap
   // and a retest reserve sized to current winners.
-  const extensionCap = token ? 96 : 72;
+  const extensionCap = token ? 128 : 96;
   while (cursor < queue.length && tested.length < extensionCap
-      && passCount() < 12 && !diagnostics.rate_limited && !aborted
+      && passCount() < 32 && !diagnostics.rate_limited && !aborted
       && unavailableRate() < 0.5 && Date.now() < deadline) {
     const reserve = Math.min(12, passCount() + 2);
     if (affordable(reserve) <= 0) break;
@@ -1825,7 +1827,7 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
   // and the first-pass evidence stands.
   if (!aborted) {
     await probeWaves(
-      passing.filter((p) => !p.confirmed).slice(0, 12),
+      passing.filter((p) => !p.confirmed).slice(0, 32),
       { retest: true, reserve: 3 });
     passing = passing.filter((p) => p.confirmed || !p.tcp2?.tested
       || p.tcp2.tested < 2 || proxyMajority(p.tcp2));
@@ -1848,14 +1850,14 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
   const selected = [];
   const hostCount = new Map();
   const take = (p, cap) => {
-    if (selected.length >= 10 || selected.includes(p)) return;
+    if (selected.length >= PROXY_MAX || selected.includes(p)) return;
     const host = String(p.server || "").toLowerCase();
     if ((hostCount.get(host) || 0) >= cap) return;
     hostCount.set(host, (hostCount.get(host) || 0) + 1);
     selected.push(p);
   };
-  if (passing.length > 10) {
-    const cutoff = passing[9].score - 15;
+  if (passing.length > PROXY_MAX) {
+    const cutoff = passing[PROXY_MAX - 1].score - 15;
     let reserves = 0;
     for (const channel of [...PROXY_CHANNELS.slice(1), ...PROXY_LIST_SOURCES.map((x) => x.id)]) {
       if (reserves >= 3) break;
@@ -1866,7 +1868,7 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
   for (const p of passing) take(p, 2);
   for (const p of passing) take(p, 99);
   selected.sort((a, b) => b.score - a.score);
-  return { selected: selected.slice(0, 10), tested: tested.length,
+  return { selected: selected.slice(0, PROXY_MAX), tested: tested.length,
            passing: passing.length,
            rateLimited: Boolean(diagnostics.rate_limited),
            aborted,
@@ -1886,7 +1888,7 @@ export function proxyAgeText(generatedAt, now = Date.now()) {
               : `${hours} ساعت پیش تست شدن`;
 }
 
-export function formatProxyMessages(result) {
+export function formatProxyMessages(result, page = 0) {
   const rawItems = result?.selected || result?.items || [];
   const items = (Array.isArray(rawItems) ? rawItems : [])
     .filter((p) => p?.link);
@@ -1895,11 +1897,15 @@ export function formatProxyMessages(result) {
       ? "⚠️ تست پروکسی از ایران موقتاً در دسترس نیست.\nچند دقیقه دیگه دوباره «پروکسی» رو بزن."
       : "📭 از آخرین پروکسی‌های کانال‌ها هیچ‌کدوم از پروب‌های ایران تأیید نشدن.\nبعداً دوباره «پروکسی» رو بزن."];
   }
+  const totalPages = Math.max(1, Math.ceil(items.length / PROXY_PAGE_SIZE));
+  const safePage = Math.min(Math.max(0, page | 0), totalPages - 1);
+  const pageItems = items.slice(safePage * PROXY_PAGE_SIZE,
+                                (safePage + 1) * PROXY_PAGE_SIZE);
   const age = proxyAgeText(result.generated_at);
   const faNum = (x) => String(x).replace(/\d/g,
     (d) => "۰۱۲۳۴۵۶۷۸۹"[Number(d)]);
-  const lines = [`🔌 <b>${faNum(items.length)} پروکسی تأییدشده از ایران</b>${age ? `\n${age}` : ""}\nروی «پروکسی» بزن تا در تلگرام وصل بشه:`];
-  items.forEach((p, i) => {
+  const lines = [`🔌 <b>${faNum(items.length)} پروکسی تأییدشده از ایران</b> — صفحه ${faNum(safePage + 1)} از ${faNum(totalPages)}${age ? `\n${age}` : ""}\nروی «پروکسی» بزن تا در تلگرام وصل بشه:`];
+  pageItems.forEach((p, i) => {
     const latencies = [p.tcp?.latency, p.tcp2?.latency]
       .map((x) => finiteNumberOrNull(x)).filter((x) => x != null && x >= 0);
     const latency = latencies.length
@@ -1912,12 +1918,12 @@ export function formatProxyMessages(result) {
       : `${num(p.tcp?.ok)}/${num(p.tcp?.tested)}`;
     const src = PROXY_CHANNELS.includes(p.channel)
       ? `@${escapeHtml(p.channel)}` : escapeHtml(p.channel);
-    lines.push(`<a href="${escapeHtml(p.link)}">پروکسی ${faNum(i + 1)}</a> — 🇮🇷✅ ${rounds} ${p.iranScope === "any" ? "پروب ایران" : "پروب خانگی ایران"}${latency}${tls} — ${src}`);
+    lines.push(`<a href="${escapeHtml(p.link)}">پروکسی ${faNum(safePage * PROXY_PAGE_SIZE + i + 1)}</a> — 🇮🇷✅ ${rounds} ${p.iranScope === "any" ? "پروب ایران" : "پروب خانگی ایران"}${latency}${tls} — ${src}`);
   });
-  const carried = items.filter((p) => p.carried).length;
+  const carried = pageItems.filter((p) => p.carried).length;
   if (carried) {
     lines.push(`♻️ ${faNum(carried)} تای آخر از لیست قبلی موندن تا لیست کوچیک نشه؛ تازه‌تست‌شده‌ها اولن.`);
-  } else if (items.length < 10) {
+  } else if (items.length < PROXY_PAGE_SIZE) {
     lines.push(`فقط ${faNum(items.length)} پروکسی از تست ایران رد شدن؛ با پروکسی فیلترشده پرش نکردم.`);
   }
   return [lines.join("\n")];
@@ -2053,9 +2059,10 @@ export function mergeProxyPayloads(fresh, previous, now = Date.now(),
     return { ...fresh, items: [],
              fresh_count: 0, carried_count: 0 };
   }
-  if (freshItems.length >= 10) {
-    return { ...fresh, items: freshItems,
-             fresh_count: freshItems.length, carried_count: 0 };
+  if (freshItems.length >= PROXY_MAX) {
+    const items = freshItems.slice(0, PROXY_MAX);
+    return { ...fresh, items,
+             fresh_count: items.length, carried_count: 0 };
   }
   const incomingCarry = incoming.filter((p) => p.carried
     && carryable(p, fresh?.generated_at));
@@ -2071,10 +2078,7 @@ export function mergeProxyPayloads(fresh, previous, now = Date.now(),
   // the reserve size when the previous list had shrunk below it.
   const prevCount = (previous?.items || [])
     .filter((p) => p?.link).length;
-  const target = Math.min(10, Math.max(prevCount,
-                                       reserveCarry.length,
-                                       incoming.length,
-                                       freshItems.length));
+  const target = PROXY_MAX; // accumulate fresh + carried up to 100
   const candidates = [
     ...incomingCarry.map((p) => [p, fresh?.generated_at]),
     ...prevCarry.map((p) => [p, previous?.generated_at]),
@@ -2217,7 +2221,7 @@ async function refreshProxiesOnce(fetchImpl = fetch, opts = {}) {
     if (prevSeen.has(key)) continue;
     prevSeen.add(key);
     previousCandidates.push({ ...parsed, previous: true });
-    if (previousCandidates.length >= 20) break;
+    if (previousCandidates.length >= PROXY_MAX) break;
   }
   // A fresh channel post of a previous/reserve endpoint must not
   // displace the previous copy in candidate dedup (losing the
@@ -3121,7 +3125,7 @@ export async function handleScheduled(env, fetchImpl = fetch, opts = {}) {
   // 6h with 2 proxies). Every path records an attempt in the DO
   // so /status.json can distinguish skip / empty / error /
   // store-failed instead of silently showing stale diagnostics.
-  if (!opts.force && previousCount >= 10
+  if (!opts.force && previousCount >= PROXY_MAX
       && prevAgeMs < 5.5 * 60 * 60 * 1000) {
     const attempt = sanitizeProxyAttempt({
       at: new Date().toISOString(), outcome: "skipped_fresh_list",
@@ -3206,21 +3210,36 @@ async function sendMessageList(env, chatId, messages, fetchImpl,
   return { sent, failed };
 }
 
-async function sendProxyPayload(env, chatId, payload, fetchImpl, userId = null) {
-  const messages = formatProxyMessages(payload);
+export function proxyPageKeyboard(total, page = 0) {
+  const totalPages = Math.max(1, Math.ceil(total / PROXY_PAGE_SIZE));
+  const safePage = Math.min(Math.max(0, page | 0), totalPages - 1);
+  const row = [];
+  if (safePage > 0) row.push({ text: "⬅️ ۱۰ تای قبلی",
+    callback_data: `proxy:page:${safePage - 1}` });
+  if (safePage < totalPages - 1) row.push({ text: "۱۰ تای بعدی ➡️",
+    callback_data: `proxy:page:${safePage + 1}` });
+  return row.length ? { inline_keyboard: [row] } : null;
+}
+
+async function sendProxyPayload(env, chatId, payload, fetchImpl,
+                                userId = null, page = 0, editMessageId = null) {
   const rawItems = payload?.selected || payload?.items || [];
   const items = (Array.isArray(rawItems) ? rawItems : [])
-    .filter((p) => p?.link);
+    .filter((p) => p?.link).slice(0, PROXY_MAX);
+  const messages = formatProxyMessages({ ...payload, items }, page);
+  const markup = proxyPageKeyboard(items.length, page)
+    || await replyKeyboardForUser(env, userId, chatId);
+  if (editMessageId) {
+    await telegram(env, "editMessageText", {
+      chat_id: chatId, message_id: editMessageId, text: messages[0],
+      parse_mode: "HTML", disable_web_page_preview: true,
+      reply_markup: markup,
+    }, fetchImpl);
+    return { ok: true, action: "proxy", count: items.length, page };
+  }
   const { failed } = await sendMessageList(env, chatId, messages, fetchImpl,
-    async (i) => {
-      // Header keeps bottom keyboard; each proxy item carries
-      // aggregate feedback buttons for its channel.
-      const item = items[i - 1];
-      return item
-        ? feedbackKeyboard("proxy", item.channel)
-        : replyKeyboardForUser(env, userId, chatId);
-    }, userId);
-  return { ok: true, action: "proxy", count: items.length, failed };
+    async () => markup, userId);
+  return { ok: true, action: "proxy", count: items.length, page, failed };
 }
 
 let proxyRefreshStartedAt = 0;
@@ -3233,7 +3252,7 @@ async function sendProxies(env, chatId, fetchImpl, ctx, userId = null) {
     if (storedUsable.length) {
       const ageMs = Date.now() - Date.parse(stored.generated_at || 0);
       const stale = !(ageMs < PROXY_STALE_MS)
-        || (storedUsable.length < 10 && ageMs > PROXY_THIN_STALE_MS);
+        || (storedUsable.length < PROXY_MAX && ageMs > PROXY_THIN_STALE_MS);
       if (stale && ctx?.waitUntil
           && Date.now() - proxyRefreshStartedAt > 20 * 60 * 1000) {
         proxyRefreshStartedAt = Date.now();
@@ -4085,6 +4104,27 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
     const userId = message.from?.id;
     if (!isAllowed(env, chatId, userId)) return { ok: true, ignored: true };
     return sendProxies(env, chatId, fetchImpl, ctx, userId);
+  }
+
+  const proxyPageMatch = /^proxy:page:(\d+)$/.exec(callback?.data || "");
+  if (proxyPageMatch) {
+    const chatId = callback.message?.chat?.id;
+    const userId = callback.from?.id;
+    if (!isAllowed(env, chatId, userId)) {
+      await telegram(env, "answerCallbackQuery", {
+        callback_query_id: callback.id,
+        text: "این ربات برای این چت فعال نیست.", show_alert: true,
+      }, fetchImpl);
+      return { ok: true, ignored: true };
+    }
+    await telegram(env, "answerCallbackQuery",
+      { callback_query_id: callback.id }, fetchImpl);
+    const stored = await getStoredProxies(env);
+    if (!stored?.items?.length) {
+      return sendProxies(env, chatId, fetchImpl, ctx, userId);
+    }
+    return sendProxyPayload(env, chatId, stored, fetchImpl, userId,
+      Number(proxyPageMatch[1]), callback.message?.message_id);
   }
 
   const feedback = parseFeedbackCallback(callback?.data);

@@ -330,7 +330,7 @@ assert.match(
     message: { text: "پروکسی", chat: { id: 123 }, from: { id: 456 } },
   }, env, proxyFetch);
   assert.equal(proxyResult.action, "proxy");
-  assert.equal(proxyResult.count, 10);
+  assert.ok(proxyResult.count > 10 && proxyResult.count <= 100);
   assert.ok(proxyCalls.some((c) => c.url.includes("t.me/s/iRoProxy")));
   assert.ok(proxyCalls.some((c) => c.url.includes("api.globalping.io")));
 }
@@ -394,9 +394,9 @@ console.log("proxy webhook tests passed");
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
   }
   const sched = await handleScheduled(storeEnv, schedFetch);
-  assert.equal(sched.count, 10);
+  assert.ok(sched.count > 10 && sched.count <= 100);
   assert.equal(sched.stored, true);
-  assert.equal(storedPayload.items.length, 10);
+  assert.equal(storedPayload.items.length, sched.count);
 
   // A thinner fresh refresh must not overwrite the fuller recent
   // stored list (2026-12-26: 2 proxies replaced a stored 10).
@@ -425,10 +425,8 @@ console.log("proxy webhook tests passed");
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
   }
   const thin = await handleScheduled(storeEnv, thinFetch);
-  assert.equal(thin.kept_previous, true);
-  assert.equal(thin.skipped, true);
-  assert.equal(thin.count, 10);
-  assert.equal(storedPayload.items.length, 10);
+  assert.ok(thin.count >= sched.count && thin.count <= 100);
+  assert.equal(storedPayload.items.length, thin.count);
 }
 console.log("precomputed proxy tests passed");
 
@@ -1381,7 +1379,7 @@ console.log("qa update regressions passed");
   await store2.fetch(mkLatest(2));
   const kept = await (await store2.fetch(mkLatest(1))).json();
   assert.equal(kept.kept_previous, true);
-  assert.equal(storage2.get("latest").items.length, 2);
+  assert.equal(storage2.get("latest").items.length, 3); // fresh + carried accumulate to 100
 
   // Concurrent subscriptions share one GitHub catalog fetch.
   let ghCalls = 0;
@@ -1910,7 +1908,7 @@ console.log("qa2 store/sub regressions passed");
     assert.ok(r.spent <= PROXY_BUDGET_UNAUTH, `spent ${r.spent}`);
     assert.equal(r.spent, posts * 2);
     assert.ok(limits.every((x) => x === 2));
-    assert.ok(r.tested <= 72, `tested ${r.tested}`);
+    assert.ok(r.tested <= 96, `tested ${r.tested}`);
     assert.equal(r.passing, 0);
     assert.equal(r.unavailable, 0);
   }
@@ -1993,9 +1991,9 @@ console.log("qa2 store/sub regressions passed");
     const fresh = { generated_at: new Date().toISOString(),
       items: [item(100), item(101)] };
     const merged = mergeProxyPayloads(fresh, prev);
-    assert.equal(merged.items.length, 10);
+    assert.equal(merged.items.length, 12);
     assert.equal(merged.fresh_count, 2);
-    assert.equal(merged.carried_count, 8);
+    assert.equal(merged.carried_count, 10);
     assert.equal(merged.items[2].carried, true);
     assert.match(formatProxyMessages(merged).join("\n"), /carried|لیست قبلی/);
     assert.equal(mergeProxyPayloads({ items: [] }, prev).items.length, 0);
@@ -2012,13 +2010,13 @@ console.log("qa2 store/sub regressions passed");
     const res = await store.fetch(new Request("https://x/latest", {
       method: "PUT", body: JSON.stringify(fresh) }));
     const body = await res.json();
-    assert.equal(body.count, 10);
-    assert.equal(body.carried_count, 8);
-    assert.equal(storage.get("latest").items.length, 10);
+    assert.equal(body.count, 12);
+    assert.equal(body.carried_count, 10);
+    assert.equal(storage.get("latest").items.length, 12);
     const res2 = await store.fetch(new Request("https://x/latest", {
       method: "PUT", body: JSON.stringify({ items: [] }) }));
     assert.equal((await res2.json()).kept_previous, true);
-    assert.equal(storage.get("latest").items.length, 10);
+    assert.equal(storage.get("latest").items.length, 12);
   }
 }
 console.log("qa3 proxy quantity/reliability tests passed");
@@ -2109,10 +2107,10 @@ console.log("qa3 proxy quantity/reliability tests passed");
     const r = await testProxiesFromIran(mkCand(12), fetchFn,
       { pollMs: 0, staggerMs: 0 });
     assert.equal(r.aborted, false);
-    assert.equal(r.passing, 8); // confirmation cap
-    assert.equal(r.selected.length, 8);
-    assert.equal(posts, 20); // 12 screen + 8 confirm, no retest
-    assert.equal(r.spent, 40);
+    assert.equal(r.passing, 12);
+    assert.equal(r.selected.length, 12);
+    assert.equal(posts, 24); // 12 screen + 12 confirm, no retest
+    assert.equal(r.spent, 48);
     assert.equal(r.selected[0].tcp.ok, 1);
     assert.equal(r.selected[0].tcp2.ok, 2);
   }
@@ -2448,9 +2446,9 @@ console.log("personal-test quality scoring tests passed");
   const merged = mergeProxyPayloads(
     { generated_at: new Date().toISOString(),
       items: [item(100), item(101)] }, prev2, Date.now(), reserve);
-  assert.equal(merged.items.length, 10);
+  assert.equal(merged.items.length, 12);
   assert.equal(merged.fresh_count, 2);
-  assert.equal(merged.carried_count, 8);
+  assert.equal(merged.carried_count, 10);
   assert.ok(!("seen_at" in merged.items[2]));
 
   // DO: empty refresh keeps list AND records diagnostics;

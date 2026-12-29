@@ -158,7 +158,8 @@ export async function setupBotMenu(env, fetchImpl = fetch, chatId = null) {
     if (ownerId && String(chatId) === ownerId) {
       await telegram(env, "setMyCommands", {
         commands: [...BOT_COMMANDS,
-          { command: "users", description: "👥 کاربرهای ربات (فقط تو)" }],
+          { command: "users", description: "👥 کاربرهای ربات (فقط تو)" },
+          { command: "broadcast", description: "📣 پیام به همه کاربرها (فقط تو)" }],
         scope: { type: "chat", chat_id: Number(ownerId) },
       }, fetchImpl);
     }
@@ -2679,6 +2680,32 @@ export class ProxyStore {
       const users = (await this.state.storage.get("bot_users")) || {};
       return Response.json({ ok: true, users: Object.values(users) });
     }
+    if (request.method === "POST" && path.endsWith("/broadcast-state")) {
+      // Internal only (DO stub): per-broadcast delivery ledger so a
+      // retried broadcast never messages the same user twice.
+      let body;
+      try { body = await request.json(); }
+      catch { return Response.json({ ok: false }, { status: 400 }); }
+      const id = String(body?.id || "");
+      if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) {
+        return Response.json({ ok: false }, { status: 400 });
+      }
+      const key = `broadcast:${id}`;
+      const cur = (await this.state.storage.get(key))
+        || { sent: [], failed: [] };
+      if (body?.action === "record") {
+        const clean = (v) => (Array.isArray(v) ? v : [])
+          .map(String).filter((x) => /^\d+$/.test(x));
+        cur.sent = [...new Set([...(cur.sent || []), ...clean(body.sent)])];
+        cur.failed = [...new Set([...(cur.failed || []),
+          ...clean(body.failed)])]
+          .filter((x) => !cur.sent.includes(x));
+        cur.updated_at = new Date().toISOString();
+        await this.state.storage.put(key, cur);
+      }
+      return Response.json({ ok: true, sent: cur.sent || [],
+                             failed: cur.failed || [] });
+    }
     if (request.method === "POST" && path.endsWith("/admin-id")) {
       let body;
       try { body = await request.json(); }
@@ -2807,6 +2834,66 @@ export async function getBotUsers(env) {
     const data = await res.json();
     return Array.isArray(data?.users) ? data.users : [];
   } catch { return []; }
+}
+async function broadcastLedger(env, id, record = null) {
+  const stub = proxyStoreStub(env);
+  if (!stub) return { sent: [], failed: [] };
+  try {
+    const res = await stub.fetch("https://proxy-store/broadcast-state", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id, ...(record
+        ? { action: "record", ...record } : {}) }) });
+    if (!res.ok) return { sent: [], failed: [] };
+    const data = await res.json();
+    return { sent: Array.isArray(data?.sent) ? data.sent.map(String) : [],
+             failed: Array.isArray(data?.failed)
+               ? data.failed.map(String) : [] };
+  } catch { return { sent: [], failed: [] }; }
+}
+
+// Owner broadcast to every recorded bot user. Telegram allows
+// roughly 30 messages/second in bulk; stay under it with batches
+// of 20 and a pause between batches (telegram() also waits out a
+// 429 retry_after). Delivery is recorded per broadcast id in the
+// DO after every batch, so re-running the same id only reaches
+// users not yet attempted -- never a duplicate.
+export async function broadcastToUsers(env, text, opts = {}) {
+  const fetchImpl = opts.fetchImpl || fetch;
+  const sleepImpl = opts.sleepImpl || sleep;
+  const batchSize = Math.max(1, Math.min(25, opts.batchSize || 20));
+  const delayMs = opts.delayMs ?? 1100;
+  const id = String(opts.id || `b-${Date.now()}`);
+  const users = opts.users || await getBotUsers(env);
+  const ids = [...new Set((Array.isArray(users) ? users : [])
+    .map((u) => String(u?.id ?? u ?? ""))
+    .filter((x) => /^\d+$/.test(x)))];
+  const ledger = await broadcastLedger(env, id);
+  const attempted = new Set([...ledger.sent, ...ledger.failed]);
+  const todo = ids.filter((x) => !attempted.has(x));
+  let sent = 0, failed = 0;
+  for (let i = 0; i < todo.length; i += batchSize) {
+    const batch = todo.slice(i, i + batchSize);
+    const results = await Promise.all(batch.map(async (chatId) => {
+      try {
+        await telegram(env, "sendMessage", {
+          chat_id: Number(chatId), text, parse_mode: "HTML",
+          disable_web_page_preview: true,
+          reply_markup: await replyKeyboardForUser(
+            env, Number(chatId), Number(chatId)),
+        }, fetchImpl);
+        return { chatId, ok: true };
+      } catch { return { chatId, ok: false }; }
+    }));
+    const okIds = results.filter((r) => r.ok).map((r) => r.chatId);
+    const badIds = results.filter((r) => !r.ok).map((r) => r.chatId);
+    sent += okIds.length; failed += badIds.length;
+    await broadcastLedger(env, id, { sent: okIds, failed: badIds });
+    if (i + batchSize < todo.length && delayMs > 0) {
+      await sleepImpl(delayMs);
+    }
+  }
+  return { ok: true, id, total: ids.length,
+           already: ids.length - todo.length, sent, failed };
 }
 export async function getStoredAdminId(env) {
   if (configuredAdminId(env)) return configuredAdminId(env);
@@ -4030,6 +4117,51 @@ export async function handleUpdate(update, env, fetchImpl = fetch, ctx = null) {
       }, fetchImpl);
     }
     return { ok: true, action: "users" };
+  }
+
+  if (isBotCommand(message?.text, env, "broadcast")) {
+    const chatId = message.chat?.id;
+    const userId = message.from?.id;
+    const storedAdmin = await getStoredAdminId(env);
+    if (!isPrivateChat(message.chat)
+        || !isAdmin(env, chatId, userId, storedAdmin)) {
+      if (isPrivateChat(message.chat)) {
+        await telegram(env, "sendMessage", {
+          chat_id: chatId,
+          text: "این دستور فقط برای صاحب رباته.",
+        }, fetchImpl);
+      }
+      return { ok: true, action: "broadcast_denied" };
+    }
+    const text = String(message.text || "")
+      .replace(/^\/broadcast(?:@[A-Za-z0-9_]+)?\s*/i, "").trim();
+    if (!text) {
+      await telegram(env, "sendMessage", {
+        chat_id: chatId,
+        text: "📣 متن پیام رو بعد از دستور بنویس:\n/broadcast متن پیام",
+      }, fetchImpl);
+      return { ok: true, action: "broadcast_usage" };
+    }
+    const run = async () => {
+      const r = await broadcastToUsers(env, escapeHtml(text),
+        { fetchImpl });
+      await telegram(env, "sendMessage", {
+        chat_id: chatId,
+        text: `📣 پیام همگانی تموم شد: ${r.sent} نفر گرفتن`
+          + (r.failed ? `، ${r.failed} نفر نشد (بلاک/حذف)` : "")
+          + ` از ${r.total} کاربر ثبت‌شده.`,
+      }, fetchImpl).catch(() => {});
+      return r;
+    };
+    if (ctx?.waitUntil) {
+      ctx.waitUntil(run().catch(() => {}));
+      await telegram(env, "sendMessage", {
+        chat_id: chatId, text: "📣 دارم پیام رو برای همه می‌فرستم…",
+      }, fetchImpl);
+    } else {
+      await run();
+    }
+    return { ok: true, action: "broadcast" };
   }
 
   if (isBotCommand(message?.text, env, "start")) {

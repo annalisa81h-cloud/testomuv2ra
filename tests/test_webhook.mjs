@@ -3081,3 +3081,56 @@ console.log("admin /users tests passed");
   assert.equal(waited.length, 1);
   console.log("typing/parallel-fetch/waitUntil tests passed");
 }
+
+// Owner broadcast: batched, ledger-backed, no duplicates on retry,
+// non-owner denied.
+{
+  const { broadcastToUsers } = await import(
+    "../telegram_webhook/worker.js");
+  const store = new ProxyStore({ storage: {
+    data: new Map(),
+    async get(k) { return this.data.get(k); },
+    async put(k, v) { this.data.set(k, v); },
+  } });
+  const bEnv = { TELEGRAM_BOT_TOKEN: "t", TELEGRAM_WEBHOOK_SECRET: "s",
+    OWNER_CHAT_ID: "111",
+    PROXY_STORE: { idFromName: () => "latest",
+      get: () => ({ fetch: (url, opts) => store.fetch(
+        new Request(url, opts)) }) } };
+  const sentTo = [];
+  const bFetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    sentTo.push(body.chat_id);
+    if (body.chat_id === 333) {
+      return { ok: false, status: 403,
+        json: async () => ({ ok: false,
+          description: "bot was blocked by the user" }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const users = [{ id: "111" }, { id: "222" }, { id: "333" },
+                 { id: "222" }, { id: "bad" }];
+  const sleeps = [];
+  const r1 = await broadcastToUsers(bEnv, "سلام", {
+    id: "test-b1", users, fetchImpl: bFetch, batchSize: 2,
+    delayMs: 1100, sleepImpl: async (ms) => sleeps.push(ms) });
+  assert.deepEqual(
+    { total: r1.total, sent: r1.sent, failed: r1.failed },
+    { total: 3, sent: 2, failed: 1 });
+  assert.deepEqual(sleeps, [1100]);  // pause between batches
+  const r2 = await broadcastToUsers(bEnv, "سلام", {
+    id: "test-b1", users, fetchImpl: bFetch, delayMs: 0 });
+  assert.equal(r2.sent + r2.failed, 0);  // retry: nobody twice
+  assert.equal(r2.already, 3);
+  assert.equal(sentTo.length, 3);
+  // Non-owner /broadcast is denied; owner usage message works.
+  const denied = await handleUpdate({
+    message: { text: "/broadcast سلام", chat: { id: 222 },
+      from: { id: 222 } } }, bEnv, bFetch);
+  assert.equal(denied.action, "broadcast_denied");
+  const usage = await handleUpdate({
+    message: { text: "/broadcast", chat: { id: 111 },
+      from: { id: 111 } } }, bEnv, bFetch);
+  assert.equal(usage.action, "broadcast_usage");
+  console.log("broadcast tests passed");
+}

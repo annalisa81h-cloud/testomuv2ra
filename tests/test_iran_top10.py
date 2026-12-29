@@ -2099,9 +2099,10 @@ class GithubSubTest(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertTrue(lines[0].endswith("#config-1"))
         self.assertNotIn("اسم", lines[0])
-        # Every sub is built: all/alive, country, all 10 types and
-        # all 10 country+type combos (empty ones included).
-        self.assertEqual(len(files), 2 * (2 + 1 + 1 + 10 + 10) + 1)
+        # Every sub is built: all/alive/all-1/scan-1 parts, country,
+        # all 10 types and all 10 country+type combos (empty ones
+        # included), each with a no-extension alias, plus index.json.
+        self.assertEqual(len(files), 2 * (4 + 1 + 10 + 10) + 1)
         index = json.loads(files["subs/index.json"])
         self.assertEqual(index["all"], 1)
         self.assertIn("subs/type/reality.txt", index["empty"])
@@ -3056,3 +3057,72 @@ class AllSubPartsTest(unittest.TestCase):
         self.assertNotIn("-", body)
         self.assertNotIn("_", body)
         json.loads(base64.b64decode(body, validate=True))
+
+
+class DnsMultiIpTests(unittest.TestCase):
+    """2026-12-29: tcp_check took only getaddrinfo's first answer,
+    so a domain whose first answer was unreachable IPv6 / a dead A
+    record was discarded even when a later answer worked."""
+
+    def setUp(self):
+        core.clear_dns_cache()
+
+    def tearDown(self):
+        core.clear_dns_cache()
+
+    def test_resolve_hosts_ipv4_first_deduped(self):
+        import socket
+        from unittest import mock
+        infos = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "",
+             ("2001:db8::1", 0, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+             ("203.0.113.7", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+             ("203.0.113.7", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+             ("203.0.113.8", 0)),
+        ]
+        with mock.patch.object(core.socket, "getaddrinfo",
+                               return_value=infos):
+            self.assertEqual(
+                core.resolve_hosts("Example.COM"),
+                ("203.0.113.7", "203.0.113.8", "2001:db8::1"))
+            self.assertEqual(core.resolve_host("example.com"),
+                             "203.0.113.7")
+
+    def test_tcp_check_falls_through_dead_answers(self):
+        from unittest import mock
+        attempts = []
+
+        class FakeConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_connect(addr, timeout=None):
+            attempts.append(addr[0])
+            if addr[0] != "203.0.113.8":
+                raise OSError("unreachable")
+            return FakeConn()
+
+        with mock.patch.object(core.socket, "create_connection",
+                               side_effect=fake_connect):
+            ok, latency = core.tcp_check(
+                "example.com", 443, timeout=0.5,
+                resolver=lambda h: ("2001:db8::1", "203.0.113.7",
+                                    "203.0.113.8"))
+        self.assertTrue(ok)
+        self.assertGreaterEqual(latency, 0)
+        self.assertEqual(attempts, ["2001:db8::1", "203.0.113.7",
+                                    "203.0.113.8"])
+
+    def test_tcp_check_string_resolver_and_no_answers(self):
+        ok, latency = core.tcp_check(
+            "example.com", 443, resolver=lambda h: None)
+        self.assertEqual((ok, latency), (False, -1))
+        ok, latency = core.tcp_check(
+            "example.com", 443, resolver=lambda h: ())
+        self.assertEqual((ok, latency), (False, -1))

@@ -1449,24 +1449,44 @@ _DNS_CACHE = {}
 _DNS_LOCK = threading.Lock()
 
 
-def resolve_host(host):
-    """Resolve host to an IP once and cache it (success and failure).
+def resolve_hosts(host):
+    """Resolve host to its IPs once and cache them (success/failure).
 
     Hundreds of configs often share a handful of hosts; resolving per
-    config was a major slowdown. Returns IP string or None.
+    config was a major slowdown. Returns a tuple of IP strings,
+    IPv4 first: getaddrinfo order is not reachability order, and
+    taking only infos[0] discarded every domain config whose first
+    answer was an unreachable IPv6 (or a dead A record) even when a
+    later answer worked -- plain-domain configs, the scarcest and
+    best shape for Iran, TCP-tested alive at 147/1823 (8%) in the
+    2026-12-28 scan while bare-IP configs passed at 976/1413 (69%).
     """
     key = host.lower()
     with _DNS_LOCK:
         if key in _DNS_CACHE:
             return _DNS_CACHE[key]
+    ips = []
     try:
         infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-        ip = infos[0][4][0] if infos else None
+        ordered = sorted(
+            infos or [],
+            key=lambda info: 0 if info[0] == socket.AF_INET else 1)
+        for info in ordered:
+            ip = info[4][0]
+            if ip not in ips:
+                ips.append(ip)
     except Exception:
-        ip = None
+        ips = []
+    result = tuple(ips)
     with _DNS_LOCK:
-        _DNS_CACHE[key] = ip
-    return ip
+        _DNS_CACHE[key] = result
+    return result
+
+
+def resolve_host(host):
+    """First (IPv4-preferred) IP for host, or None. See resolve_hosts."""
+    ips = resolve_hosts(host)
+    return ips[0] if ips else None
 
 
 def clear_dns_cache():
@@ -1475,16 +1495,26 @@ def clear_dns_cache():
 
 
 def tcp_check(host, port, timeout=2.0, resolver=None):
-    """Return (ok, latency_ms), using the shared DNS cache."""
-    ip = (resolver or resolve_host)(host)
-    if not ip:
-        return False, -1
-    start = time.time()
-    try:
-        with socket.create_connection((ip, port), timeout=timeout):
-            return True, (time.time() - start) * 1000.0
-    except Exception:
-        return False, -1
+    """Return (ok, latency_ms), using the shared DNS cache.
+
+    Tries each resolved IP (up to 4) until one connects; latency is
+    the successful attempt's own connect time, not the cumulative
+    time spent on dead answers before it. A custom resolver may
+    return one IP string or an iterable of IPs.
+    """
+    resolved = (resolver or resolve_hosts)(host)
+    if isinstance(resolved, str):
+        ips = [resolved] if resolved else []
+    else:
+        ips = list(resolved or [])
+    for ip in ips[:4]:
+        start = time.time()
+        try:
+            with socket.create_connection((ip, port), timeout=timeout):
+                return True, (time.time() - start) * 1000.0
+        except Exception:
+            continue
+    return False, -1
 
 
 # ---------------------------------------------------------------------------

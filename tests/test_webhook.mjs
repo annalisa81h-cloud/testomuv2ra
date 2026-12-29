@@ -71,6 +71,7 @@ import {
   PROXY_CHANNELS,
   PROXY_LIST_SOURCES,
   formatAllSubMessage,
+  formatAllSubMessages,
   verifyPersonalSubTokenFull,
   PROXY_BUDGET_UNAUTH,
   classifyProbeSample,
@@ -2932,6 +2933,17 @@ console.log("admin /users tests passed");
   assert.match(partsMsg, /subs\/all-1/);
   assert.match(partsMsg, /subs\/all-3/);
   assert.doesNotMatch(partsMsg, /subs\/all</);
+  // 38 parts (74,164 configs) overflow one Telegram message;
+  // links must chunk under the 4096-char limit, none lost.
+  const many = formatAllSubMessages(
+    { subs: { all: 74164, alive: 196,
+      all_parts: [...Array(37).fill(2000), 164] } },
+    { GITHUB_OWNER: "annalisa81h-cloud", GITHUB_REPO: "testomuv2ra" });
+  assert.ok(many.length > 1);
+  assert.ok(many.every((m) => m.length <= 4096));
+  const joined = many.join("\n");
+  for (let i = 1; i <= 38; i++)
+    assert.match(joined, new RegExp(`subs/all-${i}</code>`));
   const pm = formatProxyMessages({ items: [
     { channel: "TelMTProto", link: "https://t.me/proxy?server=a.example&port=443&secret=aa",
       tcp: { ok: 2, tested: 2, latency: 80 } },

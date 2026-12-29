@@ -3465,7 +3465,7 @@ async function sendConfigMessages(env, chatId, messages, items, fetchImpl, userI
   }, userId);
 }
 
-export function formatAllSubMessage(payload, env) {
+export function formatAllSubMessages(payload, env) {
   const all = payload?.subs?.all ?? payload?.catalog_total;
   const alive = payload?.subs?.alive;
   let parts = Array.isArray(payload?.subs?.all_parts)
@@ -3477,32 +3477,50 @@ export function formatAllSubMessage(payload, env) {
       parts.push(Math.min(2000, left));
   }
   const fa = (x) => Number(x).toLocaleString("fa-IR");
-  let text = "🔗 <b>ساب همه کانفیگ‌ها</b>"
+  const head = "🔗 <b>ساب همه کانفیگ‌ها</b>"
     + (all != null ? `\nهمه: ${fa(all)} کانفیگ` : "")
+    + (parts.length > 1 ? ` در ${fa(parts.length)} بخش` : "")
     + (alive != null ? ` — زنده تست‌شده: ${fa(alive)}` : "")
     + `\n\n✅ فقط زنده‌ها (پیشنهادی):\n<code>${escapeHtml(subUrl(env, "alive"))}</code>`;
-  if (parts.length > 1) {
-    text += "\n\n📦 همه کانفیگ‌ها در چند بخش (هر بخش رو جدا اضافه کن؛"
-      + " ساب یک‌تکه برای گوشی سنگینه):";
-    parts.forEach((n, i) => {
-      text += `\nبخش ${fa(i + 1)} (${fa(n)} کانفیگ):`
-        + `\n<code>${escapeHtml(subUrl(env, `all-${i + 1}`))}</code>`;
-    });
-  } else {
-    text += `\n\n<code>${escapeHtml(subUrl(env, "all"))}</code>`;
+  const foot = "\n\nلینک رو توی برنامه‌ت به‌عنوان Subscription اضافه کن؛ خودش با اسکن روزانه به‌روز می‌شه.";
+  if (parts.length <= 1)
+    return [head + `\n\n<code>${escapeHtml(subUrl(env, "all"))}</code>` + foot];
+  // 38 part links make one >4096-char message, which Telegram
+  // rejects outright (bot appeared unchanged). Chunk the links
+  // across messages, each safely under the limit.
+  const lines = parts.map((n, i) =>
+    `بخش ${fa(i + 1)} (${fa(n)} کانفیگ):`
+    + `\n<code>${escapeHtml(subUrl(env, `all-${i + 1}`))}</code>`);
+  const messages = [];
+  let cur = head + "\n\n📦 همه کانفیگ‌ها در چند بخش (هر بخش رو جدا اضافه کن؛"
+    + " ساب یک‌تکه برای گوشی سنگینه):";
+  for (const line of lines) {
+    if (cur.length + 1 + line.length > 3500) {
+      messages.push(cur);
+      cur = "📦 ادامه بخش‌ها:";
+    }
+    cur += "\n" + line;
   }
-  return text
-    + "\n\nلینک رو توی برنامه‌ت به‌عنوان Subscription اضافه کن؛ خودش با اسکن روزانه به‌روز می‌شه.";
+  messages.push(cur + foot);
+  return messages;
+}
+export function formatAllSubMessage(payload, env) {
+  return formatAllSubMessages(payload, env).join("\n");
 }
 async function sendAllSub(env, chatId, fetchImpl, userId = null) {
   let payload = null;
   try { payload = await fetchLatestTop10(env, fetchImpl); } catch { /* link still valid */ }
-  await telegram(env, "sendMessage", {
-    chat_id: chatId, text: formatAllSubMessage(payload, env),
-    parse_mode: "HTML", disable_web_page_preview: true,
-    reply_markup: await replyKeyboardForUser(env, userId, chatId),
-  }, fetchImpl);
-  return { ok: true, action: "all_sub" };
+  const messages = formatAllSubMessages(payload, env);
+  for (let i = 0; i < messages.length; i++) {
+    await telegram(env, "sendMessage", {
+      chat_id: chatId, text: messages[i],
+      parse_mode: "HTML", disable_web_page_preview: true,
+      ...(i === messages.length - 1
+        ? { reply_markup: await replyKeyboardForUser(env, userId, chatId) }
+        : {}),
+    }, fetchImpl);
+  }
+  return { ok: true, action: "all_sub", messages: messages.length };
 }
 async function sendLatestTop10(env, chatId, fetchImpl, userId = null) {
   try {

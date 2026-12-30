@@ -1699,8 +1699,21 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
     // waves/time so a recovering pool can reappear) before
     // aborting; most of the budget still survives for a manual
     // retry the same hour.
-    const dead = (a >= 18 && scopeUnavailable.any / a >= 0.75)
-      || consecutiveUnavailable >= 18;
+    // Starved list (<10 served): live 2026-12-30 15:01Z the
+    // double canary worked (23 attempts, 46/150 spent, 1 fresh
+    // pass among 22 unavailable) yet the list still shrank
+    // 4 -> 2 as carried items expired, with 104/150 of the
+    // hourly budget unused. When the served list is that thin,
+    // double the canary again (36 attempts, ~72-78/150 spent):
+    // the pool is intermittent enough that more waves find
+    // occasional passes, and half the budget still survives.
+    const previousCount = opts.previous === undefined ? null
+      : (opts.previous?.items?.length || 0);
+    const canaryLimit = previousCount !== null && previousCount < 10
+      ? 36 : 18;
+    const dead = (a >= canaryLimit
+        && scopeUnavailable.any / a >= 0.75)
+      || consecutiveUnavailable >= canaryLimit;
     if (dead) {
       aborted = true;
       diagnostics.early_abort = 1;

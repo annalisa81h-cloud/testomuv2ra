@@ -2122,6 +2122,26 @@ console.log("qa3 proxy quantity/reliability tests passed");
     assert.equal(posts, 21); // 3 eyeball + 18 any-scope canary
     assert.equal(r.spent, 42);
   }
+  // Starved served list (<10): canary doubles again to 36
+  // attempts. Live 2026-12-30 15:01Z the 18-attempt canary
+  // spent only 46/150, found 1 fresh pass, and the list still
+  // shrank 4 -> 2 as carried items expired.
+  {
+    let posts = 0;
+    const fetchFn = async (url, options = {}) => {
+      if (options.method === "POST") { posts += 1;
+        return { ok: true, status: 201,
+          json: async () => ({ id: "m", probesCount: 0 }) }; }
+      return { ok: true, status: 200, json: async () => ok2 };
+    };
+    const r = await testProxiesFromIran(mkCand(140), fetchFn,
+      { pollMs: 0, staggerMs: 0,
+        previous: { items: [{}, {}] } });
+    assert.equal(r.aborted, true);
+    assert.equal(posts, 36);
+    assert.equal(r.spent, 72);
+    assert.equal(r.diagnostics.probe_attempts, 36);
+  }
   // Borderline 1/2 first pass: confirmed once (combined 3/4)
   // when the list is short, capped, and not retested again.
   {

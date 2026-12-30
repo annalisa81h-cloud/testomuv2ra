@@ -1685,19 +1685,22 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
   const checkPoolDead = () => {
     if (aborted || scope !== "any") return;
     const a = scopeAttempts.any;
-    // A pool with zero probe evidence is dead: abort at 9 as
-    // before. A pool that produced some evidence is only
-    // intermittent (live 2026-12-29 15:01Z: 14 attempts, 13
+    // A pool that produced some evidence is intermittent, not
+    // dead (live 2026-12-29 15:01Z: 14 attempts, 13
     // unavailable, 1 pass, spent 28/150, and the served list
-    // shrank 10 -> 4 as carried items expired): the hourly
-    // budget resets before the next cron, so unspent budget is
-    // wasted -- give an intermittent pool a double canary
-    // (18 any-scope attempts, ~42/150 spent) before aborting.
-    const evidenceAny = a - scopeUnavailable.any;
-    const dead = evidenceAny === 0
-      ? (a >= 9 || consecutiveUnavailable >= 9)
-      : ((a >= 18 && scopeUnavailable.any / a >= 0.75)
-        || consecutiveUnavailable >= 18);
+    // shrank 10 -> 4 as carried items expired). Zero-evidence
+    // pools turned out the same in practice: live 2026-12-30
+    // the list stayed at 4 from 00:01Z and the 11:01Z refresh
+    // aborted after 9/9 unavailable with only 18/150 spent --
+    // the hourly budget resets before the next cron, so the
+    // preserved budget was simply wasted while the list
+    // starved. Give every dry pool the double canary
+    // (18 attempts, ~36-42/150 spent, spread over more
+    // waves/time so a recovering pool can reappear) before
+    // aborting; most of the budget still survives for a manual
+    // retry the same hour.
+    const dead = (a >= 18 && scopeUnavailable.any / a >= 0.75)
+      || consecutiveUnavailable >= 18;
     if (dead) {
       aborted = true;
       diagnostics.early_abort = 1;

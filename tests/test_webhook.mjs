@@ -2066,10 +2066,12 @@ console.log("qa3 proxy quantity/reliability tests passed");
     result: { status: "finished", stats: { rcv: 2 },
               timings: [{ rtt: 70 }] } })) };
 
-  // Both pools dry: eyeball wave -> any-scope canary -> abort
-  // (9 consecutive unavailable / >=75% of >=9 any-scope
-  // attempts), preserving most of the budget instead of
-  // testing 64 candidates and spending 210/210.
+  // Both pools dry: eyeball wave -> any-scope double canary ->
+  // abort (18 any-scope attempts; live 2026-12-30 the old
+  // 9-attempt abort spent only 18/150 while the served list
+  // stayed at 4 for 11h, wasting the hourly budget), still
+  // preserving most of the budget instead of testing 64
+  // candidates and spending 210/210.
   {
     let posts = 0;
     const fetchFn = async (url, options = {}) => {
@@ -2082,17 +2084,17 @@ console.log("qa3 proxy quantity/reliability tests passed");
       { pollMs: 0, staggerMs: 0 });
     assert.equal(r.aborted, true);
     assert.equal(r.scope, "any");
-    assert.equal(r.tested, 6);
+    assert.equal(r.tested, 15);
     assert.equal(r.passing, 0);
-    assert.equal(r.unavailable, 6);
-    assert.equal(posts, 9);
-    assert.equal(r.spent, 18);
+    assert.equal(r.unavailable, 15);
+    assert.equal(posts, 18); // 18-attempt double canary in total
+    assert.equal(r.spent, 36);
     assert.equal(r.budget, PROXY_BUDGET_UNAUTH);
     assert.equal(r.diagnostics.early_abort, 1);
     assert.equal(r.diagnostics.scope_switched, 1);
-    assert.equal(r.diagnostics.no_probes, 9);
-    assert.equal(r.diagnostics.probe_attempts, 9);
-    assert.equal(r.diagnostics.unavailable_attempts, 9);
+    assert.equal(r.diagnostics.no_probes, 18);
+    assert.equal(r.diagnostics.probe_attempts, 18);
+    assert.equal(r.diagnostics.unavailable_attempts, 18);
   }
   // Mostly-dry any pool with one pass: the pool is intermittent,
   // not dead, so it gets the double canary (18 any-scope

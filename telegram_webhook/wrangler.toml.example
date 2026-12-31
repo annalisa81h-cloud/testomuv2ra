@@ -20,15 +20,21 @@ TOP10_PATH = "latest_top10.json"
 BY_COUNTRY_PATH = "latest_by_country.json"
 # Friend access: leave both empty so anyone who opens the bot can
 # use /start + button, or list owner/friend IDs comma-separated.
-# Hourly notifications still go only to GitHub's TELEGRAM_CHAT_ID.
+# Scan notifications still go only to GitHub's TELEGRAM_CHAT_ID.
 ALLOWED_CHAT_IDS = ""
 ALLOWED_USER_IDS = ""
+# Admin-only /users list (owner numeric Telegram id). If empty,
+# the scanner registers TELEGRAM_CHAT_ID automatically.
+OWNER_CHAT_ID = ""
 
-# Proxy precompute into a Durable Object. Hourly cron, adaptive:
-# the Worker skips a full list younger than 5.5h and retries a
-# thin list next hour (Globalping budget is per-hour).
+# Proxy precompute into a Durable Object. Cron every 15 min,
+# adaptive: the Worker skips a full list younger than 5.5h and
+# retries a thin list next quarter-hour, accumulating
+# fresh+carried. Frequent small runs fit the free-plan
+# 50-external-subrequest invocation cap (~12 candidates tested
+# per run) and stay inside Globalping's hourly budget.
 [triggers]
-crons = ["0 * * * *"]
+crons = ["*/15 * * * *"]
 
 [[durable_objects.bindings]]
 name = "PROXY_STORE"

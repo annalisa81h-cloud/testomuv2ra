@@ -34,8 +34,8 @@
 // latest_top10.json from the private repo and sends the latest stored
 // configs when the bottom button (or an old inline button) is pressed.
 // Pressing the config button never starts a new scan. Proxies are
-// precomputed by the hourly cron trigger (scheduled handler,
-// adaptive: full fresh lists are skipped) into the PROXY_STORE
+// precomputed by the cron trigger (scheduled handler, every
+// 15 min; adaptive: full fresh lists are skipped) into the PROXY_STORE
 // Durable Object; the proxy button serves the stored list instantly.
 
 const CALLBACK_DATA = "top10";
@@ -103,12 +103,34 @@ export const PROXY_PROBES = 2;
 export const PROXY_BUDGET_UNAUTH = 150;
 export const PROXY_BUDGET_TOKEN = 300;
 export const PROXY_WAVE = 3;  // concurrent measurements (scarce IR probes)
-// Proxies are precomputed by the Worker's cron trigger (hourly;
-// a full list younger than 5.5h is skipped, a thin list retries
-// next hour when the Globalping budget resets) and stored in a
-// Durable Object, so the button answers instantly. A stored list
-// older than this is served immediately while a background refresh
-// runs; a thin list (<10) refreshes in background after 1h.
+// Proxies are precomputed by the Worker's cron trigger (every
+// 15 min; a full list younger than 5.5h is skipped, a thin list
+// retries next quarter-hour and accumulates fresh+carried) and
+// stored in a Durable Object, so the button answers instantly.
+// A stored list older than this is served immediately while a
+// background refresh runs; a thin list (<10) refreshes in
+// background after 1h.
+//
+// Subrequest budget (root cause found 2026-12-31): Workers on
+// the free plan allow only 50 external subrequests per
+// invocation. The refresh used to spend 42 on channel pages
+// (lazzzyturtle 8, four channels 4, six channels 3) + 4 on
+// proxy lists = 46 before the first Globalping measurement,
+// leaving ~4: the first measurement could complete (the
+// occasional 1 fresh pass) and every later POST/poll threw,
+// recorded as diagnostics "network" (38 of 41 attempts on
+// 2026-12-31 01:01Z) while the list starved at 2. That was
+// misread for days as a dry Iran probe pool. Fix: one newest
+// page per channel (11 fetches; older pages are staler proxies
+// anyway), one rotating list source per refresh, slower
+// polling (fewer poll subrequests per measurement), and a
+// hard external-subrequest counter capped at 44 per refresh
+// so probing stops cleanly instead of dying on the platform
+// limit. Each cron invocation gets a fresh subrequest budget,
+// hence the 15-min schedule: ~12 candidates tested per run,
+// accumulating over the hour, well inside Globalping's
+// 250 tests/hour (<=~16 measurements x 2 probes x 4 runs).
+export const PROXY_SUBREQUEST_LIMIT = 44;
 const PROXY_STALE_MS = 6.5 * 60 * 60 * 1000;
 const PROXY_THIN_STALE_MS = 60 * 60 * 1000;
 // A refresh must never shrink the served list: fresh winners first,
@@ -1536,10 +1558,16 @@ function globalpingProbeState(entry) {
 
 // Returns {ok, tested, latency} or {error: reason} where reason is
 // an aggregate-safe diagnostic (no_probes / rate_limited /
-// http_<status> / network / timeout / empty). A poll failure never
-// discards a created measurement; only a create 429 is terminal.
+// http_<status> / network / timeout / empty / subrequest_limit).
+// A poll failure never discards a created measurement; only a
+// create 429 is terminal. `counter` (optional) is the refresh's
+// external-subrequest counter: once it reaches `subLimit`, stop
+// spending fetches (free-plan cap is 50/invocation; see
+// PROXY_SUBREQUEST_LIMIT) instead of throwing on the platform.
 async function globalpingMeasurement(fetchImpl, body, deadline,
-                                     token = "", pollMs = 1500) {
+                                     token = "", pollMs = 3000,
+                                     counter = null, subLimit = Infinity) {
+  const subExhausted = () => counter && counter.count >= subLimit;
   const headers = { "content-type": "application/json",
     accept: "application/json",
     "user-agent": "iran-config-scanner-webhook",
@@ -1555,7 +1583,7 @@ async function globalpingMeasurement(fetchImpl, body, deadline,
         }, Math.max(1000, deadline - Date.now()));
     } catch {
       if (Date.now() >= deadline) return { error: "timeout" };
-      if (attempt) return { error: "network" };
+      if (attempt || subExhausted()) return { error: "network" };
       continue;
     }
     if (res.status === 429) return { error: "rate_limited" };
@@ -1570,10 +1598,15 @@ async function globalpingMeasurement(fetchImpl, body, deadline,
   const probesCount = Number(created.probesCount) || PROXY_PROBES;
   let firstPoll = true;
   while (Date.now() < deadline) {
-    // API allows 2 GET/s per measurement; first poll sooner.
-    await sleep(Math.min(firstPoll ? Math.min(600, pollMs) : pollMs,
+    if (subExhausted()) return { error: "subrequest_limit" };
+    // Polls are subrequests too: wait ~3s before the first poll
+    // (a 2-packet TCP ping usually finishes by then, so one poll
+    // often suffices) instead of polling at 0.6s/1.5s and burning
+    // 3-5 subrequests per measurement.
+    await sleep(Math.min(firstPoll ? Math.min(3000, pollMs) : pollMs,
                          Math.max(0, deadline - Date.now())));
     firstPoll = false;
+    if (subExhausted()) return { error: "subrequest_limit" };
     let data = null;
     try {
       const res = await fetchWithTimeout(fetchImpl,
@@ -1650,8 +1683,15 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
   const budget = opts.budget
     || (token ? PROXY_BUDGET_TOKEN : PROXY_BUDGET_UNAUTH);
   const deadline = Date.now() + (opts.deadlineMs || 150000);
-  const pollMs = opts.pollMs ?? 1500;
+  const pollMs = opts.pollMs ?? 3000;
   const staggerMs = opts.staggerMs ?? 200;
+  // External-subrequest counter shared with the channel/list
+  // fetches of this refresh (see PROXY_SUBREQUEST_LIMIT). Only
+  // enforced when the caller supplies a limit; direct unit-test
+  // calls without one keep the old canary arithmetic.
+  const subCounter = opts.subrequestCounter || null;
+  const subLimit = opts.subrequestLimit ?? Infinity;
+  const subExhausted = () => subCounter && subCounter.count >= subLimit;
   let spent = 0;
   let scope = "eyeball";  // switches to "any" if eyeball pool is dry
   const diagnostics = {};
@@ -1735,12 +1775,22 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
     let batchOk = 0;
     await Promise.all(batch.map(async (proxy, j) => {
       if (staggerMs) await sleep(j * staggerMs);
+      if (subExhausted()) {
+        // Stop cleanly at our own subrequest cap; candidates not
+        // started are not evidence about the pool or the proxy.
+        aborted = true;
+        diagnostics.subrequest_limit = 1;
+        if (tls) proxy.tls = null;
+        else if (retest) proxy.tcp2 = null;
+        return;
+      }
       spent += PROXY_PROBES;
       attempts += 1;
       scopeAttempts[batchScope] += 1;
       const result = await globalpingMeasurement(fetchImpl,
         globalpingBody(proxy, tls, eyeball),
-        Math.min(deadline, Date.now() + 40000), token, pollMs);
+        Math.min(deadline, Date.now() + 40000), token, pollMs,
+        subCounter, subLimit);
       if (!tls && !retest) proxy.probedScope = batchScope;
       if (result?.tested) {
         batchOk += 1;
@@ -1749,8 +1799,13 @@ export async function testProxiesFromIran(candidates, fetchImpl = fetch,
         else { proxy.tcp = result; proxy.iranScope = batchScope; }
       } else {
         note(result?.error || "empty");
-        unavailableAttempts += 1;
-        scopeUnavailable[batchScope] += 1;
+        if (result?.error === "subrequest_limit") {
+          aborted = true;
+          diagnostics.subrequest_limit = 1;
+        } else {
+          unavailableAttempts += 1;
+          scopeUnavailable[batchScope] += 1;
+        }
         if (tls) proxy.tls = null;
         else if (retest) proxy.tcp2 = null;
         else proxy.tcp = null;
@@ -1981,8 +2036,12 @@ export function formatProxyMessages(result, page = 0) {
   return [lines.join("\n")];
 }
 
-const PROXY_CHANNEL_PAGES = { lazzzyturtle: 8, TelMTProto: 4,
-  ProxyMTProto: 4, iRoProxy: 4, proxy_teIegram: 4 };
+// One newest page per channel: every extra page is an external
+// subrequest taken from Globalping probing (free-plan cap
+// 50/invocation; see PROXY_SUBREQUEST_LIMIT), and older pages
+// hold staler proxies anyway. The 15-min cron re-fetches the
+// newest page each run, so fresh posts are picked up quickly.
+const PROXY_CHANNEL_PAGES = {};
 // Per-channel fetch diagnostics are part of the refresh attempt
 // record: a channel yielding 0 because t.me throttled it must be
 // distinguishable from a channel that simply posted no proxies
@@ -2000,7 +2059,7 @@ async function fetchChannelProxies(fetchImpl, opts = {}) {
                    fetch_errors: 0, empty_pages: 0 };
     const all = []; const seen = new Set();
     let before = "";
-    const pages = PROXY_CHANNEL_PAGES[channel] || 3;
+    const pages = PROXY_CHANNEL_PAGES[channel] || 1;
     for (let page = 0; page < pages && Date.now() < deadline;
          page += 1) {
       let html = "";
@@ -2044,7 +2103,18 @@ async function fetchChannelProxies(fetchImpl, opts = {}) {
   }));
   // GitHub proxy lists: same extraction/dedupe/diagnostics, capped
   // per list so a 700-line list cannot flood the candidate pool.
-  const listEntries = await Promise.all(PROXY_LIST_SOURCES.map(
+  // Only ONE list per refresh, rotating every quarter-hour: each
+  // list fetch is an external subrequest taken from probing
+  // (see PROXY_SUBREQUEST_LIMIT), and the lists overlap heavily.
+  const listIndex = PROXY_LIST_SOURCES.length
+    ? ((opts.listSourceIndex
+        ?? Math.floor(Date.now() / (15 * 60 * 1000)))
+       % PROXY_LIST_SOURCES.length + PROXY_LIST_SOURCES.length)
+      % PROXY_LIST_SOURCES.length
+    : 0;
+  const listSources = PROXY_LIST_SOURCES.length
+    ? [PROXY_LIST_SOURCES[listIndex]] : [];
+  const listEntries = await Promise.all(listSources.map(
     async (src) => {
       const diag = { count: 0, pages_ok: 0, http_errors: 0,
                      fetch_errors: 0, empty_pages: 0 };
@@ -2252,8 +2322,17 @@ export async function refreshProxies(fetchImpl = fetch, opts = {}) {
   }
 }
 async function refreshProxiesOnce(fetchImpl = fetch, opts = {}) {
+  // Count every external fetch of this refresh (channel pages,
+  // list, Globalping POSTs/polls) against the free-plan
+  // 50-subrequest invocation cap; probing stops at our own
+  // lower cap instead of dying on the platform limit.
+  const subCounter = { count: 0 };
+  const countingFetch = (...args) => {
+    subCounter.count += 1;
+    return fetchImpl(...args);
+  };
   const { entries, channelCounts, channelFetch } =
-    await fetchChannelProxies(fetchImpl, opts);
+    await fetchChannelProxies(countingFetch, opts);
   // Re-probe stored winners + the rolling reserve alongside
   // fresh channel posts: confirmed hours/days ago, they are the
   // likeliest passes and keep a thin list recoverable.
@@ -2273,7 +2352,10 @@ async function refreshProxiesOnce(fetchImpl = fetch, opts = {}) {
     if (prevSeen.has(key)) continue;
     prevSeen.add(key);
     previousCandidates.push({ ...parsed, previous: true });
-    if (previousCandidates.length >= PROXY_MAX) break;
+    // Cap re-probed previous/reserve candidates: with ~12
+    // candidates testable per invocation, an uncapped previous
+    // list would crowd out fresh channel posts entirely.
+    if (previousCandidates.length >= 20) break;
   }
   // A fresh channel post of a previous/reserve endpoint must not
   // displace the previous copy in candidate dedup (losing the
@@ -2287,7 +2369,12 @@ async function refreshProxiesOnce(fetchImpl = fetch, opts = {}) {
     { channel: "__previous", items: previousCandidates },
     ...freshEntries]);
   const result = candidates.length
-    ? await testProxiesFromIran(candidates, fetchImpl, opts)
+    ? await testProxiesFromIran(candidates, countingFetch, {
+        ...opts,
+        subrequestCounter: subCounter,
+        subrequestLimit: opts.subrequestLimit
+          ?? PROXY_SUBREQUEST_LIMIT,
+      })
     : { selected: [], tested: 0, passing: 0, rateLimited: false,
         unavailable: 0, diagnostics: {}, spent: 0, budget: 0 };
   const fresh = {
@@ -2300,7 +2387,8 @@ async function refreshProxiesOnce(fetchImpl = fetch, opts = {}) {
     tested: result.tested, passing: result.passing,
     rateLimited: result.rateLimited,
     unavailable: result.unavailable || 0,
-    diagnostics: result.diagnostics || {},
+    diagnostics: { ...(result.diagnostics || {}),
+                   subrequests: subCounter.count },
     channel_counts: channelCounts,
     channel_fetch: channelFetch,
     candidates: candidates.length,

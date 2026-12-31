@@ -425,7 +425,8 @@ console.log("proxy webhook tests passed");
     }
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
   }
-  const sched = await handleScheduled(storeEnv, schedFetch);
+  const sched = await handleScheduled(storeEnv, schedFetch,
+    { pollMs: 0, staggerMs: 0 });
   assert.ok(sched.count > 10 && sched.count <= 100);
   assert.equal(sched.stored, true);
   assert.equal(storedPayload.items.length, sched.count);
@@ -456,9 +457,57 @@ console.log("proxy webhook tests passed");
     }
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
   }
-  const thin = await handleScheduled(storeEnv, thinFetch);
+  const thin = await handleScheduled(storeEnv, thinFetch,
+    { pollMs: 0, staggerMs: 0 });
   assert.ok(thin.count >= sched.count && thin.count <= 100);
   assert.equal(storedPayload.items.length, thin.count);
+
+  // Subrequest budget (2026-12-31 root cause): free-plan Workers
+  // allow 50 external subrequests/invocation. A refresh must fit
+  // channel pages + list + Globalping POSTs/polls inside our
+  // 44 cap: one page per channel, one rotating list source, and
+  // probing stops cleanly at the cap instead of every later
+  // measurement dying as diagnostics "network".
+  const subCalls = [];
+  async function subFetch(url, options = {}) {
+    const u = String(url);
+    subCalls.push(u);
+    if (u.startsWith("https://t.me/s/")) {
+      const channel = u.split("/").pop().split("?")[0];
+      const html = Array.from({ length: 20 }, (_, n) =>
+        `<a href="https://t.me/proxy?server=${channel}${n}.example&port=443&secret=${"66".repeat(16)}">p</a>`
+      ).join("") + `<div data-post="${channel}/100"></div>`;
+      return { ok: true, status: 200, text: async () => html,
+               json: async () => ({}) };
+    }
+    if (u.includes("api.globalping.io") && options.method === "POST") {
+      return { ok: true, status: 201,
+               json: async () => ({ id: "m9", probesCount: 2 }) };
+    }
+    if (u.includes("api.globalping.io")) {
+      return { ok: true, status: 200, json: async () => ({
+        status: "finished",
+        results: [0, 1].map(() => ({ result: {
+          status: "finished", stats: { rcv: 2 },
+          timings: [{ rtt: 50 }] } })),
+      }) };
+    }
+    // Rotating proxy list source.
+    return { ok: true, status: 200,
+             text: async () => "https://t.me/proxy?server=list1.example&port=443&secret="
+               + "77".repeat(16),
+             json: async () => ({}) };
+  }
+  const sub = await handleScheduled(storeEnv, subFetch,
+    { pollMs: 0, staggerMs: 0, force: true });
+  assert.ok(subCalls.length <= 44,
+    `refresh used ${subCalls.length} external fetches, cap is 44`);
+  assert.equal(
+    subCalls.filter((u) => u.startsWith("https://t.me/s/")).length,
+    PROXY_CHANNELS.length); // one page per channel, no pagination
+  assert.ok(sub.count > 10, `expected >10 proxies, got ${sub.count}`);
+  assert.ok(storedPayload.diagnostics.subrequests <= 44);
+  assert.equal(storedPayload.diagnostics.network, undefined);
 }
 console.log("precomputed proxy tests passed");
 
